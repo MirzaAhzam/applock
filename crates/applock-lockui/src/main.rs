@@ -252,9 +252,12 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
 
     let unlocked = Rc::new(Cell::new(false));
     let cancelled = Rc::new(Cell::new(false));
+    let failed_attempts = Rc::new(Cell::new(0_u8));
     let weak = window.as_weak();
     let unlocked_cb = Rc::clone(&unlocked);
+    let cancelled_unlock = Rc::clone(&cancelled);
     let cancelled_cb = Rc::clone(&cancelled);
+    let failed_attempts_cb = Rc::clone(&failed_attempts);
     let strings_cb = strings.clone();
     let target_pid = args.pid;
 
@@ -282,19 +285,15 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
             VerifyOutcome::Denied {
                 lockout_remaining_secs,
             } => {
-                if lockout_remaining_secs > 0 {
-                    w.set_is_locked_out(true);
-                    let msg = format!(
-                        "{} {}{}",
-                        strings_cb.lockout_prefix,
-                        lockout_remaining_secs,
-                        strings_cb.seconds_suffix
-                    );
-                    w.set_error_text(msg.into());
-                } else {
-                    w.set_is_locked_out(false);
-                    w.set_error_text(strings_cb.wrong_credential.clone().into());
+                let attempts = failed_attempts_cb.get().saturating_add(1);
+                failed_attempts_cb.set(attempts);
+                if attempts >= 3 || lockout_remaining_secs > 0 {
+                    cancelled_unlock.set(true);
+                    let _ = slint::quit_event_loop();
+                    return;
                 }
+                w.set_is_locked_out(false);
+                w.set_error_text(strings_cb.wrong_credential.clone().into());
             }
             VerifyOutcome::ServiceUnavailable => {
                 w.set_is_locked_out(false);

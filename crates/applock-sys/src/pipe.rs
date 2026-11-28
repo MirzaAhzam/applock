@@ -22,6 +22,8 @@ use crate::{process::query_image_path, to_wide_null, WinError};
 
 /// Default local named pipe path for `AppLock` IPC.
 pub const PIPE_NAME: &str = r"\\.\pipe\AppLockIpcV1";
+/// Local named pipe path for service-to-agent lock event notifications.
+pub const EVENT_PIPE_NAME: &str = r"\\.\pipe\AppLockEventsV1";
 
 const MAX_FRAME_BYTES: usize = 16 * 1024;
 const SDDL_PIPE_ACL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";

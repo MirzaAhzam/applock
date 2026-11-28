@@ -15,13 +15,12 @@ use applock_core::config::{
 };
 use applock_core::rules::{LockMode, LockedApp, RuleEngine};
 use applock_ipc::{Request, Response};
+use applock_sys::crypto::fill_random;
 use applock_sys::etw::EtwSession;
-use applock_sys::lock_dialog::{show_m0_lock_prompt, LockPromptOutcome};
-use applock_sys::pipe::{PipeServer, PIPE_NAME};
+use applock_sys::pipe::{PipeServer, EVENT_PIPE_NAME, PIPE_NAME};
 use applock_sys::process::{
-    current_cpu_time_100ns, current_private_memory_bytes, hide_process_windows,
-    launch_hidden_command, query_image_path, resume_process, show_process_windows, suspend_process,
-    terminate_process, wait_process_exit,
+    current_cpu_time_100ns, current_private_memory_bytes, launch_hidden_command, query_image_path,
+    resume_process, suspend_process, terminate_process, wait_process_exit,
 };
 use applock_sys::scm::{run_as_windows_service, ScmOutcome};
 use applock_sys::security::{
@@ -607,30 +606,51 @@ fn run_service(args: &[String]) -> ExitCode {
         }
     };
 
-    for (pid, exe_name) in rx {
-        let hidden = hide_process_windows(pid);
-        println!("Frozen {exe_name} (pid {pid}); verifying via Argon2id...");
-        let outcome = show_m0_lock_prompt(&exe_name);
-        match outcome {
-            LockPromptOutcome::Attempt(pin) => {
-                let (allowed, rem) = verify_and_update(&state, pin.as_bytes(), Some(&exe_name));
-                if allowed {
-                    println!("Unlocked {exe_name} (pid {pid})");
-                    let _ = resume_process(pid);
-                    show_process_windows(&hidden);
-                } else {
-                    println!("Rejected (lockout {rem}s) -> terminating {exe_name} (pid {pid})");
-                    let _ = terminate_process(pid);
-                }
-            }
-            LockPromptOutcome::Cancelled => {
-                println!("Cancelled -> terminating {exe_name} (pid {pid})");
-                let _ = terminate_process(pid);
-            }
-        }
-    }
+    dispatch_lock_events(rx);
 
     ExitCode::SUCCESS
+}
+
+fn dispatch_lock_events(rx: std::sync::mpsc::Receiver<(u32, String)>) {
+    let Ok(server) = PipeServer::create(EVENT_PIPE_NAME) else {
+        eprintln!("Warning: could not bind event pipe {EVENT_PIPE_NAME}");
+        for (pid, _) in rx {
+            let _ = terminate_process(pid);
+        }
+        return;
+    };
+
+    let mut connected = false;
+    for (pid, exe_name) in rx {
+        let mut nonce = [0_u8; 16];
+        if fill_random(&mut nonce).is_err() {
+            let _ = terminate_process(pid);
+            continue;
+        }
+        let Ok(frame) = (Response::LockEvent {
+            nonce,
+            pid,
+            app_id: exe_name,
+        })
+        .encode() else {
+            let _ = terminate_process(pid);
+            continue;
+        };
+
+        if !connected {
+            connected = server.accept().is_ok();
+        }
+        if connected && server.write_frame(&frame).is_ok() {
+            continue;
+        }
+        server.disconnect();
+        connected = server.accept().is_ok();
+        if !(connected && server.write_frame(&frame).is_ok()) {
+            server.disconnect();
+            connected = false;
+            let _ = terminate_process(pid);
+        }
+    }
 }
 
 fn run_bench_m0() -> ExitCode {
