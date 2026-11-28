@@ -12,8 +12,8 @@ use applock_ipc::{OverlayUpdate, Request, Response, WindowRect, WindowVisibility
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PIPE_NAME};
 use applock_sys::process::{
-    current_cpu_time_100ns, current_private_memory_bytes, resume_process, suspend_process,
-    terminate_process,
+    current_cpu_time_100ns, current_private_memory_bytes, query_image_path, resume_process,
+    suspend_process, terminate_process,
 };
 use applock_sys::window::{get_window_bounds, WindowBounds};
 use applock_sys::winevent::{run_window_watcher, WindowEventKind};
@@ -247,32 +247,73 @@ fn handle_foreground_event(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockUiOutcome {
+    Unlocked,
+    Cancelled,
+    UnexpectedExit,
+}
+
+const fn classify_lockui_exit(code: Option<i32>) -> LockUiOutcome {
+    match code {
+        Some(0) => LockUiOutcome::Unlocked,
+        Some(2) => LockUiOutcome::Cancelled,
+        _ => LockUiOutcome::UnexpectedExit,
+    }
+}
+
 fn handle_locked_process(pid: u32, display_name: &str, rect: WindowRect, pipe_name: &str) {
     let lockui = resolve_lockui_path();
-    let unlocked = Command::new(lockui)
-        .args([
-            "--app",
-            display_name,
-            "--pid",
-            &pid.to_string(),
-            "--x",
-            &rect.x.to_string(),
-            "--y",
-            &rect.y.to_string(),
-            "--width",
-            &rect.width.to_string(),
-            "--height",
-            &rect.height.to_string(),
-            "--overlay-pipe",
-            pipe_name,
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
+    let mut rapid_failures = 0_u8;
 
-    if unlocked {
-        let _ = resume_process(pid);
-    } else {
-        let _ = terminate_process(pid);
+    loop {
+        let started = Instant::now();
+        let code = Command::new(&lockui)
+            .args([
+                "--app",
+                display_name,
+                "--pid",
+                &pid.to_string(),
+                "--x",
+                &rect.x.to_string(),
+                "--y",
+                &rect.y.to_string(),
+                "--width",
+                &rect.width.to_string(),
+                "--height",
+                &rect.height.to_string(),
+                "--overlay-pipe",
+                pipe_name,
+            ])
+            .status()
+            .ok()
+            .and_then(|s| s.code());
+
+        match classify_lockui_exit(code) {
+            LockUiOutcome::Unlocked => {
+                let _ = resume_process(pid);
+                return;
+            }
+            LockUiOutcome::Cancelled => {
+                let _ = terminate_process(pid);
+                return;
+            }
+            LockUiOutcome::UnexpectedExit => {
+                if query_image_path(pid).is_err() {
+                    return;
+                }
+                if started.elapsed() < Duration::from_millis(50) {
+                    rapid_failures = rapid_failures.saturating_add(1);
+                    if rapid_failures >= 3 {
+                        let _ = terminate_process(pid);
+                        return;
+                    }
+                } else {
+                    rapid_failures = 0;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
 }
 
@@ -330,4 +371,17 @@ fn run_bench_m0() -> ExitCode {
     println!("  agent_idle_cpu_pct: {idle_cpu_pct:.3}%");
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lockui_exit_codes_map_to_expected_outcomes() {
+        assert_eq!(classify_lockui_exit(Some(0)), LockUiOutcome::Unlocked);
+        assert_eq!(classify_lockui_exit(Some(2)), LockUiOutcome::Cancelled);
+        assert_eq!(classify_lockui_exit(Some(1)), LockUiOutcome::UnexpectedExit);
+        assert_eq!(classify_lockui_exit(None), LockUiOutcome::UnexpectedExit);
+    }
 }
