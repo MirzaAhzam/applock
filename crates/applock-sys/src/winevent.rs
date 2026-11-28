@@ -5,10 +5,13 @@ use std::cell::RefCell;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumChildWindows, GetMessageW, GetWindowThreadProcessId, TranslateMessage,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZESTART, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    DispatchMessageW, EnumChildWindows, GetMessageW, GetWindowThreadProcessId, PostQuitMessage,
+    TranslateMessage, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZESTART, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
 };
 
 use crate::window::{get_window_bounds, WindowBounds};
@@ -25,6 +28,8 @@ pub enum WindowEventKind {
     Hidden,
     /// Window started minimizing.
     Minimized,
+    /// Global emergency exit shortcut (`Ctrl+Shift+Alt+Q`) pressed.
+    EmergencyExit,
 }
 
 /// Event payload delivered from `SetWinEventHook` to `applock-agent`.
@@ -111,12 +116,38 @@ where
             hooks.push(hook);
         }
 
+        let hotkey_id: i32 = 1;
+        let hotkey_registered = RegisterHotKey(
+            std::ptr::null_mut(),
+            hotkey_id,
+            MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT,
+            u32::from(b'Q'),
+        ) != 0;
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_HOTKEY && msg.wParam == 1 {
+                HOOK_HANDLER.with(|slot| {
+                    if let Some(handler) = slot.borrow_mut().as_mut() {
+                        handler(WindowEvent {
+                            kind: WindowEventKind::EmergencyExit,
+                            hwnd: 0,
+                            pid: 0,
+                            image_path: String::new(),
+                            bounds: None,
+                        });
+                    }
+                });
+                PostQuitMessage(0);
+                continue;
+            }
             TranslateMessage(&raw const msg);
             DispatchMessageW(&raw const msg);
         }
 
+        if hotkey_registered {
+            let _ = UnregisterHotKey(std::ptr::null_mut(), hotkey_id);
+        }
         for installed in hooks {
             let _ = UnhookWinEvent(installed);
         }
