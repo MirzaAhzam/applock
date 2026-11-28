@@ -38,9 +38,7 @@ struct ServiceState {
 
 impl ServiceState {
     fn is_configured(&self) -> bool {
-        self.tamper_locked
-            || self.config.pin_hash.is_some()
-            || self.config.password_hash.is_some()
+        self.tamper_locked || self.config.pin_hash.is_some() || self.config.password_hash.is_some()
     }
 
     fn should_lock_app(&self, app_id: &str, now_unix: u64) -> bool {
