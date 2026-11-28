@@ -242,8 +242,10 @@ fn main() -> ExitCode {
     window.set_cancel_label(strings.cancel_button.clone().into());
 
     let unlocked = Rc::new(Cell::new(false));
+    let cancelled = Rc::new(Cell::new(false));
     let weak = window.as_weak();
     let unlocked_cb = Rc::clone(&unlocked);
+    let cancelled_cb = Rc::clone(&cancelled);
     let strings_cb = strings.clone();
     let target_pid = args.pid;
 
@@ -293,6 +295,7 @@ fn main() -> ExitCode {
     });
 
     window.on_cancelled(move || {
+        cancelled_cb.set(true);
         let _ = slint::quit_event_loop();
     });
 
@@ -302,6 +305,8 @@ fn main() -> ExitCode {
 
     if unlocked.get() {
         ExitCode::SUCCESS
+    } else if cancelled.get() {
+        ExitCode::from(2)
     } else {
         ExitCode::FAILURE
     }
