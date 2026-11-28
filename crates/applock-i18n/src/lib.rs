@@ -100,6 +100,8 @@ pub struct ManagerStrings {
     pub setup_save: String,
     /// Search input placeholder.
     pub search_placeholder: String,
+    /// Filter toggle label for showing only locked apps.
+    pub filter_locked: String,
     /// Add executable input placeholder.
     pub add_placeholder: String,
     /// Add/lock app button label.
@@ -174,6 +176,7 @@ impl ManagerStrings {
             ),
             setup_save: get("mgr_setup_save", "Save and continue"),
             search_placeholder: get("mgr_search_placeholder", "Search apps"),
+            filter_locked: get("mgr_filter_locked", "Locked only"),
             add_placeholder: get(
                 "mgr_add_placeholder",
                 "Add executable (for example: whatsapp.exe)",

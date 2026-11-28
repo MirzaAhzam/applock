@@ -22,6 +22,8 @@ export struct ActivityRow {
 export component ManagerWindow inherits Window {
     // Gate state & first-run setup
     in property <bool> unlocked: false;
+    in-out property <bool> gate-busy: false;
+    in property <string> checking-label: "Checking...";
     in-out property <bool> needs-setup: false;
     in property <string> setup-title: "Create your PIN or password";
     in property <string> setup-prompt: "Set a PIN or password (at least 4 characters) before locking apps.";
@@ -51,6 +53,8 @@ export component ManagerWindow inherits Window {
     in property <[AppEntry]> apps: [];
     in property <string> search-placeholder: "Search apps";
     in-out property <string> search-query: "";
+    in-out property <bool> filter-locked-only: false;
+    in property <string> filter-locked-label: "Locked only";
     in property <string> add-placeholder: "Add executable (for example: whatsapp.exe)";
     in-out property <string> add-input: "";
     in property <string> add-button-label: "Lock app";
@@ -83,6 +87,7 @@ export component ManagerWindow inherits Window {
     callback gate-submitted(string);
     callback setup-submitted(string, string);
     callback search-changed(string);
+    callback filter-locked-toggled(bool);
     callback add-app-submitted(string);
     callback browse-exe-clicked();
     callback toggle-app(string, bool);
@@ -346,7 +351,7 @@ export component ManagerWindow inherits Window {
                     }
 
                     Text {
-                        text: root.unlock-label;
+                        text: root.gate-busy ? root.checking-label : root.unlock-label;
                         color: Tokens.on-accent;
                         font-size: Tokens.font-body;
                         font-weight: 600;
@@ -474,6 +479,44 @@ export component ManagerWindow inherits Window {
                             font-size: Tokens.font-body;
                             vertical-alignment: center;
                             horizontal-alignment: Tokens.rtl ? right : left;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 110px;
+                        height: 36px;
+                        border-radius: Tokens.radius-control;
+                        background: root.filter-locked-only ? Tokens.accent : (filter-btn-touch.has-hover ? Tokens.bg : Tokens.surface);
+                        border-color: filter-btn-focus.has-focus ? Tokens.accent : (root.filter-locked-only ? Tokens.accent : Tokens.border);
+                        border-width: filter-btn-focus.has-focus ? Tokens.focus-ring : 1px;
+                        accessible-role: button;
+                        accessible-label: root.filter-locked-label;
+
+                        filter-btn-focus := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " ") {
+                                    root.filter-locked-only = !root.filter-locked-only;
+                                    root.filter-locked-toggled(root.filter-locked-only);
+                                    accept
+                                }
+                                reject
+                            }
+                        }
+
+                        filter-btn-touch := TouchArea {
+                            clicked => {
+                                root.filter-locked-only = !root.filter-locked-only;
+                                root.filter-locked-toggled(root.filter-locked-only);
+                            }
+                        }
+
+                        Text {
+                            text: root.filter-locked-label;
+                            color: root.filter-locked-only ? Tokens.on-accent : Tokens.text;
+                            font-size: Tokens.font-body;
+                            font-weight: root.filter-locked-only ? 600 : 400;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
                         }
                     }
 

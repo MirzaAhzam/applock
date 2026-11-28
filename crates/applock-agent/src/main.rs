@@ -1,5 +1,7 @@
 //! `AppLock` user-session agent: `SetWinEventHook` window watcher and window-scoped lock UI launcher.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -381,7 +383,7 @@ fn handle_foreground_event(
             handle_locked_process(
                 pid,
                 &display_name,
-                Some(rect),
+                None,
                 &pipe_name,
                 &lockuis_clone,
                 &unlocked_clone,
