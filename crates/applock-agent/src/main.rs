@@ -12,8 +12,8 @@ use applock_ipc::{OverlayUpdate, Request, Response, WindowRect, WindowVisibility
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PIPE_NAME};
 use applock_sys::process::{
-    current_cpu_time_100ns, current_private_memory_bytes, resume_process, suspend_process,
-    terminate_process, wait_process_exit,
+    current_cpu_time_100ns, current_private_memory_bytes, query_image_path, resume_process,
+    suspend_process, terminate_process,
 };
 use applock_sys::window::{get_window_bounds, WindowBounds};
 use applock_sys::winevent::{run_window_watcher, WindowEventKind};
@@ -299,7 +299,7 @@ fn handle_locked_process(pid: u32, display_name: &str, rect: WindowRect, pipe_na
                 return;
             }
             LockUiOutcome::UnexpectedExit => {
-                if wait_process_exit(pid, 0) {
+                if query_image_path(pid).is_err() {
                     return;
                 }
                 if started.elapsed() < Duration::from_millis(50) {
