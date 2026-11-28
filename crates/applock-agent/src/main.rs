@@ -101,10 +101,11 @@ fn main() -> ExitCode {
 
     let active_overlays: Arc<Mutex<HashMap<isize, ActiveOverlay>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let active_lockuis: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
     let self_pid = std::process::id();
 
     if let Err(e) = run_window_watcher(move |ev| {
-        handle_window_event(&active_overlays, self_pid, &ev);
+        handle_window_event(&active_overlays, &active_lockuis, self_pid, &ev);
     }) {
         eprintln!("SetWinEventHook failed: {e}");
         return ExitCode::FAILURE;
@@ -113,11 +114,37 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn handle_emergency_exit(
+    active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
+    active_lockuis: &Arc<Mutex<Vec<u32>>>,
+) {
+    let target_pids: Vec<u32> = active_overlays
+        .lock()
+        .map(|mut map| map.drain().map(|(_, o)| o.pid).collect())
+        .unwrap_or_default();
+    for pid in target_pids {
+        let _ = terminate_process(pid);
+    }
+
+    let lockui_pids: Vec<u32> = active_lockuis
+        .lock()
+        .map(|mut list| std::mem::take(&mut *list))
+        .unwrap_or_default();
+    for lockui_pid in lockui_pids {
+        let _ = terminate_process(lockui_pid);
+    }
+}
+
 fn handle_window_event(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
+    active_lockuis: &Arc<Mutex<Vec<u32>>>,
     self_pid: u32,
     ev: &applock_sys::winevent::WindowEvent,
 ) {
+    if ev.kind == WindowEventKind::EmergencyExit {
+        handle_emergency_exit(active_overlays, active_lockuis);
+        return;
+    }
     if ev.pid == 0 || ev.pid == self_pid {
         return;
     }
@@ -154,13 +181,15 @@ fn handle_window_event(
             }
         }
         WindowEventKind::Foreground => {
-            handle_foreground_event(active_overlays, ev, exe_name);
+            handle_foreground_event(active_overlays, active_lockuis, ev, exe_name);
         }
+        WindowEventKind::EmergencyExit => {}
     }
 }
 
 fn handle_foreground_event(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
+    active_lockuis: &Arc<Mutex<Vec<u32>>>,
     ev: &applock_sys::winevent::WindowEvent,
     exe_name: &str,
 ) {
@@ -227,6 +256,7 @@ fn handle_foreground_event(
     let _ = suspend_process(ev.pid);
 
     let overlays_clone = Arc::clone(active_overlays);
+    let lockuis_clone = Arc::clone(active_lockuis);
     let display_name = exe_name
         .strip_suffix(".exe")
         .unwrap_or(exe_name)
@@ -237,7 +267,7 @@ fn handle_foreground_event(
     let spawned = thread::Builder::new()
         .name("applock-prompt".to_string())
         .spawn(move || {
-            handle_locked_process(pid, &display_name, rect, &pipe_name);
+            handle_locked_process(pid, &display_name, rect, &pipe_name, &lockuis_clone);
             if let Ok(mut guard) = overlays_clone.lock() {
                 guard.remove(&hwnd);
             }
@@ -266,13 +296,19 @@ const fn classify_lockui_exit(code: Option<i32>) -> LockUiOutcome {
     }
 }
 
-fn handle_locked_process(pid: u32, display_name: &str, rect: WindowRect, pipe_name: &str) {
+fn handle_locked_process(
+    pid: u32,
+    display_name: &str,
+    rect: WindowRect,
+    pipe_name: &str,
+    active_lockuis: &Arc<Mutex<Vec<u32>>>,
+) {
     let lockui = resolve_lockui_path();
     let mut rapid_failures = 0_u8;
 
     loop {
         let started = Instant::now();
-        let code = Command::new(&lockui)
+        let Ok(mut child) = Command::new(&lockui)
             .args([
                 "--app",
                 display_name,
@@ -289,9 +325,28 @@ fn handle_locked_process(pid: u32, display_name: &str, rect: WindowRect, pipe_na
                 "--overlay-pipe",
                 pipe_name,
             ])
-            .status()
-            .ok()
-            .and_then(|s| s.code());
+            .spawn()
+        else {
+            if query_image_path(pid).is_err() {
+                return;
+            }
+            rapid_failures = rapid_failures.saturating_add(1);
+            if rapid_failures >= 3 {
+                let _ = terminate_process(pid);
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+
+        let child_pid = child.id();
+        if let Ok(mut list) = active_lockuis.lock() {
+            list.push(child_pid);
+        }
+        let code = child.wait().ok().and_then(|s| s.code());
+        if let Ok(mut list) = active_lockuis.lock() {
+            list.retain(|&p| p != child_pid);
+        }
 
         match classify_lockui_exit(code) {
             LockUiOutcome::Unlocked => {

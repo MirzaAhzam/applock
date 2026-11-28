@@ -29,7 +29,7 @@ export component LockWindow inherits Window {
         width: parent.width;
         height: parent.height;
         key-pressed(event) => {
-            if (event.text == Key.Escape) {
+            if (event.text == Key.Escape || (event.modifiers.control && event.modifiers.shift && (event.text == "q" || event.text == "Q"))) {
                 root.cancelled();
                 accept
             }

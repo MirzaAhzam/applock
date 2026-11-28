@@ -6,33 +6,37 @@
 
 Lock individual Windows apps behind a PIN or password. Lightweight, event-driven, no background polling.
 
-> **Pre-release notice:** Pre-release, do not rely on it until `FR-AUTH-01` (first-run credential setup, removing the test PIN) is merged.
+> **Pre-release notice:** AppLock is in active testing. Installers are currently published as pre-releases on GitHub.
 
 ---
 
 ## Download
 
-**[→ Download AppLock v0.1.0 (Windows x64 installer)](https://github.com/MirzaAhzam/applock/releases/latest/download/applock-0.1.0-x64-setup.exe)**
+- **[→ Latest Release (GitHub Releases)](https://github.com/MirzaAhzam/applock/releases/latest)**
+- **[→ Current Pre-release (v0.2.0)](https://github.com/MirzaAhzam/applock/releases/tag/v0.2.0)** — all installers, portable zips, and `SHA256SUMS.txt`
 
-Or browse all releases and release notes: [github.com/MirzaAhzam/applock/releases](https://github.com/MirzaAhzam/applock/releases)
-
-> **Default test PIN:** `1234` — change it immediately after first install in the Manager app.
-
-### Available packages
+### Available packages (x64 and ARM64)
 
 | File | Description |
 |---|---|
-| `applock-0.1.0-x64-setup.exe` | Full installer — installs service, agent, Manager, and lock UI |
-| `applock-0.1.0-x64-portable.zip` | Portable — no install needed; run from any folder |
-| `SHA256SUMS-x64.txt` | File checksums — verify before running |
+| `applock-<version>-x64-setup.exe` | Full installer — automatically installs and starts `AppLockService` and `applock-agent` |
+| `applock-<version>-arm64-setup.exe` | Full installer for Windows on ARM64 |
+| `applock-<version>-x64-portable.zip` | Portable — no install needed; requires running `applock-service.exe` (as Admin) and `applock-agent.exe` manually |
+| `SHA256SUMS.txt` | File checksums — verify before running |
 
 ### Installation steps (installer)
 
-1. Download `applock-0.1.0-x64-setup.exe`
-2. Right-click → **Run as administrator**
-3. Follow the installer. It registers `applock-service` as a Windows service under `LocalSystem`.
-4. Open **AppLock Manager** from the Start menu, enter PIN `1234`, then change it.
-5. Add the apps you want to lock from the **Apps** tab.
+1. Download the `*-setup.exe` installer from the release page above.
+2. Right-click → **Run as administrator**.
+3. The installer automatically registers and starts `AppLockService` (`LocalSystem`) and `applock-agent.exe` (user session) — **no terminal commands are needed**.
+4. Open **AppLock Manager** from the Start menu and create your PIN or password on the first-run setup screen.
+5. Toggle the apps you want to lock from the **Apps** tab.
+
+### Testing emergency exit shortcut
+
+If a lock overlay covers your screen during testing:
+- Press **`Ctrl + Shift + Alt + Q`** anywhere in Windows to immediately close all lock overlays, terminate any frozen target app (fail-closed), and stop `applock-agent.exe`.
+- Or press **`Esc`** / **`Ctrl + Shift + Q`** while the Lock UI window is focused to cancel and close the locked app.
 
 ---
 
@@ -72,7 +76,7 @@ UI design follows [DESIGN.md](DESIGN.md):
 - **Icons:** System **Segoe Fluent Icons** and real target app icons (no bundled icon packs or decorative illustrations).
 - **Typography:** System **Segoe UI Variable** (English) and **Urdu Typesetting / Nirmala UI** (Urdu RTL).
 - **Palette:** Calm neutral surfaces (`#F6F5F2` light / `#121413` dark) with a single teal-green accent (`#0B6B5D` light / `#4FD1B5` dark), 1 px borders, and WCAG AA contrast.
-- **Lock screen:** Centered topmost window over a 55% black backdrop showing the locked app's real icon and name, PIN/password input, and "Cancel and close app".
+- **Lock screen:** Borderless topmost `#121413` overlay scoped strictly to the locked window's bounds, showing the app name, PIN/password input, and "Cancel and close app".
 
 ---
 
