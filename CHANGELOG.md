@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/MirzaAhzam/applock/compare/v0.3.0...v0.3.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **service,agent,lockui:** show Lock UI on ETW freeze and close after 3 wrong tries ([#28](https://github.com/MirzaAhzam/applock/issues/28)) ([de3bdf7](https://github.com/MirzaAhzam/applock/commit/de3bdf7eced50695c48f408d2b4187bae60bb478))
+
 ## [0.3.0](https://github.com/MirzaAhzam/applock/compare/v0.2.0...v0.3.0) (2026-11-28)
 
 
