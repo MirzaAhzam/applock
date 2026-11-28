@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/MirzaAhzam/applock/compare/v0.3.1...v0.3.2) (2026-11-28)
+
+
+### Bug Fixes
+
+* **service,agent,lockui:** fix multi-process suspend and center Lock UI ([#30](https://github.com/MirzaAhzam/applock/issues/30)) ([01693a7](https://github.com/MirzaAhzam/applock/commit/01693a7815856d0fd6e12060d86268bc559e0527))
+
 ## [0.3.1](https://github.com/MirzaAhzam/applock/compare/v0.3.0...v0.3.1) (2026-11-28)
 
 
