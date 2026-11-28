@@ -512,20 +512,7 @@ impl Request {
                 }
                 Ok(Self::ListLockedApps { nonce })
             }
-            5 => {
-                let (raw_id, tail) = read_bytes(rest)?;
-                if tail.len() != 1 || tail[0] > 1 {
-                    return Err(IpcError::MalformedPayload);
-                }
-                let app_id = std::str::from_utf8(raw_id)
-                    .map_err(|_| IpcError::MalformedPayload)?
-                    .to_string();
-                Ok(Self::SetAppLocked {
-                    nonce,
-                    app_id,
-                    locked: tail[0] == 1,
-                })
-            }
+            5 => decode_set_app_locked(nonce, rest),
             6 => {
                 let (curr, tail) = read_bytes(rest)?;
                 let (new_s, end) = read_bytes(tail)?;
@@ -746,6 +733,21 @@ impl Response {
             other => Err(IpcError::UnknownKind(other)),
         }
     }
+}
+
+fn decode_set_app_locked(nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
+    let (raw_id, tail) = read_bytes(rest)?;
+    if tail.len() != 1 || tail[0] > 1 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let app_id = std::str::from_utf8(raw_id)
+        .map_err(|_| IpcError::MalformedPayload)?
+        .to_string();
+    Ok(Request::SetAppLocked {
+        nonce,
+        app_id,
+        locked: tail[0] == 1,
+    })
 }
 
 fn decode_set_app_mode(nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
