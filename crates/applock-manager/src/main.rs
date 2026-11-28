@@ -3,11 +3,12 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use applock_i18n::{Language, LockStrings, ManagerStrings};
@@ -232,18 +233,23 @@ fn fetch_locked_apps() -> HashMap<String, u64> {
 
 fn refresh_app_model(
     window: &ManagerWindow,
-    locked_cache: &Rc<RefCell<HashMap<String, u64>>>,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
     query: &str,
 ) {
     let locked = fetch_locked_apps();
-    (*locked_cache.borrow_mut()).clone_from(&locked);
+    if let Ok(mut guard) = locked_cache.lock() {
+        (*guard).clone_from(&locked);
+    }
     let locked_only = window.get_filter_locked_only();
     let entries =
         DISCOVERED_APPS.with(|cell| build_app_entries(&cell.borrow(), &locked, query, locked_only));
     window.set_apps(ModelRc::new(VecModel::from(entries)));
 }
 
-fn start_async_discovery(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashMap<String, u64>>>) {
+fn start_async_discovery(
+    window: &ManagerWindow,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+) {
     window.set_loading_apps(true);
     let weak_bg = window.as_weak();
     let _ = locked_cache;
@@ -284,11 +290,11 @@ fn start_async_discovery(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashM
 fn wire_gate_callbacks(
     window: &ManagerWindow,
     current_lang: &Rc<Cell<Language>>,
-    locked_cache: &Rc<RefCell<HashMap<String, u64>>>,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
 ) {
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_gate_submitted(move |secret| {
         let Some(w) = weak.upgrade() else {
             return;
@@ -316,7 +322,7 @@ fn wire_gate_callbacks(
         w.set_gate_pin("".into());
 
         let weak_bg = weak.clone();
-        let lock_ref_bg = Rc::clone(&lock_ref);
+        let lock_ref_bg = Arc::clone(&lock_ref);
         thread::spawn(move || {
             let resp = send_ipc(&req);
             let _ = slint::invoke_from_event_loop(move || {
@@ -360,7 +366,7 @@ fn wire_gate_callbacks(
 
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_setup_submitted(move |pin, confirm| {
         let Some(w) = weak.upgrade() else {
             return;
@@ -406,44 +412,52 @@ fn wire_gate_callbacks(
     });
 }
 
-fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashMap<String, u64>>>) {
+fn wire_apps_callbacks(
+    window: &ManagerWindow,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+) {
     let weak = window.as_weak();
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_search_changed(move |query| {
         let Some(w) = weak.upgrade() else {
             return;
         };
         let locked_only = w.get_filter_locked_only();
-        let entries = DISCOVERED_APPS.with(|cell| {
-            build_app_entries(
-                &cell.borrow(),
-                &lock_ref.borrow(),
-                query.as_str(),
-                locked_only,
-            )
-        });
+        let entries = lock_ref.lock().map_or_else(
+            |_| Vec::new(),
+            |guard| {
+                DISCOVERED_APPS.with(|cell| {
+                    build_app_entries(&cell.borrow(), &guard, query.as_str(), locked_only)
+                })
+            },
+        );
         w.set_apps(ModelRc::new(VecModel::from(entries)));
     });
 
     let weak = window.as_weak();
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_filter_locked_toggled(move |locked_only| {
         let Some(w) = weak.upgrade() else {
             return;
         };
-        let entries = DISCOVERED_APPS.with(|cell| {
-            build_app_entries(
-                &cell.borrow(),
-                &lock_ref.borrow(),
-                w.get_search_query().as_str(),
-                locked_only,
-            )
-        });
+        let entries = lock_ref.lock().map_or_else(
+            |_| Vec::new(),
+            |guard| {
+                DISCOVERED_APPS.with(|cell| {
+                    build_app_entries(
+                        &cell.borrow(),
+                        &guard,
+                        w.get_search_query().as_str(),
+                        locked_only,
+                    )
+                })
+            },
+        );
         w.set_apps(ModelRc::new(VecModel::from(entries)));
     });
 
     let weak = window.as_weak();
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_browse_exe_clicked(move || {
         let Some(w) = weak.upgrade() else {
             return;
@@ -477,7 +491,7 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashMap
     });
 
     let weak = window.as_weak();
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_toggle_app(move |app_id, locked| {
         let Some(w) = weak.upgrade() else {
             return;
@@ -489,7 +503,7 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashMap
     });
 
     let weak = window.as_weak();
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_cycle_app_mode(move |app_id, current_secs| {
         let Some(w) = weak.upgrade() else {
             return;
@@ -702,7 +716,7 @@ fn main() -> ExitCode {
 
     let current_lang = Rc::new(Cell::new(args.lang));
     let dark_mode = Rc::new(Cell::new(args.dark));
-    let locked_cache = Rc::new(RefCell::new(HashMap::<String, u64>::new()));
+    let locked_cache = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
 
     window.global::<Tokens>().set_dark_mode(args.dark);
     apply_strings(&window, args.lang);
