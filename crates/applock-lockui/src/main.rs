@@ -17,7 +17,9 @@ use applock_i18n::{Language, LockStrings};
 use applock_ipc::{OverlayUpdate, Request, Response, WindowVisibility};
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
-use applock_sys::window::{configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds};
+use applock_sys::window::{
+    activate_center_window, configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds,
+};
 
 #[allow(
     clippy::all,
@@ -236,6 +238,12 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
         slint::Timer::single_shot(Duration::from_millis(15), move || {
             if let Some(hwnd) = find_own_window_hwnd() {
                 configure_lock_overlay_hwnd(hwnd, b, true);
+            }
+        });
+    } else {
+        slint::Timer::single_shot(Duration::from_millis(15), move || {
+            if let Some(hwnd) = find_own_window_hwnd() {
+                activate_center_window(hwnd, 420, 290);
             }
         });
     }

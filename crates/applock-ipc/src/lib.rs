@@ -233,6 +233,13 @@ pub enum Request {
         /// Initial PIN/password bytes (redacted in `Debug` output).
         secret: Vec<u8>,
     },
+    /// Terminate a frozen target app (and its pending helper PIDs) after Cancel or 3 failed tries.
+    CancelLock {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target frozen process ID.
+        target_pid: u32,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -303,6 +310,11 @@ impl fmt::Debug for Request {
                 .debug_struct("SetupInitialCredential")
                 .field("nonce", nonce)
                 .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::CancelLock { nonce, target_pid } => f
+                .debug_struct("CancelLock")
+                .field("nonce", nonce)
+                .field("target_pid", target_pid)
                 .finish(),
         }
     }
@@ -470,6 +482,11 @@ impl Request {
                 out.extend_from_slice(nonce);
                 write_bytes(&mut out, secret)?;
             }
+            Self::CancelLock { nonce, target_pid } => {
+                out.push(13);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(&target_pid.to_le_bytes());
+            }
         }
         if out.len() > MAX_MESSAGE_BYTES {
             return Err(IpcError::InvalidLength);
@@ -569,6 +586,13 @@ impl Request {
                     nonce,
                     secret: secret_slice.to_vec(),
                 })
+            }
+            13 => {
+                if rest.len() != 4 {
+                    return Err(IpcError::MalformedPayload);
+                }
+                let target_pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                Ok(Self::CancelLock { nonce, target_pid })
             }
             other => Err(IpcError::UnknownKind(other)),
         }
@@ -965,6 +989,10 @@ mod tests {
             Request::SetupInitialCredential {
                 nonce,
                 secret: b"9876".to_vec(),
+            },
+            Request::CancelLock {
+                nonce,
+                target_pid: 4242,
             },
         ];
         for req in msgs {

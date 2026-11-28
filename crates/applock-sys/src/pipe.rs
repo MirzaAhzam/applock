@@ -307,4 +307,32 @@ mod tests {
         assert_eq!(resp, b"pong");
         Ok(())
     }
+
+    #[test]
+    fn event_push_pipe_works_when_client_connects_first() -> Result<(), WinError> {
+        let name = format!(r"\\.\pipe\AppLockTestEvents_{}", std::process::id());
+        let server = PipeServer::create(&name)?;
+        let name_clone = name;
+        let client_thread = std::thread::spawn(move || -> Result<Vec<u8>, WinError> {
+            let client = PipeClient::connect(&name_clone, 2000)?;
+            client.read_frame()
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = server.accept()?;
+        server.write_frame(b"lock_event")?;
+        server.disconnect();
+
+        let msg = match client_thread.join() {
+            Ok(out) => out?,
+            Err(_) => {
+                return Err(WinError {
+                    code: 1,
+                    context: "join",
+                })
+            }
+        };
+        assert_eq!(msg, b"lock_event");
+        Ok(())
+    }
 }

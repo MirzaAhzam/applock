@@ -620,12 +620,24 @@ fn wire_activity_callbacks(window: &ManagerWindow) {
     });
 }
 
+fn ensure_agent_running() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let agent = dir.join("applock-agent.exe");
+            if agent.exists() {
+                let _ = std::process::Command::new(agent).spawn();
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    ensure_agent_running();
     let args = parse_args(raw_args);
     let Ok(window) = ManagerWindow::new() else {
         return ExitCode::FAILURE;

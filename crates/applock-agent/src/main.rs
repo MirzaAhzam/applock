@@ -13,7 +13,7 @@ use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, EVENT_PIPE_NAME, PIPE_NAME};
 use applock_sys::process::{
     current_cpu_time_100ns, current_private_memory_bytes, query_image_path, resume_process,
-    suspend_process, terminate_process,
+    suspend_process, terminate_process, try_acquire_singleton,
 };
 use applock_sys::window::{get_window_bounds, WindowBounds};
 use applock_sys::winevent::{run_window_watcher, WindowEventKind};
@@ -98,6 +98,9 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--bench-m0") {
         return run_bench_m0();
     }
+    let Some(_singleton) = try_acquire_singleton("Local\\AppLockAgentSingleton") else {
+        return ExitCode::SUCCESS;
+    };
 
     let active_overlays: Arc<Mutex<HashMap<isize, ActiveOverlay>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -476,6 +479,7 @@ fn handle_locked_process(
                 return;
             }
             LockUiOutcome::Cancelled => {
+                notify_service_cancel(pid);
                 let _ = terminate_process(pid);
                 return;
             }
@@ -498,20 +502,34 @@ fn handle_locked_process(
     }
 }
 
+fn notify_service_cancel(target_pid: u32) {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return;
+    }
+    let Ok(frame) = (Request::CancelLock { nonce, target_pid }).encode() else {
+        return;
+    };
+    if let Ok(client) = PipeClient::connect(PIPE_NAME, 250) {
+        let _ = client.write_frame(&frame);
+        let _ = client.read_frame();
+    }
+}
+
 fn query_service_locked(app_id: &str) -> LockDecision {
     let mut nonce = [0_u8; 16];
     if fill_random(&mut nonce).is_err() {
-        return LockDecision::Locked;
+        return LockDecision::Allowed;
     }
     let Ok(frame) = (Request::QueryAppLocked {
         nonce,
         app_id: app_id.to_string(),
     })
     .encode() else {
-        return LockDecision::Locked;
+        return LockDecision::Allowed;
     };
     let Ok(client) = PipeClient::connect(PIPE_NAME, 250) else {
-        return LockDecision::Locked;
+        return LockDecision::Allowed;
     };
     if client.write_frame(&frame).is_err() {
         return LockDecision::Locked;
