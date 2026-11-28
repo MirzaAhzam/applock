@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.0](https://github.com/MirzaAhzam/applock/compare/v0.2.0...v0.3.0) (2026-11-28)
+
+
+### Features
+
+* **agent,docs:** add emergency exit shortcut and update README ([#27](https://github.com/MirzaAhzam/applock/issues/27)) ([fccbc9b](https://github.com/MirzaAhzam/applock/commit/fccbc9b5eab58b4bffc0584a6cf5fd65f2942781))
+* **cli:** support --version and -V on all binaries ([#26](https://github.com/MirzaAhzam/applock/issues/26)) ([c8c2d8a](https://github.com/MirzaAhzam/applock/commit/c8c2d8a5d4d3eedb245456d5aba8cf475a061c7c))
+* **core,service,manager:** add local rotated activity log ([#23](https://github.com/MirzaAhzam/applock/issues/23)) ([2c298ea](https://github.com/MirzaAhzam/applock/commit/2c298eae72e33a0b5e813f7970f5a6f5e6383ea7))
+* **lockui,agent:** scope lock overlay to target window bounds ([#18](https://github.com/MirzaAhzam/applock/issues/18)) ([3b6a36b](https://github.com/MirzaAhzam/applock/commit/3b6a36b7f822e58181e424ee49e8ccf8455a5f5b))
+* **manager,sys:** add installed apps discovery, icons, and instant lock toggles ([#20](https://github.com/MirzaAhzam/applock/issues/20)) ([2737439](https://github.com/MirzaAhzam/applock/commit/2737439088a99875b067dba88b3334fed62a88a1))
+* **service,manager,ipc:** wire per-app grace period mode ([#22](https://github.com/MirzaAhzam/applock/issues/22)) ([fe258b8](https://github.com/MirzaAhzam/applock/commit/fe258b8a4247792ef3c6b95ac737d24886910b14))
+* **service,manager:** remove default PIN and add first-run setup ([#24](https://github.com/MirzaAhzam/applock/issues/24)) ([152399d](https://github.com/MirzaAhzam/applock/commit/152399df82aa2743c88e9353ff84201287b2e120))
+
+
+### Bug Fixes
+
+* **agent,lockui:** relaunch lock UI on unexpected exit ([#25](https://github.com/MirzaAhzam/applock/issues/25)) ([3cd21b7](https://github.com/MirzaAhzam/applock/commit/3cd21b7aee85314f2f2477436541a8c3bc17c524))
+* **service,sys:** add Windows SCM service dispatcher ([#21](https://github.com/MirzaAhzam/applock/issues/21)) ([9959976](https://github.com/MirzaAhzam/applock/commit/99599763f1c61f262826545cf1bb99dc3ac4446f))
+
 ## [0.2.0](https://github.com/MirzaAhzam/applock/compare/v0.1.0...v0.2.0) (2026-11-27)
 
 
