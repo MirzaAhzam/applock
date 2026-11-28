@@ -6,6 +6,7 @@ export component LockWindow inherits Window {
     in property <string> prompt-instruction: "Enter your PIN or password to open";
     in property <string> pin-placeholder: "PIN or password";
     in property <string> unlock-label: "Unlock";
+    in property <string> checking-label: "Checking...";
     in property <string> cancel-label: "Cancel and close app";
     in property <string> error-text: "";
     in property <bool> is-locked-out: false;
@@ -18,8 +19,8 @@ export component LockWindow inherits Window {
     title: "AppLock";
     no-frame: true;
     always-on-top: true;
-    width: 420px;
-    height: 290px;
+    width: 440px;
+    height: 310px;
     background: #121413;
     default-font-family: Tokens.font-family;
 
@@ -43,10 +44,10 @@ export component LockWindow inherits Window {
         }
 
         Rectangle {
-            width: min(388px, parent.width - Tokens.space-md * 2);
-            height: min(260px, parent.height - Tokens.space-md * 2);
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
+            width: parent.width - Tokens.space-md * 2;
+            height: parent.height - Tokens.space-md * 2;
+            x: Tokens.space-md;
+            y: Tokens.space-md;
             background: Tokens.surface;
             border-color: Tokens.border;
             border-width: 1px;
@@ -75,6 +76,8 @@ export component LockWindow inherits Window {
                             height: 20px;
                             x: 10px;
                             y: 10px;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
                             fill: Tokens.accent;
                             commands: "M 12 2 C 9.24 2 7 4.24 7 7 L 7 10 L 5 10 L 5 21 L 19 21 L 19 10 L 17 10 L 17 7 C 17 4.24 14.76 2 12 2 Z M 9 7 C 9 5.34 10.34 4 12 4 C 13.66 4 15 5.34 15 7 L 15 10 L 9 10 Z";
                         }
@@ -220,7 +223,7 @@ export component LockWindow inherits Window {
                         }
 
                         Text {
-                            text: root.unlock-label;
+                            text: root.busy ? root.checking-label : root.unlock-label;
                             color: Tokens.on-accent;
                             font-size: Tokens.font-body;
                             font-weight: 600;

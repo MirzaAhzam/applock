@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use applock_i18n::{Language, LockStrings, ManagerStrings};
@@ -120,6 +121,7 @@ fn build_app_entries(
     discovered: &[AppRowState],
     locked_modes: &HashMap<String, u64>,
     query: &str,
+    locked_only: bool,
 ) -> Vec<AppEntry> {
     let q = query.trim().to_ascii_lowercase();
     let mut seen = HashSet::with_capacity(discovered.len());
@@ -127,12 +129,15 @@ fn build_app_entries(
 
     for row in discovered {
         seen.insert(row.id.clone());
+        let grace = locked_modes.get(&row.id).copied();
+        if locked_only && grace.is_none() {
+            continue;
+        }
         let matches = q.is_empty()
             || row.name.to_ascii_lowercase().contains(&q)
             || row.id.to_ascii_lowercase().contains(&q)
             || row.path.to_ascii_lowercase().contains(&q);
         if matches {
-            let grace = locked_modes.get(&row.id).copied();
             let secs = grace.unwrap_or(0);
             entries.push(AppEntry {
                 id: row.id.as_str().into(),
@@ -178,6 +183,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_setup_title(mgr_s.setup_title.into());
     window.set_setup_prompt(mgr_s.setup_prompt.into());
     window.set_setup_save_label(mgr_s.setup_save.into());
+    window.set_checking_label(lock_s.checking_status.into());
     window.set_gate_prompt(mgr_s.unlock_prompt.into());
     window.set_pin_placeholder(lock_s.pin_placeholder.into());
     window.set_unlock_label(lock_s.unlock_button.into());
@@ -188,6 +194,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_clear_log_label(mgr_s.clear_log.into());
     window.set_empty_log_label(mgr_s.empty_log.into());
     window.set_search_placeholder(mgr_s.search_placeholder.into());
+    window.set_filter_locked_label(mgr_s.filter_locked.into());
     window.set_add_placeholder(mgr_s.add_placeholder.into());
     window.set_add_button_label(mgr_s.add_button.into());
     window.set_browse_button_label(mgr_s.browse_button.into());
@@ -226,16 +233,20 @@ fn fetch_locked_apps() -> HashMap<String, u64> {
 
 fn refresh_app_model(
     window: &ManagerWindow,
-    locked_cache: &Rc<RefCell<HashMap<String, u64>>>,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
     query: &str,
 ) {
     let locked = fetch_locked_apps();
-    (*locked_cache.borrow_mut()).clone_from(&locked);
-    let entries = DISCOVERED_APPS.with(|cell| build_app_entries(&cell.borrow(), &locked, query));
+    if let Ok(mut guard) = locked_cache.lock() {
+        (*guard).clone_from(&locked);
+    }
+    let locked_only = window.get_filter_locked_only();
+    let entries =
+        DISCOVERED_APPS.with(|cell| build_app_entries(&cell.borrow(), &locked, query, locked_only));
     window.set_apps(ModelRc::new(VecModel::from(entries)));
 }
 
-fn start_async_discovery(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashMap<String, u64>>>) {
+fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
     window.set_loading_apps(true);
     let weak_bg = window.as_weak();
     let _ = locked_cache;
@@ -258,8 +269,14 @@ fn start_async_discovery(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashM
                 });
                 w.set_loading_apps(false);
                 let locked = fetch_locked_apps();
+                let locked_only = w.get_filter_locked_only();
                 let entries = DISCOVERED_APPS.with(|cell| {
-                    build_app_entries(&cell.borrow(), &locked, w.get_search_query().as_str())
+                    build_app_entries(
+                        &cell.borrow(),
+                        &locked,
+                        w.get_search_query().as_str(),
+                        locked_only,
+                    )
                 });
                 w.set_apps(ModelRc::new(VecModel::from(entries)));
             }
@@ -270,15 +287,18 @@ fn start_async_discovery(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashM
 fn wire_gate_callbacks(
     window: &ManagerWindow,
     current_lang: &Rc<Cell<Language>>,
-    locked_cache: &Rc<RefCell<HashMap<String, u64>>>,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
 ) {
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_gate_submitted(move |secret| {
         let Some(w) = weak.upgrade() else {
             return;
         };
+        if w.get_gate_busy() {
+            return;
+        }
         let lock_s = LockStrings::load(lang_cell.get());
         if secret.is_empty() {
             w.set_gate_error(lock_s.wrong_credential.into());
@@ -289,45 +309,69 @@ fn wire_gate_callbacks(
             w.set_gate_error(lock_s.service_offline.into());
             return;
         }
+        w.set_gate_busy(true);
+        w.set_gate_error("".into());
         let req = Request::VerifyCredential {
             nonce,
             target_pid: 0,
             secret: secret.as_bytes().to_vec(),
         };
         w.set_gate_pin("".into());
-        match send_ipc(&req) {
-            Some(Response::CredentialResult {
-                nonce: r_nonce,
-                allowed: true,
-                ..
-            }) if r_nonce == nonce => {
-                w.set_gate_error("".into());
-                w.set_unlocked(true);
-                refresh_app_model(&w, &lock_ref, w.get_search_query().as_str());
-                start_async_discovery(&w, &lock_ref);
-            }
-            Some(Response::CredentialResult {
-                nonce: r_nonce,
-                allowed: false,
-                lockout_remaining_secs,
-            }) if r_nonce == nonce => {
-                if lockout_remaining_secs > 0 {
-                    let msg = format!(
-                        "{} {}{}",
-                        lock_s.lockout_prefix, lockout_remaining_secs, lock_s.seconds_suffix
-                    );
-                    w.set_gate_error(msg.into());
-                } else {
-                    w.set_gate_error(lock_s.wrong_credential.into());
+
+        let weak_bg = weak.clone();
+        let lock_ref_bg = Arc::clone(&lock_ref);
+        thread::spawn(move || {
+            let resp = send_ipc(&req);
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(w) = weak_bg.upgrade() else {
+                    return;
+                };
+                w.set_gate_busy(false);
+                match resp {
+                    Some(Response::CredentialResult {
+                        nonce: r_nonce,
+                        allowed: true,
+                        ..
+                    }) if r_nonce == nonce => {
+                        w.set_gate_error("".into());
+                        w.set_unlocked(true);
+                        refresh_app_model(&w, &lock_ref_bg, w.get_search_query().as_str());
+                        start_async_discovery(&w, &lock_ref_bg);
+                    }
+                    Some(Response::CredentialResult {
+                        nonce: r_nonce,
+                        allowed: false,
+                        lockout_remaining_secs,
+                    }) if r_nonce == nonce => {
+                        if lockout_remaining_secs > 0 {
+                            let msg = format!(
+                                "{} {}{}",
+                                lock_s.lockout_prefix,
+                                lockout_remaining_secs,
+                                lock_s.seconds_suffix
+                            );
+                            w.set_gate_error(msg.into());
+                        } else {
+                            w.set_gate_error(lock_s.wrong_credential.into());
+                        }
+                    }
+                    _ => w.set_gate_error(lock_s.service_offline.into()),
                 }
-            }
-            _ => w.set_gate_error(lock_s.service_offline.into()),
-        }
+            });
+        });
     });
 
+    wire_setup_callback(window, current_lang, locked_cache);
+}
+
+fn wire_setup_callback(
+    window: &ManagerWindow,
+    current_lang: &Rc<Cell<Language>>,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+) {
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_setup_submitted(move |pin, confirm| {
         let Some(w) = weak.upgrade() else {
             return;
@@ -373,20 +417,49 @@ fn wire_gate_callbacks(
     });
 }
 
-fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashMap<String, u64>>>) {
+fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
     let weak = window.as_weak();
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_search_changed(move |query| {
         let Some(w) = weak.upgrade() else {
             return;
         };
-        let entries = DISCOVERED_APPS
-            .with(|cell| build_app_entries(&cell.borrow(), &lock_ref.borrow(), query.as_str()));
+        let locked_only = w.get_filter_locked_only();
+        let entries = lock_ref.lock().map_or_else(
+            |_| Vec::new(),
+            |guard| {
+                DISCOVERED_APPS.with(|cell| {
+                    build_app_entries(&cell.borrow(), &guard, query.as_str(), locked_only)
+                })
+            },
+        );
         w.set_apps(ModelRc::new(VecModel::from(entries)));
     });
 
     let weak = window.as_weak();
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
+    window.on_filter_locked_toggled(move |locked_only| {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        let entries = lock_ref.lock().map_or_else(
+            |_| Vec::new(),
+            |guard| {
+                DISCOVERED_APPS.with(|cell| {
+                    build_app_entries(
+                        &cell.borrow(),
+                        &guard,
+                        w.get_search_query().as_str(),
+                        locked_only,
+                    )
+                })
+            },
+        );
+        w.set_apps(ModelRc::new(VecModel::from(entries)));
+    });
+
+    let weak = window.as_weak();
+    let lock_ref = Arc::clone(locked_cache);
     window.on_browse_exe_clicked(move || {
         let Some(w) = weak.upgrade() else {
             return;
@@ -420,7 +493,7 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashMap
     });
 
     let weak = window.as_weak();
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_toggle_app(move |app_id, locked| {
         let Some(w) = weak.upgrade() else {
             return;
@@ -432,7 +505,7 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashMap
     });
 
     let weak = window.as_weak();
-    let lock_ref = Rc::clone(locked_cache);
+    let lock_ref = Arc::clone(locked_cache);
     window.on_cycle_app_mode(move |app_id, current_secs| {
         let Some(w) = weak.upgrade() else {
             return;
@@ -645,7 +718,7 @@ fn main() -> ExitCode {
 
     let current_lang = Rc::new(Cell::new(args.lang));
     let dark_mode = Rc::new(Cell::new(args.dark));
-    let locked_cache = Rc::new(RefCell::new(HashMap::<String, u64>::new()));
+    let locked_cache = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
 
     window.global::<Tokens>().set_dark_mode(args.dark);
     apply_strings(&window, args.lang);
@@ -695,9 +768,12 @@ mod tests {
             },
         ];
         let locked = HashMap::from([("whatsapp.exe".to_string(), 300)]);
-        let all = build_app_entries(&list, &locked, "");
+        let all = build_app_entries(&list, &locked, "", false);
         assert_eq!(all.len(), 2);
-        let filtered = build_app_entries(&list, &locked, "whats");
+        let locked_only = build_app_entries(&list, &locked, "", true);
+        assert_eq!(locked_only.len(), 1);
+        assert_eq!(locked_only[0].name.as_str(), "WhatsApp");
+        let filtered = build_app_entries(&list, &locked, "whats", false);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name.as_str(), "WhatsApp");
         assert!(filtered[0].locked);

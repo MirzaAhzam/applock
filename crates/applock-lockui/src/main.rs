@@ -6,9 +6,8 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::cell::Cell;
 use std::process::ExitCode;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -227,7 +226,7 @@ fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockS
     } else {
         slint::Timer::single_shot(Duration::from_millis(15), move || {
             if let Some(hwnd) = find_own_window_hwnd() {
-                activate_center_window(hwnd, 420, 290);
+                activate_center_window(hwnd, 440, 310);
             }
         });
     }
@@ -236,6 +235,7 @@ fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockS
     window.set_prompt_instruction(strings.prompt_instruction.clone().into());
     window.set_pin_placeholder(strings.pin_placeholder.clone().into());
     window.set_unlock_label(strings.unlock_button.clone().into());
+    window.set_checking_label(strings.checking_status.clone().into());
     window.set_cancel_label(strings.cancel_button.clone().into());
 }
 
@@ -259,15 +259,15 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
         spawn_overlay_listener(&window, pipe_name, Arc::clone(&current_bounds));
     }
 
-    let unlocked = Rc::new(Cell::new(false));
-    let cancelled = Rc::new(Cell::new(false));
-    let failed_attempts = Rc::new(Cell::new(0_u8));
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let failed_attempts = Arc::new(AtomicU8::new(0));
     let weak = window.as_weak();
-    let unlocked_cb = Rc::clone(&unlocked);
-    let cancelled_unlock = Rc::clone(&cancelled);
-    let cancelled_cb = Rc::clone(&cancelled);
-    let failed_attempts_cb = Rc::clone(&failed_attempts);
-    let strings_cb = strings.clone();
+    let unlocked_cb = Arc::clone(&unlocked);
+    let cancelled_unlock = Arc::clone(&cancelled);
+    let cancelled_cb = Arc::clone(&cancelled);
+    let failed_attempts_cb = Arc::clone(&failed_attempts);
+    let strings_cb = strings;
     let target_pid = args.pid;
 
     window.on_unlock_submitted(move |secret| {
@@ -281,38 +281,50 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
 
         w.set_busy(true);
         w.set_error_text("".into());
-
-        let outcome = verify_with_service(target_pid, secret.as_str());
-        w.set_busy(false);
+        let secret_owned = secret.to_string();
         w.set_secret_input("".into());
 
-        match outcome {
-            VerifyOutcome::Allowed => {
-                unlocked_cb.set(true);
-                let _ = slint::quit_event_loop();
-            }
-            VerifyOutcome::Denied {
-                lockout_remaining_secs,
-            } => {
-                let attempts = failed_attempts_cb.get().saturating_add(1);
-                failed_attempts_cb.set(attempts);
-                if attempts >= 3 || lockout_remaining_secs > 0 {
-                    cancelled_unlock.set(true);
-                    let _ = slint::quit_event_loop();
+        let weak_ui = weak.clone();
+        let unlocked_bg = Arc::clone(&unlocked_cb);
+        let cancelled_bg = Arc::clone(&cancelled_unlock);
+        let attempts_bg = Arc::clone(&failed_attempts_cb);
+        let strings_bg = strings_cb.clone();
+
+        thread::spawn(move || {
+            let outcome = verify_with_service(target_pid, &secret_owned);
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(w) = weak_ui.upgrade() else {
                     return;
+                };
+                w.set_busy(false);
+                match outcome {
+                    VerifyOutcome::Allowed => {
+                        unlocked_bg.store(true, Ordering::Release);
+                        let _ = slint::quit_event_loop();
+                    }
+                    VerifyOutcome::Denied {
+                        lockout_remaining_secs,
+                    } => {
+                        let attempts = attempts_bg.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+                        if attempts >= 3 || lockout_remaining_secs > 0 {
+                            cancelled_bg.store(true, Ordering::Release);
+                            let _ = slint::quit_event_loop();
+                            return;
+                        }
+                        w.set_is_locked_out(false);
+                        w.set_error_text(strings_bg.wrong_credential.clone().into());
+                    }
+                    VerifyOutcome::ServiceUnavailable => {
+                        w.set_is_locked_out(false);
+                        w.set_error_text(strings_bg.service_offline.clone().into());
+                    }
                 }
-                w.set_is_locked_out(false);
-                w.set_error_text(strings_cb.wrong_credential.clone().into());
-            }
-            VerifyOutcome::ServiceUnavailable => {
-                w.set_is_locked_out(false);
-                w.set_error_text(strings_cb.service_offline.clone().into());
-            }
-        }
+            });
+        });
     });
 
     window.on_cancelled(move || {
-        cancelled_cb.set(true);
+        cancelled_cb.store(true, Ordering::Release);
         let _ = slint::quit_event_loop();
     });
 
@@ -320,9 +332,9 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    if unlocked.get() {
+    if unlocked.load(Ordering::Acquire) {
         ExitCode::SUCCESS
-    } else if cancelled.get() {
+    } else if cancelled.load(Ordering::Acquire) {
         ExitCode::from(2)
     } else {
         ExitCode::FAILURE
@@ -359,33 +371,25 @@ fn apply_overlay_update(
     update: OverlayUpdate,
 ) {
     let visible = update.visibility == WindowVisibility::Visible;
-    let new_bounds = WindowBounds {
-        left: update.rect.x,
-        top: update.rect.y,
-        width: update.rect.width,
-        height: update.rect.height,
-    };
-    if visible && new_bounds.width > 0 && new_bounds.height > 0 {
-        if let Ok(mut g) = bounds_state.lock() {
-            *g = new_bounds;
-        }
-    }
-    let effective_bounds = bounds_state.lock().map(|g| *g).unwrap_or(new_bounds);
+    let _ = bounds_state;
     let weak_ui = weak_win.clone();
     let _ = slint::invoke_from_event_loop(move || {
-        if let Some(w) = weak_ui.upgrade() {
-            if visible && effective_bounds.width > 0 && effective_bounds.height > 0 {
-                w.window().set_position(slint::PhysicalPosition::new(
-                    effective_bounds.left,
-                    effective_bounds.top,
-                ));
-                w.window().set_size(slint::PhysicalSize::new(
-                    u32::try_from(effective_bounds.width).unwrap_or(420),
-                    u32::try_from(effective_bounds.height).unwrap_or(290),
-                ));
-            }
+        if let Some(_w) = weak_ui.upgrade() {
             if let Some(hwnd) = find_own_window_hwnd() {
-                configure_lock_overlay_hwnd(hwnd, effective_bounds, visible);
+                if visible {
+                    activate_center_window(hwnd, 440, 310);
+                } else {
+                    configure_lock_overlay_hwnd(
+                        hwnd,
+                        WindowBounds {
+                            left: 0,
+                            top: 0,
+                            width: 440,
+                            height: 310,
+                        },
+                        false,
+                    );
+                }
             }
         }
     });
