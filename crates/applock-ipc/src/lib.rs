@@ -360,6 +360,15 @@ pub enum Response {
         /// `true` if a credential is already configured (or tamper-locked).
         configured: bool,
     },
+    /// Service-to-agent event when ETW freezes a newly launched locked app.
+    LockEvent {
+        /// Per-event random nonce.
+        nonce: [u8; 16],
+        /// Frozen process ID.
+        pid: u32,
+        /// Normalized executable name (e.g. `notepad.exe`).
+        app_id: String,
+    },
     /// Generic acknowledgement (`SetAppLocked`).
     Ack {
         /// Matching request nonce.
@@ -631,6 +640,12 @@ impl Response {
                 out.extend_from_slice(nonce);
                 out.push(u8::from(*configured));
             }
+            Self::LockEvent { nonce, pid, app_id } => {
+                out.push(109);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(&pid.to_le_bytes());
+                write_bytes(&mut out, app_id.as_bytes())?;
+            }
             Self::Ack { nonce, ok } => {
                 out.push(105);
                 out.extend_from_slice(nonce);
@@ -723,6 +738,7 @@ impl Response {
                     configured: rest[0] == 1,
                 })
             }
+            109 => decode_lock_event(nonce, rest),
             255 => {
                 if rest.len() != 2 {
                     return Err(IpcError::MalformedPayload);
@@ -733,6 +749,21 @@ impl Response {
             other => Err(IpcError::UnknownKind(other)),
         }
     }
+}
+
+fn decode_lock_event(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
+    if rest.len() < 4 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    let (raw_id, tail) = read_bytes(&rest[4..])?;
+    if !tail.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    let app_id = std::str::from_utf8(raw_id)
+        .map_err(|_| IpcError::MalformedPayload)?
+        .to_string();
+    Ok(Response::LockEvent { nonce, pid, app_id })
 }
 
 fn decode_set_app_locked(nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
@@ -965,6 +996,12 @@ mod tests {
             configured: false,
         };
         assert_eq!(Response::decode(&cred_status.encode()?)?, cred_status);
+        let lock_ev = Response::LockEvent {
+            nonce,
+            pid: 4242,
+            app_id: "notepad.exe".to_string(),
+        };
+        assert_eq!(Response::decode(&lock_ev.encode()?)?, lock_ev);
         let list_act = Request::ListActivityLog { nonce, limit: 50 };
         assert_eq!(Request::decode(&list_act.encode()?)?, list_act);
         let clear_act = Request::ClearActivityLog { nonce };
