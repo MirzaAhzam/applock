@@ -91,6 +91,10 @@ fn send_overlay_update(pipe_name: &str, rect: WindowRect, visibility: WindowVisi
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|a| a == "--bench-m0") {
         return run_bench_m0();
     }
