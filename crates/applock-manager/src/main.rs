@@ -415,7 +415,12 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Rc<RefCell<HashMap
         };
         let locked_only = w.get_filter_locked_only();
         let entries = DISCOVERED_APPS.with(|cell| {
-            build_app_entries(&cell.borrow(), &lock_ref.borrow(), query.as_str(), locked_only)
+            build_app_entries(
+                &cell.borrow(),
+                &lock_ref.borrow(),
+                query.as_str(),
+                locked_only,
+            )
         });
         w.set_apps(ModelRc::new(VecModel::from(entries)));
     });
