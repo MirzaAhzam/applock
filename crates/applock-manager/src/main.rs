@@ -175,6 +175,9 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     let mgr_s = ManagerStrings::load(lang);
     window.global::<Tokens>().set_rtl(lang.is_rtl());
     window.set_window_title(mgr_s.title.into());
+    window.set_setup_title(mgr_s.setup_title.into());
+    window.set_setup_prompt(mgr_s.setup_prompt.into());
+    window.set_setup_save_label(mgr_s.setup_save.into());
     window.set_gate_prompt(mgr_s.unlock_prompt.into());
     window.set_pin_placeholder(lock_s.pin_placeholder.into());
     window.set_unlock_label(lock_s.unlock_button.into());
@@ -317,6 +320,53 @@ fn wire_gate_callbacks(
                 } else {
                     w.set_gate_error(lock_s.wrong_credential.into());
                 }
+            }
+            _ => w.set_gate_error(lock_s.service_offline.into()),
+        }
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    let lock_ref = Rc::clone(locked_cache);
+    window.on_setup_submitted(move |pin, confirm| {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        let lock_s = LockStrings::load(lang_cell.get());
+        let mgr_s = ManagerStrings::load(lang_cell.get());
+        if pin.len() < 4 {
+            w.set_gate_error(mgr_s.pin_too_short.into());
+            return;
+        }
+        if pin != confirm {
+            w.set_gate_error(mgr_s.pin_mismatch.into());
+            return;
+        }
+        let mut nonce = [0_u8; 16];
+        if fill_random(&mut nonce).is_err() {
+            w.set_gate_error(lock_s.service_offline.into());
+            return;
+        }
+        let req = Request::SetupInitialCredential {
+            nonce,
+            secret: pin.as_bytes().to_vec(),
+        };
+        w.set_setup_pin_input("".into());
+        w.set_setup_confirm_input("".into());
+        match send_ipc(&req) {
+            Some(Response::Ack {
+                nonce: r_nonce,
+                ok: true,
+            }) if r_nonce == nonce => {
+                w.set_gate_error("".into());
+                w.set_needs_setup(false);
+                w.set_unlocked(true);
+                refresh_app_model(&w, &lock_ref, w.get_search_query().as_str());
+                start_async_discovery(&w, &lock_ref);
+            }
+            Some(Response::Ack { .. }) => {
+                w.set_needs_setup(false);
+                w.set_gate_error(lock_s.wrong_credential.into());
             }
             _ => w.set_gate_error(lock_s.service_offline.into()),
         }
@@ -582,6 +632,19 @@ fn main() -> ExitCode {
 
     window.global::<Tokens>().set_dark_mode(args.dark);
     apply_strings(&window, args.lang);
+
+    let mut init_nonce = [0_u8; 16];
+    if fill_random(&mut init_nonce).is_ok() {
+        if let Some(Response::CredentialStatus {
+            nonce: r_nonce,
+            configured: false,
+        }) = send_ipc(&Request::HasCredential { nonce: init_nonce })
+        {
+            if r_nonce == init_nonce {
+                window.set_needs_setup(true);
+            }
+        }
+    }
 
     wire_gate_callbacks(&window, &current_lang, &locked_cache);
     wire_apps_callbacks(&window, &locked_cache);

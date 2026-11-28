@@ -20,8 +20,14 @@ export struct ActivityRow {
 }
 
 export component ManagerWindow inherits Window {
-    // Gate state
+    // Gate state & first-run setup
     in property <bool> unlocked: false;
+    in-out property <bool> needs-setup: false;
+    in property <string> setup-title: "Create your PIN or password";
+    in property <string> setup-prompt: "Set a PIN or password (at least 4 characters) before locking apps.";
+    in property <string> setup-save-label: "Save and continue";
+    in-out property <string> setup-pin-input: "";
+    in-out property <string> setup-confirm-input: "";
     in property <string> gate-prompt: "Enter your PIN or password to open AppLock Manager.";
     in property <string> pin-placeholder: "PIN or password";
     in property <string> unlock-label: "Unlock";
@@ -75,6 +81,7 @@ export component ManagerWindow inherits Window {
     in property <string> limits-disk: "";
 
     callback gate-submitted(string);
+    callback setup-submitted(string, string);
     callback search-changed(string);
     callback add-app-submitted(string);
     callback browse-exe-clicked();
@@ -94,7 +101,151 @@ export component ManagerWindow inherits Window {
     background: Tokens.bg;
     default-font-family: Tokens.font-family;
 
-    if !root.unlocked: Rectangle {
+    if !root.unlocked && root.needs-setup: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Tokens.bg;
+
+        Rectangle {
+            width: 420px;
+            height: 310px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Tokens.surface;
+            border-color: Tokens.border;
+            border-width: 1px;
+            border-radius: Tokens.radius-dialog;
+
+            VerticalLayout {
+                padding: Tokens.space-lg;
+                spacing: Tokens.space-md;
+
+                Text {
+                    text: root.setup-title;
+                    color: Tokens.text;
+                    font-size: Tokens.font-title;
+                    font-weight: 600;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+
+                Text {
+                    text: root.setup-prompt;
+                    color: Tokens.text-muted;
+                    font-size: Tokens.font-body;
+                    wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+
+                Rectangle {
+                    height: 38px;
+                    background: Tokens.surface;
+                    border-radius: Tokens.radius-control;
+                    border-width: setup-pin-field.has-focus || root.gate-error != "" ? Tokens.focus-ring : 1px;
+                    border-color: root.gate-error != "" ? Tokens.danger : (setup-pin-field.has-focus ? Tokens.accent : Tokens.border);
+
+                    setup-pin-field := TextInput {
+                        x: Tokens.space-sm;
+                        width: parent.width - Tokens.space-sm * 2;
+                        height: 100%;
+                        text <=> root.setup-pin-input;
+                        input-type: password;
+                        color: Tokens.text;
+                        font-size: Tokens.font-body;
+                        vertical-alignment: center;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                    }
+
+                    if root.setup-pin-input == "": Text {
+                        x: Tokens.space-sm;
+                        width: parent.width - Tokens.space-sm * 2;
+                        height: 100%;
+                        text: root.pin-placeholder;
+                        color: Tokens.text-muted;
+                        font-size: Tokens.font-body;
+                        vertical-alignment: center;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                    }
+                }
+
+                Rectangle {
+                    height: 38px;
+                    background: Tokens.surface;
+                    border-radius: Tokens.radius-control;
+                    border-width: setup-confirm-field.has-focus ? Tokens.focus-ring : 1px;
+                    border-color: setup-confirm-field.has-focus ? Tokens.accent : Tokens.border;
+
+                    setup-confirm-field := TextInput {
+                        x: Tokens.space-sm;
+                        width: parent.width - Tokens.space-sm * 2;
+                        height: 100%;
+                        text <=> root.setup-confirm-input;
+                        input-type: password;
+                        color: Tokens.text;
+                        font-size: Tokens.font-body;
+                        vertical-alignment: center;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                        accepted => {
+                            root.setup-submitted(root.setup-pin-input, root.setup-confirm-input);
+                        }
+                    }
+
+                    if root.setup-confirm-input == "": Text {
+                        x: Tokens.space-sm;
+                        width: parent.width - Tokens.space-sm * 2;
+                        height: 100%;
+                        text: root.confirm-pin-label;
+                        color: Tokens.text-muted;
+                        font-size: Tokens.font-body;
+                        vertical-alignment: center;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                    }
+                }
+
+                if root.gate-error != "": Text {
+                    text: root.gate-error;
+                    color: Tokens.danger;
+                    font-size: Tokens.font-caption;
+                    wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+
+                Rectangle {
+                    height: 38px;
+                    border-radius: Tokens.radius-control;
+                    background: setup-btn-touch.pressed ? Tokens.text : Tokens.accent;
+                    border-width: setup-btn-focus.has-focus ? Tokens.focus-ring : 0px;
+                    border-color: Tokens.text;
+
+                    setup-btn-focus := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == Key.Return || event.text == " ") {
+                                root.setup-submitted(root.setup-pin-input, root.setup-confirm-input);
+                                accept
+                            }
+                            reject
+                        }
+                    }
+
+                    setup-btn-touch := TouchArea {
+                        clicked => {
+                            root.setup-submitted(root.setup-pin-input, root.setup-confirm-input);
+                        }
+                    }
+
+                    Text {
+                        text: root.setup-save-label;
+                        color: Tokens.on-accent;
+                        font-size: Tokens.font-body;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    if !root.unlocked && !root.needs-setup: Rectangle {
         width: 100%;
         height: 100%;
         background: Tokens.bg;
