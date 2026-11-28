@@ -17,7 +17,9 @@ use applock_i18n::{Language, LockStrings};
 use applock_ipc::{OverlayUpdate, Request, Response, WindowVisibility};
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
-use applock_sys::window::{configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds};
+use applock_sys::window::{
+    activate_center_window, configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds,
+};
 
 #[allow(
     clippy::all,
@@ -204,13 +206,7 @@ fn main() -> ExitCode {
     run_lockui(&args)
 }
 
-fn run_lockui(args: &CliArgs) -> ExitCode {
-    let strings = LockStrings::load(args.lang);
-
-    let Ok(window) = LockWindow::new() else {
-        return ExitCode::FAILURE;
-    };
-
+fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockStrings) {
     let tokens = window.global::<Tokens>();
     tokens.set_dark_mode(args.dark);
     tokens.set_rtl(args.lang.is_rtl());
@@ -223,7 +219,34 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
             u32::try_from(b.width).unwrap_or(420),
             u32::try_from(b.height).unwrap_or(290),
         ));
+        slint::Timer::single_shot(Duration::from_millis(15), move || {
+            if let Some(hwnd) = find_own_window_hwnd() {
+                configure_lock_overlay_hwnd(hwnd, b, true);
+            }
+        });
+    } else {
+        slint::Timer::single_shot(Duration::from_millis(15), move || {
+            if let Some(hwnd) = find_own_window_hwnd() {
+                activate_center_window(hwnd, 420, 290);
+            }
+        });
     }
+
+    window.set_app_name(args.app_name.clone().into());
+    window.set_prompt_instruction(strings.prompt_instruction.clone().into());
+    window.set_pin_placeholder(strings.pin_placeholder.clone().into());
+    window.set_unlock_label(strings.unlock_button.clone().into());
+    window.set_cancel_label(strings.cancel_button.clone().into());
+}
+
+fn run_lockui(args: &CliArgs) -> ExitCode {
+    let strings = LockStrings::load(args.lang);
+
+    let Ok(window) = LockWindow::new() else {
+        return ExitCode::FAILURE;
+    };
+
+    configure_initial_window(&window, args, &strings);
 
     let current_bounds = Arc::new(Mutex::new(args.bounds.unwrap_or(WindowBounds {
         left: 100,
@@ -232,23 +255,9 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
         height: 290,
     })));
 
-    if let Some(b) = args.bounds {
-        slint::Timer::single_shot(Duration::from_millis(15), move || {
-            if let Some(hwnd) = find_own_window_hwnd() {
-                configure_lock_overlay_hwnd(hwnd, b, true);
-            }
-        });
-    }
-
     if let Some(pipe_name) = args.overlay_pipe.clone() {
         spawn_overlay_listener(&window, pipe_name, Arc::clone(&current_bounds));
     }
-
-    window.set_app_name(args.app_name.clone().into());
-    window.set_prompt_instruction(strings.prompt_instruction.clone().into());
-    window.set_pin_placeholder(strings.pin_placeholder.clone().into());
-    window.set_unlock_label(strings.unlock_button.clone().into());
-    window.set_cancel_label(strings.cancel_button.clone().into());
 
     let unlocked = Rc::new(Cell::new(false));
     let cancelled = Rc::new(Cell::new(false));

@@ -33,6 +33,7 @@ struct ServiceState {
     rules: RuleEngine,
     activity: ActivityLog,
     tamper_locked: bool,
+    pending_pids: HashMap<String, Vec<u32>>,
 }
 
 impl ServiceState {
@@ -392,32 +393,65 @@ fn handle_change_pin(
     (save_atomic(&path_clone, &cfg_clone).is_ok(), 0)
 }
 
+fn resolve_app_id(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    query_image_path(pid).ok().and_then(|p| {
+        Path::new(&p)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+    })
+}
+
+fn drain_pending_pids(state: &Arc<Mutex<ServiceState>>, app_id: &str) -> Vec<u32> {
+    state
+        .lock()
+        .ok()
+        .and_then(|mut g| g.pending_pids.remove(app_id))
+        .unwrap_or_default()
+}
+
 fn handle_verify_credential(
     state: &Arc<Mutex<ServiceState>>,
     nonce: [u8; 16],
     target_pid: u32,
     secret: &[u8],
 ) -> Response {
-    let resolved_app = if target_pid == 0 {
-        None
-    } else {
-        query_image_path(target_pid).ok().and_then(|p| {
-            Path::new(&p)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_ascii_lowercase)
-        })
-    };
+    let resolved_app = resolve_app_id(target_pid);
     let (allowed, lockout_remaining_secs) =
         verify_and_update(state, secret, resolved_app.as_deref());
     if allowed && target_pid != 0 {
         let _ = resume_process(target_pid);
+        if let Some(app_id) = resolved_app.as_deref() {
+            for extra_pid in drain_pending_pids(state, app_id) {
+                if extra_pid != target_pid {
+                    let _ = resume_process(extra_pid);
+                }
+            }
+        }
     }
     Response::CredentialResult {
         nonce,
         allowed,
         lockout_remaining_secs,
     }
+}
+
+fn handle_cancel_lock(state: &Arc<Mutex<ServiceState>>, target_pid: u32) -> bool {
+    if target_pid == 0 {
+        return false;
+    }
+    if let Some(app_id) = resolve_app_id(target_pid) {
+        for extra_pid in drain_pending_pids(state, &app_id) {
+            if extra_pid != target_pid {
+                let _ = terminate_process(extra_pid);
+            }
+        }
+    }
+    let _ = terminate_process(target_pid);
+    true
 }
 
 fn list_app_modes_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) -> Response {
@@ -553,6 +587,10 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             nonce,
             ok: handle_setup_initial_credential(state, &secret),
         },
+        Ok(Request::CancelLock { nonce, target_pid }) => Response::Ack {
+            nonce,
+            ok: handle_cancel_lock(state, target_pid),
+        },
         Err(_) => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -576,6 +614,7 @@ fn run_service(args: &[String]) -> ExitCode {
         rules,
         activity,
         tamper_locked,
+        pending_pids: HashMap::new(),
     }));
 
     spawn_pipe_server(Arc::clone(&state));
@@ -592,11 +631,18 @@ fn run_service(args: &[String]) -> ExitCode {
         if exe_name.is_empty() {
             return;
         }
-        let should_lock = state_etw
-            .lock()
-            .map_or(true, |g| g.should_lock_app(&exe_name, now_unix_secs()));
-        if should_lock && suspend_process(pid).is_ok() {
-            let _ = tx.send((pid, exe_name));
+        let Ok(mut guard) = state_etw.lock() else {
+            return;
+        };
+        if !guard.should_lock_app(&exe_name, now_unix_secs()) {
+            return;
+        }
+        if suspend_process(pid).is_ok() {
+            let list = guard.pending_pids.entry(exe_name.clone()).or_default();
+            list.push(pid);
+            if list.len() == 1 {
+                let _ = tx.send((pid, exe_name));
+            }
         }
     }) {
         Ok(s) => s,
@@ -606,15 +652,21 @@ fn run_service(args: &[String]) -> ExitCode {
         }
     };
 
-    dispatch_lock_events(rx);
+    dispatch_lock_events(rx, &state);
 
     ExitCode::SUCCESS
 }
 
-fn dispatch_lock_events(rx: std::sync::mpsc::Receiver<(u32, String)>) {
+fn dispatch_lock_events(
+    rx: std::sync::mpsc::Receiver<(u32, String)>,
+    state: &Arc<Mutex<ServiceState>>,
+) {
     let Ok(server) = PipeServer::create(EVENT_PIPE_NAME) else {
         eprintln!("Warning: could not bind event pipe {EVENT_PIPE_NAME}");
-        for (pid, _) in rx {
+        for (pid, exe_name) in rx {
+            for extra in drain_pending_pids(state, &exe_name) {
+                let _ = terminate_process(extra);
+            }
             let _ = terminate_process(pid);
         }
         return;
@@ -624,15 +676,21 @@ fn dispatch_lock_events(rx: std::sync::mpsc::Receiver<(u32, String)>) {
     for (pid, exe_name) in rx {
         let mut nonce = [0_u8; 16];
         if fill_random(&mut nonce).is_err() {
+            for extra in drain_pending_pids(state, &exe_name) {
+                let _ = terminate_process(extra);
+            }
             let _ = terminate_process(pid);
             continue;
         }
         let Ok(frame) = (Response::LockEvent {
             nonce,
             pid,
-            app_id: exe_name,
+            app_id: exe_name.clone(),
         })
         .encode() else {
+            for extra in drain_pending_pids(state, &exe_name) {
+                let _ = terminate_process(extra);
+            }
             let _ = terminate_process(pid);
             continue;
         };
@@ -648,6 +706,9 @@ fn dispatch_lock_events(rx: std::sync::mpsc::Receiver<(u32, String)>) {
         if !(connected && server.write_frame(&frame).is_ok()) {
             server.disconnect();
             connected = false;
+            for extra in drain_pending_pids(state, &exe_name) {
+                let _ = terminate_process(extra);
+            }
             let _ = terminate_process(pid);
         }
     }

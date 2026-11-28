@@ -5,15 +5,16 @@ use std::ptr;
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, FILETIME, HANDLE, HWND, LPARAM, NTSTATUS,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND, LPARAM, NTSTATUS,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, STARTUPINFOW,
+    CreateMutexW, CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
+    PROCESS_TERMINATE, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible, ShowWindowAsync, SW_HIDE, SW_SHOW,
@@ -25,6 +26,38 @@ use crate::{to_wide_null, WinError};
 unsafe extern "system" {
     fn NtSuspendProcess(process_handle: HANDLE) -> NTSTATUS;
     fn NtResumeProcess(process_handle: HANDLE) -> NTSTATUS;
+}
+
+/// RAII guard holding a named Windows mutex for single-instance processes.
+pub struct SingletonGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingletonGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` is a valid mutex handle owned by this guard.
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Attempts to acquire a named singleton mutex. Returns `None` if another instance holds it.
+#[must_use]
+pub fn try_acquire_singleton(name: &str) -> Option<SingletonGuard> {
+    let wide = to_wide_null(name);
+    // SAFETY: `wide` is null-terminated; `CreateMutexW` returns null on failure.
+    unsafe {
+        let handle = CreateMutexW(ptr::null(), 0, wide.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingletonGuard { handle })
+    }
 }
 
 /// Suspends all threads of the target process (`NtSuspendProcess`).

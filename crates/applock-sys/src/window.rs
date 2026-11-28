@@ -7,10 +7,10 @@ use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Physical screen bounding rectangle of a window.
@@ -146,10 +146,33 @@ pub fn configure_lock_overlay_hwnd(hwnd: isize, bounds: WindowBounds, visible: b
                 SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(raw_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(raw_hwnd);
         } else {
             let _ = ShowWindow(raw_hwnd, SW_HIDE);
         }
     }
+}
+
+/// Centers `hwnd` on the primary monitor, sets it topmost, shows it, and brings it to foreground.
+pub fn activate_center_window(hwnd: isize, width: i32, height: i32) {
+    if hwnd == 0 || width <= 0 || height <= 0 {
+        return;
+    }
+    // SAFETY: `GetSystemMetrics` reads primary screen pixel dimensions with no pointers.
+    let (screen_w, screen_h) =
+        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let left = (screen_w.saturating_sub(width)) / 2;
+    let top = (screen_h.saturating_sub(height)) / 2;
+    configure_lock_overlay_hwnd(
+        hwnd,
+        WindowBounds {
+            left,
+            top,
+            width,
+            height,
+        },
+        true,
+    );
 }
 
 #[cfg(test)]
