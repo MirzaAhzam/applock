@@ -361,6 +361,14 @@ fn wire_gate_callbacks(
         });
     });
 
+    wire_setup_callback(window, current_lang, locked_cache);
+}
+
+fn wire_setup_callback(
+    window: &ManagerWindow,
+    current_lang: &Rc<Cell<Language>>,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+) {
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
     let lock_ref = Arc::clone(locked_cache);
