@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/MirzaAhzam/applock/compare/v0.3.2...v0.3.3) (2026-11-28)
+
+
+### Bug Fixes
+
+* **agent,lockui,manager:** hide agent console, fix Lock UI size, async unlock, locked filter ([#32](https://github.com/MirzaAhzam/applock/issues/32)) ([81f7958](https://github.com/MirzaAhzam/applock/commit/81f7958bb38d3c5e693d5956f52616b62dcc92b6))
+
 ## [0.3.2](https://github.com/MirzaAhzam/applock/compare/v0.3.1...v0.3.2) (2026-11-28)
 
 
