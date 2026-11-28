@@ -159,7 +159,8 @@ pub fn activate_center_window(hwnd: isize, width: i32, height: i32) {
         return;
     }
     // SAFETY: `GetSystemMetrics` reads primary screen pixel dimensions with no pointers.
-    let (screen_w, screen_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let (screen_w, screen_h) =
+        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let left = (screen_w.saturating_sub(width)) / 2;
     let top = (screen_h.saturating_sub(height)) / 2;
     configure_lock_overlay_hwnd(
