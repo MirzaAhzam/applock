@@ -201,6 +201,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let args = parse_args(raw_args);
+    run_lockui(&args)
+}
+
+fn run_lockui(args: &CliArgs) -> ExitCode {
     let strings = LockStrings::load(args.lang);
 
     let Ok(window) = LockWindow::new() else {
