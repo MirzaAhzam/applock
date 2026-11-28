@@ -246,10 +246,7 @@ fn refresh_app_model(
     window.set_apps(ModelRc::new(VecModel::from(entries)));
 }
 
-fn start_async_discovery(
-    window: &ManagerWindow,
-    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
-) {
+fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
     window.set_loading_apps(true);
     let weak_bg = window.as_weak();
     let _ = locked_cache;
@@ -412,10 +409,7 @@ fn wire_gate_callbacks(
     });
 }
 
-fn wire_apps_callbacks(
-    window: &ManagerWindow,
-    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
-) {
+fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
     window.on_search_changed(move |query| {
