@@ -195,7 +195,16 @@ fn verify_with_service(target_pid: u32, secret: &str) -> VerifyOutcome {
 }
 
 fn main() -> ExitCode {
-    let args = parse_args(std::env::args().skip(1));
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let args = parse_args(raw_args);
+    run_lockui(&args)
+}
+
+fn run_lockui(args: &CliArgs) -> ExitCode {
     let strings = LockStrings::load(args.lang);
 
     let Ok(window) = LockWindow::new() else {

@@ -621,7 +621,12 @@ fn wire_activity_callbacks(window: &ManagerWindow) {
 }
 
 fn main() -> ExitCode {
-    let args = parse_args(std::env::args().skip(1));
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let args = parse_args(raw_args);
     let Ok(window) = ManagerWindow::new() else {
         return ExitCode::FAILURE;
     };
