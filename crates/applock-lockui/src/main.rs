@@ -255,6 +255,7 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
     let failed_attempts = Rc::new(Cell::new(0_u8));
     let weak = window.as_weak();
     let unlocked_cb = Rc::clone(&unlocked);
+    let cancelled_unlock = Rc::clone(&cancelled);
     let cancelled_cb = Rc::clone(&cancelled);
     let failed_attempts_cb = Rc::clone(&failed_attempts);
     let strings_cb = strings.clone();
@@ -287,7 +288,7 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
                 let attempts = failed_attempts_cb.get().saturating_add(1);
                 failed_attempts_cb.set(attempts);
                 if attempts >= 3 || lockout_remaining_secs > 0 {
-                    cancelled_cb.set(true);
+                    cancelled_unlock.set(true);
                     let _ = slint::quit_event_loop();
                     return;
                 }
