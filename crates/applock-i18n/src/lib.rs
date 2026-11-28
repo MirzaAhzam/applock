@@ -92,6 +92,12 @@ pub struct ManagerStrings {
     pub clear_log: String,
     /// Empty activity log message.
     pub empty_log: String,
+    /// First-run setup title.
+    pub setup_title: String,
+    /// First-run setup prompt.
+    pub setup_prompt: String,
+    /// First-run setup save button label.
+    pub setup_save: String,
     /// Search input placeholder.
     pub search_placeholder: String,
     /// Add executable input placeholder.
@@ -161,6 +167,12 @@ impl ManagerStrings {
             tab_limits: get("mgr_tab_limits", "Honest limits"),
             clear_log: get("mgr_clear_log", "Clear log"),
             empty_log: get("mgr_empty_log", "No activity recorded yet."),
+            setup_title: get("mgr_setup_title", "Create your PIN or password"),
+            setup_prompt: get(
+                "mgr_setup_prompt",
+                "Set a PIN or password (at least 4 characters) before locking apps.",
+            ),
+            setup_save: get("mgr_setup_save", "Save and continue"),
             search_placeholder: get("mgr_search_placeholder", "Search apps"),
             add_placeholder: get(
                 "mgr_add_placeholder",

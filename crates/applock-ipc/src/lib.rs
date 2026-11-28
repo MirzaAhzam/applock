@@ -221,6 +221,18 @@ pub enum Request {
         /// Per-request random nonce.
         nonce: [u8; 16],
     },
+    /// Query whether a master PIN/password has been configured yet.
+    HasCredential {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+    },
+    /// Configure the initial PIN/password during first-run setup (only when none is set).
+    SetupInitialCredential {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Initial PIN/password bytes (redacted in `Debug` output).
+        secret: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -283,6 +295,15 @@ impl fmt::Debug for Request {
                 .debug_struct("ClearActivityLog")
                 .field("nonce", nonce)
                 .finish(),
+            Self::HasCredential { nonce } => f
+                .debug_struct("HasCredential")
+                .field("nonce", nonce)
+                .finish(),
+            Self::SetupInitialCredential { nonce, .. } => f
+                .debug_struct("SetupInitialCredential")
+                .field("nonce", nonce)
+                .field("secret", &"[REDACTED]")
+                .finish(),
         }
     }
 }
@@ -331,6 +352,13 @@ pub enum Response {
         nonce: [u8; 16],
         /// Tuples of `(timestamp_unix_secs, kind, target, result)`.
         entries: Vec<(u64, String, String, String)>,
+    },
+    /// Reply to `HasCredential`.
+    CredentialStatus {
+        /// Matching request nonce.
+        nonce: [u8; 16],
+        /// `true` if a credential is already configured (or tamper-locked).
+        configured: bool,
     },
     /// Generic acknowledgement (`SetAppLocked`).
     Ack {
@@ -424,6 +452,15 @@ impl Request {
                 out.push(10);
                 out.extend_from_slice(nonce);
             }
+            Self::HasCredential { nonce } => {
+                out.push(11);
+                out.extend_from_slice(nonce);
+            }
+            Self::SetupInitialCredential { nonce, secret } => {
+                out.push(12);
+                out.extend_from_slice(nonce);
+                write_bytes(&mut out, secret)?;
+            }
         }
         if out.len() > MAX_MESSAGE_BYTES {
             return Err(IpcError::InvalidLength);
@@ -475,20 +512,7 @@ impl Request {
                 }
                 Ok(Self::ListLockedApps { nonce })
             }
-            5 => {
-                let (raw_id, tail) = read_bytes(rest)?;
-                if tail.len() != 1 || tail[0] > 1 {
-                    return Err(IpcError::MalformedPayload);
-                }
-                let app_id = std::str::from_utf8(raw_id)
-                    .map_err(|_| IpcError::MalformedPayload)?
-                    .to_string();
-                Ok(Self::SetAppLocked {
-                    nonce,
-                    app_id,
-                    locked: tail[0] == 1,
-                })
-            }
+            5 => decode_set_app_locked(nonce, rest),
             6 => {
                 let (curr, tail) = read_bytes(rest)?;
                 let (new_s, end) = read_bytes(tail)?;
@@ -520,6 +544,22 @@ impl Request {
                     return Err(IpcError::TrailingBytes);
                 }
                 Ok(Self::ClearActivityLog { nonce })
+            }
+            11 => {
+                if !rest.is_empty() {
+                    return Err(IpcError::TrailingBytes);
+                }
+                Ok(Self::HasCredential { nonce })
+            }
+            12 => {
+                let (secret_slice, tail) = read_bytes(rest)?;
+                if !tail.is_empty() {
+                    return Err(IpcError::TrailingBytes);
+                }
+                Ok(Self::SetupInitialCredential {
+                    nonce,
+                    secret: secret_slice.to_vec(),
+                })
             }
             other => Err(IpcError::UnknownKind(other)),
         }
@@ -585,6 +625,11 @@ impl Response {
                     write_bytes(&mut out, target.as_bytes())?;
                     write_bytes(&mut out, result.as_bytes())?;
                 }
+            }
+            Self::CredentialStatus { nonce, configured } => {
+                out.push(108);
+                out.extend_from_slice(nonce);
+                out.push(u8::from(*configured));
             }
             Self::Ack { nonce, ok } => {
                 out.push(105);
@@ -669,6 +714,15 @@ impl Response {
             }
             106 => decode_app_modes(nonce, rest),
             107 => decode_activity_entries(nonce, rest),
+            108 => {
+                if rest.len() != 1 || rest[0] > 1 {
+                    return Err(IpcError::MalformedPayload);
+                }
+                Ok(Self::CredentialStatus {
+                    nonce,
+                    configured: rest[0] == 1,
+                })
+            }
             255 => {
                 if rest.len() != 2 {
                     return Err(IpcError::MalformedPayload);
@@ -679,6 +733,21 @@ impl Response {
             other => Err(IpcError::UnknownKind(other)),
         }
     }
+}
+
+fn decode_set_app_locked(nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
+    let (raw_id, tail) = read_bytes(rest)?;
+    if tail.len() != 1 || tail[0] > 1 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let app_id = std::str::from_utf8(raw_id)
+        .map_err(|_| IpcError::MalformedPayload)?
+        .to_string();
+    Ok(Request::SetAppLocked {
+        nonce,
+        app_id,
+        locked: tail[0] == 1,
+    })
 }
 
 fn decode_set_app_mode(nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
@@ -861,6 +930,11 @@ mod tests {
                 current_secret: b"1234".to_vec(),
                 new_secret: b"5678".to_vec(),
             },
+            Request::HasCredential { nonce },
+            Request::SetupInitialCredential {
+                nonce,
+                secret: b"9876".to_vec(),
+            },
         ];
         for req in msgs {
             let enc = req.encode()?;
@@ -886,6 +960,11 @@ mod tests {
             apps: vec![("msedge.exe".to_string(), 300)],
         };
         assert_eq!(Response::decode(&modes_resp.encode()?)?, modes_resp);
+        let cred_status = Response::CredentialStatus {
+            nonce,
+            configured: false,
+        };
+        assert_eq!(Response::decode(&cred_status.encode()?)?, cred_status);
         let list_act = Request::ListActivityLog { nonce, limit: 50 };
         assert_eq!(Request::decode(&list_act.encode()?)?, list_act);
         let clear_act = Request::ClearActivityLog { nonce };

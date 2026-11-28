@@ -28,20 +28,25 @@ use applock_sys::security::{
     clear_install_marker, has_install_marker, set_install_marker, verify_and_repair_dir_acl,
 };
 
-const DEFAULT_PIN: &str = "1234";
-const DEFAULT_WATCH_APPS: &[&str] = &[
-    "notepad.exe",
-    "calculatorapp.exe",
-    "msedge.exe",
-    "chrome.exe",
-    "firefox.exe",
-];
-
 struct ServiceState {
     config_path: PathBuf,
     config: AppConfig,
     rules: RuleEngine,
     activity: ActivityLog,
+    tamper_locked: bool,
+}
+
+impl ServiceState {
+    fn is_configured(&self) -> bool {
+        self.tamper_locked || self.config.pin_hash.is_some() || self.config.password_hash.is_some()
+    }
+
+    fn should_lock_app(&self, app_id: &str, now_unix: u64) -> bool {
+        if !self.is_configured() {
+            return false;
+        }
+        self.rules.should_lock(app_id, now_unix)
+    }
 }
 
 fn main() -> ExitCode {
@@ -113,25 +118,17 @@ fn tamper_log_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("tamper.log")
 }
 
-fn default_locked_apps(apps_override: &[String]) -> Vec<LockedApp> {
-    let app_list: Vec<String> = if apps_override.is_empty() {
-        DEFAULT_WATCH_APPS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
-    } else {
-        apps_override.to_vec()
-    };
-    app_list
-        .into_iter()
+fn override_locked_apps(apps_override: &[String]) -> Vec<LockedApp> {
+    apps_override
+        .iter()
         .map(|app_id| LockedApp {
-            app_id,
+            app_id: app_id.clone(),
             mode: LockMode::Always,
         })
         .collect()
 }
 
-fn load_or_init_config(path: &Path, apps_override: &[String]) -> AppConfig {
+fn load_or_init_config(path: &Path, apps_override: &[String]) -> (AppConfig, bool) {
     let log_path = tamper_log_path(path);
     let now = now_unix_secs();
 
@@ -168,20 +165,20 @@ fn load_or_init_config(path: &Path, apps_override: &[String]) -> AppConfig {
     };
 
     match load_with_marker(path, marker_present) {
-        Ok(ConfigLoadOutcome::Loaded(cfg)) => cfg,
+        Ok(ConfigLoadOutcome::Loaded(cfg)) => (cfg, false),
         Ok(ConfigLoadOutcome::RecoveredFromBackup(cfg)) => {
             append_tamper_event(
                 &log_path,
                 now,
                 "Primary config.bin was corrupt or tampered; restored last-known-good backup",
             );
-            cfg
+            (cfg, false)
         }
         Ok(ConfigLoadOutcome::FreshInstall) => {
-            let pin_hash = hash_secret(DEFAULT_PIN.as_bytes()).ok();
             let cfg = AppConfig {
-                pin_hash,
-                locked_apps: default_locked_apps(apps_override),
+                pin_hash: None,
+                password_hash: None,
+                locked_apps: override_locked_apps(apps_override),
                 ..AppConfig::default()
             };
             if save_atomic(path, &cfg).is_ok() {
@@ -193,7 +190,7 @@ fn load_or_init_config(path: &Path, apps_override: &[String]) -> AppConfig {
                     );
                 }
             }
-            cfg
+            (cfg, false)
         }
         Err(_) => {
             // Fail closed: do NOT create a fresh unlocked config when install marker exists.
@@ -202,12 +199,15 @@ fn load_or_init_config(path: &Path, apps_override: &[String]) -> AppConfig {
                 now,
                 "Config and backup missing or corrupt with install marker present; failing closed",
             );
-            AppConfig {
-                pin_hash: None,
-                password_hash: None,
-                locked_apps: default_locked_apps(apps_override),
-                ..AppConfig::default()
-            }
+            (
+                AppConfig {
+                    pin_hash: None,
+                    password_hash: None,
+                    locked_apps: override_locked_apps(apps_override),
+                    ..AppConfig::default()
+                },
+                true,
+            )
         }
     }
 }
@@ -438,13 +438,42 @@ fn list_app_modes_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) ->
     Response::AppModes { nonce, apps }
 }
 
+fn handle_setup_initial_credential(state: &Arc<Mutex<ServiceState>>, secret: &[u8]) -> bool {
+    if secret.len() < 4 {
+        return false;
+    }
+    let Ok(mut guard) = state.lock() else {
+        return false;
+    };
+    if guard.is_configured() {
+        return false;
+    }
+    let Ok(new_hash) = hash_secret(secret) else {
+        return false;
+    };
+    guard.config.pin_hash = Some(new_hash);
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    if save_atomic(&path_clone, &cfg_clone).is_err() {
+        guard.config.pin_hash = None;
+        return false;
+    }
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now_unix_secs(),
+        kind: "auth".to_string(),
+        target: "initial_setup".to_string(),
+        result: "configured".to_string(),
+    });
+    true
+}
+
 fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response {
     match Request::decode(frame) {
         Ok(Request::Ping { nonce }) => Response::Pong { nonce },
         Ok(Request::QueryAppLocked { nonce, app_id }) => {
             let locked = state
                 .lock()
-                .map_or(true, |g| g.rules.should_lock(&app_id, now_unix_secs()));
+                .map_or(true, |g| g.should_lock_app(&app_id, now_unix_secs()));
             Response::AppLockStatus { nonce, locked }
         }
         Ok(Request::VerifyCredential {
@@ -513,6 +542,14 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             let ok = state.lock().is_ok_and(|g| g.activity.clear().is_ok());
             Response::Ack { nonce, ok }
         }
+        Ok(Request::HasCredential { nonce }) => {
+            let configured = state.lock().map_or(true, |g| g.is_configured());
+            Response::CredentialStatus { nonce, configured }
+        }
+        Ok(Request::SetupInitialCredential { nonce, secret }) => Response::Ack {
+            nonce,
+            ok: handle_setup_initial_credential(state, &secret),
+        },
         Err(_) => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -523,19 +560,19 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
 fn run_service(args: &[String]) -> ExitCode {
     let config_path = default_config_path();
     let apps_override: Vec<String> = args.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let config = load_or_init_config(&config_path, &apps_override);
+    let (config, tamper_locked) = load_or_init_config(&config_path, &apps_override);
     let rules = RuleEngine::from_apps(&config.locked_apps);
     let activity = ActivityLog::new(activity_log_path(&config_path));
 
     println!("AppLock Service running (ETW + DPAPI config + Argon2id + Named Pipe).");
     println!("Config: {}", config_path.display());
-    println!("Default M0 PIN (if new config): {DEFAULT_PIN}");
 
     let state = Arc::new(Mutex::new(ServiceState {
         config_path,
         config,
         rules,
         activity,
+        tamper_locked,
     }));
 
     spawn_pipe_server(Arc::clone(&state));
@@ -554,7 +591,7 @@ fn run_service(args: &[String]) -> ExitCode {
         }
         let should_lock = state_etw
             .lock()
-            .map_or(true, |g| g.rules.should_lock(&exe_name, now_unix_secs()));
+            .map_or(true, |g| g.should_lock_app(&exe_name, now_unix_secs()));
         if should_lock && suspend_process(pid).is_ok() {
             let _ = tx.send((pid, exe_name));
         }
