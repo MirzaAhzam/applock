@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::cell::RefCell;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -312,15 +313,17 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
     let unlocked = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let failed_attempts = Arc::new(AtomicU8::new(0));
-    let lockout_timer = Arc::new(Mutex::new(None::<slint::Timer>));
     let weak = window.as_weak();
     let unlocked_cb = Arc::clone(&unlocked);
     let cancelled_unlock = Arc::clone(&cancelled);
     let cancelled_cb = Arc::clone(&cancelled);
     let failed_attempts_cb = Arc::clone(&failed_attempts);
-    let lockout_timer_cb = Arc::clone(&lockout_timer);
     let strings_cb = strings;
     let target_pid = args.pid;
+
+    thread_local! {
+        static LOCKOUT_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+    }
 
     window.on_unlock_submitted(move |secret| {
         let Some(w) = weak.upgrade() else {
@@ -341,7 +344,6 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
         let unlocked_bg = Arc::clone(&unlocked_cb);
         let cancelled_bg = Arc::clone(&cancelled_unlock);
         let attempts_bg = Arc::clone(&failed_attempts_cb);
-        let timer_bg = Arc::clone(&lockout_timer_cb);
         let strings_bg = strings_cb.clone();
 
         thread::spawn(move || {
@@ -392,9 +394,9 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
                                     }
                                 },
                             );
-                            if let Ok(mut guard) = timer_bg.lock() {
-                                *guard = Some(timer);
-                            }
+                            LOCKOUT_TIMER.with(|cell| {
+                                *cell.borrow_mut() = Some(timer);
+                            });
                             return;
                         }
                         let attempts = attempts_bg.fetch_add(1, Ordering::AcqRel).saturating_add(1);
