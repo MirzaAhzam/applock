@@ -386,7 +386,10 @@ fn expand_windows_env_vars(input: &str) -> String {
         "AppData",
     ] {
         let token = format!("%{var}%");
-        if out.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
+        if out
+            .to_ascii_lowercase()
+            .contains(&token.to_ascii_lowercase())
+        {
             if let Ok(val) = env::var(var) {
                 let lower = out.to_ascii_lowercase();
                 let tok_lower = token.to_ascii_lowercase();
@@ -459,22 +462,19 @@ fn resolve_uwp_manifest_details(root_folder: &str) -> (Option<String>, Option<St
         .filter(|s| !s.is_empty() && !s.starts_with("ms-resource:"))
         .map(ToString::to_string);
 
-    let exe_rel = xml
-        .split("<Application ")
-        .skip(1)
-        .find_map(|block| {
-            let tag_end = block.find('>')?;
-            let attrs = &block[..tag_end];
-            let exe_idx = attrs.find("Executable=\"")?;
-            let after = &attrs[exe_idx + "Executable=\"".len()..];
-            let end_quote = after.find('"')?;
-            let rel = after[..end_quote].trim();
-            if rel.to_ascii_lowercase().ends_with(".exe") {
-                Some(rel.to_string())
-            } else {
-                None
-            }
-        });
+    let exe_rel = xml.split("<Application ").skip(1).find_map(|block| {
+        let tag_end = block.find('>')?;
+        let attrs = &block[..tag_end];
+        let exe_idx = attrs.find("Executable=\"")?;
+        let after = &attrs[exe_idx + "Executable=\"".len()..];
+        let end_quote = after.find('"')?;
+        let rel = after[..end_quote].trim();
+        if rel.to_ascii_lowercase().ends_with(".exe") {
+            Some(rel.to_string())
+        } else {
+            None
+        }
+    });
 
     let resolved_exe = exe_rel.and_then(|rel| {
         let full = Path::new(root_folder).join(rel);
@@ -557,8 +557,9 @@ fn scan_uwp_packages(out: &mut HashMap<String, DiscoveredApp>) {
                 let (manifest_name, resolved_exe) = root_folder
                     .as_deref()
                     .map_or((None, None), resolve_uwp_manifest_details);
-                let display_name = manifest_name
-                    .unwrap_or_else(|| clean_uwp_display_name(&disp, id.split('_').next().unwrap_or(&id)));
+                let display_name = manifest_name.unwrap_or_else(|| {
+                    clean_uwp_display_name(&disp, id.split('_').next().unwrap_or(&id))
+                });
                 let (app_id, exe_path) = if let Some(exe) = resolved_exe {
                     let exe_id = Path::new(&exe)
                         .file_name()
@@ -591,7 +592,8 @@ fn scan_app_paths(root: HKEY, subkey: &str, out: &mut HashMap<String, Discovered
     let subkey_w = to_wide_null(subkey);
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: `subkey_w` is null-terminated; `hkey` is closed before returning.
-    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) } != ERROR_SUCCESS
+    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) }
+        != ERROR_SUCCESS
     {
         return;
     }
