@@ -274,7 +274,7 @@ pub fn browse_folder_dialog() -> Option<String> {
     }
 }
 
-/// Registers "Lock / Unlock with AppLock" in Explorer's right-click menu for all files and folders (`HKCU`).
+/// Registers "Lock / Unlock with `AppLock`" in Explorer's right-click menu for all files and folders (`HKCU`).
 pub fn register_explorer_context_menu(lockui_exe: &Path) {
     let exe_str = lockui_exe.to_string_lossy();
     let label = "Lock / Unlock with AppLock";
