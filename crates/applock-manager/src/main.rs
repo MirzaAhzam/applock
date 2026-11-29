@@ -813,7 +813,7 @@ fn submit_folder_pin_action(
     let weak_bg = weak.clone();
     thread::spawn(move || {
         let mut nonce = [0_u8; 16];
-        let allowed = fill_random(&mut nonce).is_ok() && {
+        let allowed = if fill_random(&mut nonce).is_ok() {
             let req = if remove {
                 Request::RemoveLockedPath {
                     nonce,
@@ -831,6 +831,8 @@ fn submit_folder_pin_action(
                 send_ipc(&req),
                 Some(Response::CredentialResult { nonce: r_nonce, allowed: true, .. }) if r_nonce == nonce
             )
+        } else {
+            false
         };
         let rows = fetch_folder_entries();
         let _ = slint::invoke_from_event_loop(move || {
