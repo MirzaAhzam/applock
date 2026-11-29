@@ -385,6 +385,24 @@ fn handle_window_event(
     }
 }
 
+fn notify_unfocused_overlays(
+    active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
+    focused_hwnd: isize,
+) {
+    let unfocused: Vec<(String, WindowRect)> = active_overlays
+        .lock()
+        .map(|map| {
+            map.iter()
+                .filter(|(&h, _)| h != focused_hwnd)
+                .map(|(_, e)| (e.pipe_name.clone(), e.last_rect))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (pipe_name, rect) in unfocused {
+        send_overlay_update(&pipe_name, rect, WindowVisibility::Unfocused);
+    }
+}
+
 fn handle_foreground_event(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
@@ -394,18 +412,7 @@ fn handle_foreground_event(
     exe_name: &str,
 ) {
     if !exe_name.eq_ignore_ascii_case("applock-lockui.exe") {
-        let unfocused: Vec<(String, WindowRect)> = active_overlays
-            .lock()
-            .map(|map| {
-                map.iter()
-                    .filter(|(&h, _)| h != ev.hwnd)
-                    .map(|(_, e)| (e.pipe_name.clone(), e.last_rect))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (pipe_name, rect) in unfocused {
-            send_overlay_update(&pipe_name, rect, WindowVisibility::Unfocused);
-        }
+        notify_unfocused_overlays(active_overlays, ev.hwnd);
     }
 
     let existing = active_overlays.lock().ok().and_then(|mut map| {
