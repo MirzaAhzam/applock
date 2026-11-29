@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn empty_app_name_and_target_center_point_behave_safely() {
-        let parsed = parse_args(["--app".to_string(), "".to_string()]);
+        let parsed = parse_args(["--app".to_string(), String::new()]);
         assert_eq!(parsed.app_name, "App");
         let center = target_center_point(Some(WindowBounds {
             left: -1920,
