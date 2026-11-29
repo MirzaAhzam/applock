@@ -19,9 +19,7 @@ use applock_sys::process::{
     current_cpu_time_100ns, current_private_memory_bytes, query_image_path, resume_process,
     terminate_process, try_acquire_singleton,
 };
-use applock_sys::window::{
-    get_window_bounds, hide_window, show_and_focus_window, WindowBounds,
-};
+use applock_sys::window::{get_window_bounds, hide_window, show_and_focus_window, WindowBounds};
 use applock_sys::winevent::{run_window_watcher, WindowEventKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +115,12 @@ fn main() -> ExitCode {
     let self_pid = std::process::id();
 
     mask_initial_locked_apps(&notif_guard);
-    spawn_service_event_listener(&active_overlays, &active_lockuis, &unlocked_pids, &notif_guard);
+    spawn_service_event_listener(
+        &active_overlays,
+        &active_lockuis,
+        &unlocked_pids,
+        &notif_guard,
+    );
 
     let notif_watcher = Arc::clone(&notif_guard);
     if let Err(e) = run_window_watcher(move |ev| {
@@ -307,9 +310,7 @@ fn handle_emergency_exit(
 }
 
 fn relock_on_window_hide(unlocked_pids: &Mutex<HashSet<u32>>, pid: u32) -> bool {
-    unlocked_pids
-        .lock()
-        .is_ok_and(|mut set| set.remove(&pid))
+    unlocked_pids.lock().is_ok_and(|mut set| set.remove(&pid))
 }
 
 fn handle_window_event(
@@ -583,7 +584,8 @@ fn handle_background_window_lock(
     let mut rapid_failures = 0_u8;
     loop {
         let started = Instant::now();
-        let Some(outcome) = spawn_lockui_and_wait(pid, display_name, None, pipe_name, active_lockuis)
+        let Some(outcome) =
+            spawn_lockui_and_wait(pid, display_name, None, pipe_name, active_lockuis)
         else {
             if query_image_path(pid).is_err() {
                 return;

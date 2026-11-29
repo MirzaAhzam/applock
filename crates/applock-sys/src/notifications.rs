@@ -31,7 +31,10 @@ pub fn matches_aumid_for_app(aumid: &str, app_id: &str) -> bool {
     if stem.len() < 3 {
         return a == id || a == stem;
     }
-    if a == id || a == stem || a.starts_with(&format!("{id}_")) || a.starts_with(&format!("{stem}_"))
+    if a == id
+        || a == stem
+        || a.starts_with(&format!("{id}_"))
+        || a.starts_with(&format!("{stem}_"))
     {
         return true;
     }
@@ -83,8 +86,7 @@ impl NotificationPrivacyGuard {
             let subkey = format!(r"{NOTIF_SETTINGS_KEY}\{aumid}");
             if !self.saved.contains_key(&aumid) {
                 let prev_banner = read_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowBanner");
-                let prev_center =
-                    read_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowInActionCenter");
+                let prev_center = read_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowInActionCenter");
                 self.saved.insert(aumid.clone(), (prev_banner, prev_center));
             }
             let _ = write_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowBanner", 0);
@@ -142,7 +144,8 @@ fn enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
     let subkey_w = to_wide_null(subkey);
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: `subkey_w` is null-terminated; `hkey` is closed before returning.
-    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) } != ERROR_SUCCESS
+    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) }
+        != ERROR_SUCCESS
     {
         return Vec::new();
     }
@@ -181,7 +184,8 @@ fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
     let subkey_w = to_wide_null(subkey);
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: `subkey_w` is null-terminated; `hkey` is closed before returning.
-    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) } != ERROR_SUCCESS
+    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) }
+        != ERROR_SUCCESS
     {
         return None;
     }
@@ -222,7 +226,8 @@ fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
     let subkey_w = to_wide_null(subkey);
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: `subkey_w` is null-terminated; `hkey` is closed before returning.
-    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) } != ERROR_SUCCESS
+    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) }
+        != ERROR_SUCCESS
     {
         return None;
     }
@@ -341,3 +346,4 @@ mod tests {
         let _ = resolve_aumids_for_app("whatsapp.exe");
     }
 }
+
