@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 use applock_core::rules::uwp_package_prefix_from_path;
 use applock_ipc::{OverlayUpdate, Request, Response, WindowRect, WindowVisibility};
 use applock_sys::crypto::fill_random;
+use applock_sys::notifications::NotificationPrivacyGuard;
 use applock_sys::pipe::{PipeClient, EVENT_PIPE_NAME, PIPE_NAME};
 use applock_sys::process::{
     current_cpu_time_100ns, current_private_memory_bytes, query_image_path, resume_process,
-    suspend_process, terminate_process, try_acquire_singleton,
+    terminate_process, try_acquire_singleton,
 };
-use applock_sys::window::{get_window_bounds, WindowBounds};
+use applock_sys::window::{get_window_bounds, hide_window, show_and_focus_window, WindowBounds};
 use applock_sys::winevent::{run_window_watcher, WindowEventKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,34 +110,89 @@ fn main() -> ExitCode {
         Arc::new(Mutex::new(HashMap::new()));
     let active_lockuis: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
     let unlocked_pids: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+    let notif_guard: Arc<Mutex<NotificationPrivacyGuard>> =
+        Arc::new(Mutex::new(NotificationPrivacyGuard::default()));
     let self_pid = std::process::id();
 
-    spawn_service_event_listener(&active_overlays, &active_lockuis, &unlocked_pids);
+    mask_initial_locked_apps(&notif_guard);
+    spawn_service_event_listener(
+        &active_overlays,
+        &active_lockuis,
+        &unlocked_pids,
+        &notif_guard,
+    );
 
+    let notif_watcher = Arc::clone(&notif_guard);
     if let Err(e) = run_window_watcher(move |ev| {
         handle_window_event(
             &active_overlays,
             &active_lockuis,
             &unlocked_pids,
+            &notif_watcher,
             self_pid,
             &ev,
         );
     }) {
+        if let Ok(mut g) = notif_guard.lock() {
+            g.restore_all();
+        }
         eprintln!("SetWinEventHook failed: {e}");
         return ExitCode::FAILURE;
     }
 
+    if let Ok(mut g) = notif_guard.lock() {
+        g.restore_all();
+    }
     ExitCode::SUCCESS
+}
+
+fn mask_initial_locked_apps(notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>) {
+    let guard = Arc::clone(notif_guard);
+    let _ = thread::Builder::new()
+        .name("applock-notif-init".to_string())
+        .spawn(move || {
+            let mut nonce = [0_u8; 16];
+            if fill_random(&mut nonce).is_err() {
+                return;
+            }
+            let Ok(frame) = (Request::ListLockedApps { nonce }).encode() else {
+                return;
+            };
+            let Ok(client) = PipeClient::connect(PIPE_NAME, 1000) else {
+                return;
+            };
+            if client.write_frame(&frame).is_err() {
+                return;
+            }
+            let Ok(resp_bytes) = client.read_frame() else {
+                return;
+            };
+            if let Ok(Response::LockedApps {
+                nonce: resp_nonce,
+                apps,
+            }) = Response::decode(&resp_bytes)
+            {
+                if resp_nonce == nonce {
+                    if let Ok(mut g) = guard.lock() {
+                        for app_id in apps {
+                            g.mask_app(&app_id);
+                        }
+                    }
+                }
+            }
+        });
 }
 
 fn spawn_service_event_listener(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
     unlocked_pids: &Arc<Mutex<HashSet<u32>>>,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
 ) {
     let overlays = Arc::clone(active_overlays);
     let lockuis = Arc::clone(active_lockuis);
     let unlocked = Arc::clone(unlocked_pids);
+    let notifs = Arc::clone(notif_guard);
     let _ = thread::Builder::new()
         .name("applock-service-events".to_string())
         .spawn(move || loop {
@@ -146,7 +202,12 @@ fn spawn_service_event_listener(
             };
             while let Ok(frame) = client.read_frame() {
                 if let Ok(Response::LockEvent { pid, app_id, .. }) = Response::decode(&frame) {
-                    launch_prewindow_lock_prompt(&overlays, &lockuis, &unlocked, pid, &app_id);
+                    if let Ok(mut g) = notifs.lock() {
+                        g.mask_app(&app_id);
+                    }
+                    launch_prewindow_lock_prompt(
+                        &overlays, &lockuis, &unlocked, &notifs, pid, &app_id,
+                    );
                 }
             }
             thread::sleep(Duration::from_millis(250));
@@ -157,6 +218,7 @@ fn launch_prewindow_lock_prompt(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
     unlocked_pids: &Arc<Mutex<HashSet<u32>>>,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
     pid: u32,
     exe_name: &str,
 ) {
@@ -193,6 +255,8 @@ fn launch_prewindow_lock_prompt(
     let overlays_clone = Arc::clone(active_overlays);
     let lockuis_clone = Arc::clone(active_lockuis);
     let unlocked_clone = Arc::clone(unlocked_pids);
+    let notifs_clone = Arc::clone(notif_guard);
+    let app_key = exe_name.to_string();
     let display_name = exe_name
         .strip_suffix(".exe")
         .unwrap_or(exe_name)
@@ -204,10 +268,12 @@ fn launch_prewindow_lock_prompt(
             handle_locked_process(
                 pid,
                 &display_name,
+                &[app_key],
                 None,
                 &pipe_name,
                 &lockuis_clone,
                 &unlocked_clone,
+                &notifs_clone,
             );
             if let Ok(mut guard) = overlays_clone.lock() {
                 guard.remove(&key);
@@ -243,14 +309,22 @@ fn handle_emergency_exit(
     }
 }
 
+fn relock_on_window_hide(unlocked_pids: &Mutex<HashSet<u32>>, pid: u32) -> bool {
+    unlocked_pids.lock().is_ok_and(|mut set| set.remove(&pid))
+}
+
 fn handle_window_event(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
     unlocked_pids: &Arc<Mutex<HashSet<u32>>>,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
     self_pid: u32,
     ev: &applock_sys::winevent::WindowEvent,
 ) {
     if ev.kind == WindowEventKind::EmergencyExit {
+        if let Ok(mut g) = notif_guard.lock() {
+            g.restore_all();
+        }
         handle_emergency_exit(active_overlays, active_lockuis);
         return;
     }
@@ -288,11 +362,44 @@ fn handle_window_event(
             if let Some((pipe_name, rect)) = maybe_pipe {
                 send_overlay_update(&pipe_name, rect, vis);
             }
+            if relock_on_window_hide(unlocked_pids, ev.pid) {
+                if let Ok(mut g) = notif_guard.lock() {
+                    g.mask_app(exe_name);
+                    if let Some(pkg) = uwp_package_prefix_from_path(&ev.image_path) {
+                        g.mask_app(&pkg);
+                    }
+                }
+            }
         }
-        WindowEventKind::Foreground => {
-            handle_foreground_event(active_overlays, active_lockuis, unlocked_pids, ev, exe_name);
+        WindowEventKind::Foreground | WindowEventKind::Shown => {
+            handle_foreground_event(
+                active_overlays,
+                active_lockuis,
+                unlocked_pids,
+                notif_guard,
+                ev,
+                exe_name,
+            );
         }
         WindowEventKind::EmergencyExit => {}
+    }
+}
+
+fn notify_unfocused_overlays(
+    active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
+    focused_hwnd: isize,
+) {
+    let unfocused: Vec<(String, WindowRect)> = active_overlays
+        .lock()
+        .map(|map| {
+            map.iter()
+                .filter(|(&h, _)| h != focused_hwnd)
+                .map(|(_, e)| (e.pipe_name.clone(), e.last_rect))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (pipe_name, rect) in unfocused {
+        send_overlay_update(&pipe_name, rect, WindowVisibility::Unfocused);
     }
 }
 
@@ -300,22 +407,12 @@ fn handle_foreground_event(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
     unlocked_pids: &Arc<Mutex<HashSet<u32>>>,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
     ev: &applock_sys::winevent::WindowEvent,
     exe_name: &str,
 ) {
     if !exe_name.eq_ignore_ascii_case("applock-lockui.exe") {
-        let unfocused: Vec<(String, WindowRect)> = active_overlays
-            .lock()
-            .map(|map| {
-                map.iter()
-                    .filter(|(&h, _)| h != ev.hwnd)
-                    .map(|(_, e)| (e.pipe_name.clone(), e.last_rect))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (pipe_name, rect) in unfocused {
-            send_overlay_update(&pipe_name, rect, WindowVisibility::Unfocused);
-        }
+        notify_unfocused_overlays(active_overlays, ev.hwnd);
     }
 
     let existing = active_overlays.lock().ok().and_then(|mut map| {
@@ -330,9 +427,11 @@ fn handle_foreground_event(
         return;
     }
 
+    let uwp_pkg = uwp_package_prefix_from_path(&ev.image_path);
     let is_locked = query_service_locked(exe_name) == LockDecision::Locked
-        || uwp_package_prefix_from_path(&ev.image_path)
-            .is_some_and(|pkg| query_service_locked(&pkg) == LockDecision::Locked);
+        || uwp_pkg
+            .as_deref()
+            .is_some_and(|pkg| query_service_locked(pkg) == LockDecision::Locked);
     if should_skip_exe(exe_name)
         || unlocked_pids.lock().is_ok_and(|s| s.contains(&ev.pid))
         || !is_locked
@@ -369,11 +468,24 @@ fn handle_foreground_event(
         );
     }
 
-    let _ = suspend_process(ev.pid);
+    // Hide the target window without suspending or killing the background process
+    // so tray sync and incoming notifications continue working normally.
+    hide_window(ev.hwnd);
+
+    let mut matched_keys = vec![exe_name.to_string()];
+    if let Some(pkg) = uwp_pkg {
+        matched_keys.push(pkg);
+    }
+    if let Ok(mut g) = notif_guard.lock() {
+        for key in &matched_keys {
+            g.mask_app(key);
+        }
+    }
 
     let overlays_clone = Arc::clone(active_overlays);
     let lockuis_clone = Arc::clone(active_lockuis);
     let unlocked_clone = Arc::clone(unlocked_pids);
+    let notifs_clone = Arc::clone(notif_guard);
     let display_name = exe_name
         .strip_suffix(".exe")
         .unwrap_or(exe_name)
@@ -384,13 +496,15 @@ fn handle_foreground_event(
     let spawned = thread::Builder::new()
         .name("applock-prompt".to_string())
         .spawn(move || {
-            handle_locked_process(
+            handle_background_window_lock(
                 pid,
+                hwnd,
                 &display_name,
-                None,
+                &matched_keys,
                 &pipe_name,
                 &lockuis_clone,
                 &unlocked_clone,
+                &notifs_clone,
             );
             if let Ok(mut guard) = overlays_clone.lock() {
                 guard.remove(&hwnd);
@@ -398,7 +512,7 @@ fn handle_foreground_event(
         });
 
     if spawned.is_err() {
-        let _ = terminate_process(pid);
+        hide_window(hwnd);
         if let Ok(mut guard) = active_overlays.lock() {
             guard.remove(&hwnd);
         }
@@ -420,41 +534,131 @@ const fn classify_lockui_exit(code: Option<i32>) -> LockUiOutcome {
     }
 }
 
-fn handle_locked_process(
+fn spawn_lockui_and_wait(
     pid: u32,
     display_name: &str,
     rect: Option<WindowRect>,
     pipe_name: &str,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
-    unlocked_pids: &Arc<Mutex<HashSet<u32>>>,
-) {
+) -> Option<LockUiOutcome> {
     let lockui = resolve_lockui_path();
-    let mut rapid_failures = 0_u8;
+    let mut cmd = Command::new(lockui);
+    cmd.args([
+        "--app",
+        display_name,
+        "--pid",
+        &pid.to_string(),
+        "--overlay-pipe",
+        pipe_name,
+    ]);
+    if let Some(r) = rect {
+        cmd.args([
+            "--x",
+            &r.x.to_string(),
+            "--y",
+            &r.y.to_string(),
+            "--width",
+            &r.width.to_string(),
+            "--height",
+            &r.height.to_string(),
+        ]);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return None;
+    };
+    let child_pid = child.id();
+    if let Ok(mut list) = active_lockuis.lock() {
+        list.push(child_pid);
+    }
+    let code = child.wait().ok().and_then(|s| s.code());
+    if let Ok(mut list) = active_lockuis.lock() {
+        list.retain(|&p| p != child_pid);
+    }
+    Some(classify_lockui_exit(code))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn handle_background_window_lock(
+    pid: u32,
+    hwnd: isize,
+    display_name: &str,
+    matched_keys: &[String],
+    pipe_name: &str,
+    active_lockuis: &Arc<Mutex<Vec<u32>>>,
+    unlocked_pids: &Arc<Mutex<HashSet<u32>>>,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
+) {
+    let mut rapid_failures = 0_u8;
     loop {
         let started = Instant::now();
-        let mut cmd = Command::new(&lockui);
-        cmd.args([
-            "--app",
-            display_name,
-            "--pid",
-            &pid.to_string(),
-            "--overlay-pipe",
-            pipe_name,
-        ]);
-        if let Some(r) = rect {
-            cmd.args([
-                "--x",
-                &r.x.to_string(),
-                "--y",
-                &r.y.to_string(),
-                "--width",
-                &r.width.to_string(),
-                "--height",
-                &r.height.to_string(),
-            ]);
+        let Some(outcome) =
+            spawn_lockui_and_wait(pid, display_name, None, pipe_name, active_lockuis)
+        else {
+            if query_image_path(pid).is_err() {
+                return;
+            }
+            rapid_failures = rapid_failures.saturating_add(1);
+            if rapid_failures >= 3 {
+                hide_window(hwnd);
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+
+        match outcome {
+            LockUiOutcome::Unlocked => {
+                if let Ok(mut set) = unlocked_pids.lock() {
+                    set.insert(pid);
+                }
+                if let Ok(mut g) = notif_guard.lock() {
+                    for key in matched_keys {
+                        g.unmask_app(key);
+                    }
+                }
+                show_and_focus_window(hwnd);
+                return;
+            }
+            LockUiOutcome::Cancelled => {
+                hide_window(hwnd);
+                return;
+            }
+            LockUiOutcome::UnexpectedExit => {
+                if query_image_path(pid).is_err() {
+                    return;
+                }
+                if started.elapsed() < Duration::from_millis(50) {
+                    rapid_failures = rapid_failures.saturating_add(1);
+                    if rapid_failures >= 3 {
+                        hide_window(hwnd);
+                        return;
+                    }
+                } else {
+                    rapid_failures = 0;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
         }
-        let Ok(mut child) = cmd.spawn() else {
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_locked_process(
+    pid: u32,
+    display_name: &str,
+    matched_keys: &[String],
+    rect: Option<WindowRect>,
+    pipe_name: &str,
+    active_lockuis: &Arc<Mutex<Vec<u32>>>,
+    unlocked_pids: &Arc<Mutex<HashSet<u32>>>,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
+) {
+    let mut rapid_failures = 0_u8;
+    loop {
+        let started = Instant::now();
+        let Some(outcome) =
+            spawn_lockui_and_wait(pid, display_name, rect, pipe_name, active_lockuis)
+        else {
             if query_image_path(pid).is_err() {
                 return;
             }
@@ -467,19 +671,15 @@ fn handle_locked_process(
             continue;
         };
 
-        let child_pid = child.id();
-        if let Ok(mut list) = active_lockuis.lock() {
-            list.push(child_pid);
-        }
-        let code = child.wait().ok().and_then(|s| s.code());
-        if let Ok(mut list) = active_lockuis.lock() {
-            list.retain(|&p| p != child_pid);
-        }
-
-        match classify_lockui_exit(code) {
+        match outcome {
             LockUiOutcome::Unlocked => {
                 if let Ok(mut set) = unlocked_pids.lock() {
                     set.insert(pid);
+                }
+                if let Ok(mut g) = notif_guard.lock() {
+                    for key in matched_keys {
+                        g.unmask_app(key);
+                    }
                 }
                 let _ = resume_process(pid);
                 return;
@@ -588,5 +788,15 @@ mod tests {
         assert_eq!(classify_lockui_exit(Some(2)), LockUiOutcome::Cancelled);
         assert_eq!(classify_lockui_exit(Some(1)), LockUiOutcome::UnexpectedExit);
         assert_eq!(classify_lockui_exit(None), LockUiOutcome::UnexpectedExit);
+    }
+
+    #[test]
+    fn relock_on_window_hide_clears_unlocked_pid() {
+        let unlocked = Mutex::new(HashSet::from([4242_u32, 9999_u32]));
+        assert!(relock_on_window_hide(&unlocked, 4242));
+        assert!(!relock_on_window_hide(&unlocked, 4242));
+        assert!(unlocked
+            .lock()
+            .is_ok_and(|s| !s.contains(&4242) && s.contains(&9999)));
     }
 }

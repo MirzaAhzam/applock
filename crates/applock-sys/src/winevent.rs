@@ -9,9 +9,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumChildWindows, GetMessageW, GetWindowThreadProcessId, PostQuitMessage,
-    TranslateMessage, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZESTART, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
+    DispatchMessageW, EnumChildWindows, GetAncestor, GetMessageW, GetWindowThreadProcessId,
+    PostQuitMessage, TranslateMessage, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, MSG,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
 };
 
 use crate::window::{get_window_bounds, WindowBounds};
@@ -22,6 +23,8 @@ use crate::{process::query_image_path, WinError};
 pub enum WindowEventKind {
     /// Foreground window changed.
     Foreground,
+    /// Top-level window became visible (`EVENT_OBJECT_SHOW`).
+    Shown,
     /// Window moved or resized.
     LocationChanged,
     /// Window was hidden or closed.
@@ -84,6 +87,7 @@ where
     let event_ranges = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
+        (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         (EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
     ];
@@ -169,8 +173,10 @@ unsafe extern "system" fn win_event_proc(
     if hwnd.is_null() {
         return;
     }
-    // Filter out child-control and caret location/hide noise.
-    if (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_HIDE)
+    // Filter out child-control and caret show/hide/location noise.
+    if (event == EVENT_OBJECT_LOCATIONCHANGE
+        || event == EVENT_OBJECT_HIDE
+        || event == EVENT_OBJECT_SHOW)
         && (id_object != 0 || id_child != 0)
     {
         return;
@@ -178,8 +184,21 @@ unsafe extern "system" fn win_event_proc(
 
     let kind = match event {
         EVENT_SYSTEM_FOREGROUND => WindowEventKind::Foreground,
+        EVENT_OBJECT_SHOW => {
+            // SAFETY: `hwnd` is non-null; `GetAncestor` checks whether it is a root window.
+            if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+                return;
+            }
+            WindowEventKind::Shown
+        }
         EVENT_OBJECT_LOCATIONCHANGE => WindowEventKind::LocationChanged,
-        EVENT_OBJECT_HIDE => WindowEventKind::Hidden,
+        EVENT_OBJECT_HIDE => {
+            // SAFETY: `hwnd` is non-null; `GetAncestor` checks whether it is a root window.
+            if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+                return;
+            }
+            WindowEventKind::Hidden
+        }
         EVENT_SYSTEM_MINIMIZESTART => WindowEventKind::Minimized,
         _ => return,
     };

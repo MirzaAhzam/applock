@@ -253,6 +253,31 @@ pub fn get_monitor_work_area(target_point: Option<(i32, i32)>) -> MonitorWorkAre
     }
 }
 
+/// Hides `hwnd` without suspending or terminating its process.
+pub fn hide_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: `raw_hwnd` is non-zero; `SW_HIDE` hides the window cleanly.
+    unsafe {
+        let _ = ShowWindow(raw_hwnd, SW_HIDE);
+    }
+}
+
+/// Restores `hwnd` and brings it to the foreground.
+pub fn show_and_focus_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: `raw_hwnd` is non-zero; `SW_SHOW` and `SetForegroundWindow` restore visibility.
+    unsafe {
+        let _ = ShowWindow(raw_hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(raw_hwnd);
+    }
+}
+
 /// Requests Windows 11 rounded corners via DWM; safely no-ops on Windows 10.
 pub fn apply_rounded_corners(hwnd: isize) {
     if hwnd == 0 {
