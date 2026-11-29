@@ -873,10 +873,10 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
     window.on_toggle_folder_lock(move |path, currently_locked, pin| {
-        if !currently_locked {
-            lock_picked_path(&weak, path.to_string());
-        } else {
+        if currently_locked {
             submit_folder_pin_action(&weak, lang_cell.get(), &path, &pin, false);
+        } else {
+            lock_picked_path(&weak, path.to_string());
         }
     });
 
