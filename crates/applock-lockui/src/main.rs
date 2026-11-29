@@ -199,6 +199,7 @@ where
     args
 }
 
+#[derive(Clone, Copy)]
 enum VerifyOutcome {
     Allowed,
     Denied { lockout_remaining_secs: u64 },
