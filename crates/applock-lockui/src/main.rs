@@ -290,6 +290,90 @@ fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockS
     window.set_hide_password_label(strings.hide_password_label.clone().into());
 }
 
+thread_local! {
+    static LOCKOUT_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+}
+
+fn start_lockout_countdown(
+    w: &LockWindow,
+    weak_ui: slint::Weak<LockWindow>,
+    lockout_remaining_secs: u64,
+    strings: &LockStrings,
+) {
+    let deadline = Instant::now() + Duration::from_secs(lockout_remaining_secs);
+    w.set_is_locked_out(true);
+    w.set_shake_toggle(!w.get_shake_toggle());
+    w.set_error_text(format_lockout_countdown(lockout_remaining_secs, strings).into());
+
+    let strings_timer = strings.clone();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(1),
+        move || {
+            let Some(wt) = weak_ui.upgrade() else {
+                return;
+            };
+            let rem = remaining_lockout_secs(deadline, Instant::now);
+            if rem == 0 {
+                wt.set_is_locked_out(false);
+                wt.set_error_text(String::new().into());
+            } else {
+                wt.set_error_text(format_lockout_countdown(rem, &strings_timer).into());
+            }
+        },
+    );
+    LOCKOUT_TIMER.with(|cell| {
+        *cell.borrow_mut() = Some(timer);
+    });
+}
+
+fn handle_verify_outcome(
+    weak_ui: &slint::Weak<LockWindow>,
+    outcome: VerifyOutcome,
+    unlocked_bg: &AtomicBool,
+    cancelled_bg: &AtomicBool,
+    attempts_bg: &AtomicU8,
+    strings_bg: &LockStrings,
+) {
+    let Some(w) = weak_ui.upgrade() else {
+        return;
+    };
+    w.set_busy(false);
+    match outcome {
+        VerifyOutcome::Allowed => {
+            unlocked_bg.store(true, Ordering::Release);
+            w.set_unlocking_fade(true);
+            slint::Timer::single_shot(Duration::from_millis(100), || {
+                let _ = slint::quit_event_loop();
+            });
+        }
+        VerifyOutcome::Denied {
+            lockout_remaining_secs,
+        } => {
+            if lockout_remaining_secs > 0 {
+                start_lockout_countdown(&w, weak_ui.clone(), lockout_remaining_secs, strings_bg);
+                return;
+            }
+            let attempts = attempts_bg.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+            if attempts >= MAX_ATTEMPTS_BEFORE_CLOSE {
+                cancelled_bg.store(true, Ordering::Release);
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            let remaining = MAX_ATTEMPTS_BEFORE_CLOSE.saturating_sub(attempts);
+            w.set_is_locked_out(false);
+            w.set_shake_toggle(!w.get_shake_toggle());
+            w.set_error_text(format_attempts_left(remaining, strings_bg).into());
+        }
+        VerifyOutcome::ServiceUnavailable => {
+            w.set_is_locked_out(false);
+            w.set_shake_toggle(!w.get_shake_toggle());
+            w.set_error_text(strings_bg.service_offline.clone().into());
+        }
+    }
+}
+
 fn run_lockui(args: &CliArgs) -> ExitCode {
     let strings = LockStrings::load(args.lang);
 
@@ -321,10 +405,6 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
     let strings_cb = strings;
     let target_pid = args.pid;
 
-    thread_local! {
-        static LOCKOUT_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
-    }
-
     window.on_unlock_submitted(move |secret| {
         let Some(w) = weak.upgrade() else {
             return;
@@ -349,73 +429,14 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
         thread::spawn(move || {
             let outcome = verify_with_service(target_pid, &secret_owned);
             let _ = slint::invoke_from_event_loop(move || {
-                let Some(w) = weak_ui.upgrade() else {
-                    return;
-                };
-                w.set_busy(false);
-                match outcome {
-                    VerifyOutcome::Allowed => {
-                        unlocked_bg.store(true, Ordering::Release);
-                        w.set_unlocking_fade(true);
-                        slint::Timer::single_shot(Duration::from_millis(100), || {
-                            let _ = slint::quit_event_loop();
-                        });
-                    }
-                    VerifyOutcome::Denied {
-                        lockout_remaining_secs,
-                    } => {
-                        if lockout_remaining_secs > 0 {
-                            let deadline =
-                                Instant::now() + Duration::from_secs(lockout_remaining_secs);
-                            w.set_is_locked_out(true);
-                            w.set_shake_toggle(!w.get_shake_toggle());
-                            w.set_error_text(
-                                format_lockout_countdown(lockout_remaining_secs, &strings_bg)
-                                    .into(),
-                            );
-                            let weak_timer = weak_ui.clone();
-                            let strings_timer = strings_bg.clone();
-                            let timer = slint::Timer::default();
-                            timer.start(
-                                slint::TimerMode::Repeated,
-                                Duration::from_secs(1),
-                                move || {
-                                    let Some(wt) = weak_timer.upgrade() else {
-                                        return;
-                                    };
-                                    let rem = remaining_lockout_secs(deadline, Instant::now);
-                                    if rem == 0 {
-                                        wt.set_is_locked_out(false);
-                                        wt.set_error_text(String::new().into());
-                                    } else {
-                                        wt.set_error_text(
-                                            format_lockout_countdown(rem, &strings_timer).into(),
-                                        );
-                                    }
-                                },
-                            );
-                            LOCKOUT_TIMER.with(|cell| {
-                                *cell.borrow_mut() = Some(timer);
-                            });
-                            return;
-                        }
-                        let attempts = attempts_bg.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-                        if attempts >= MAX_ATTEMPTS_BEFORE_CLOSE {
-                            cancelled_bg.store(true, Ordering::Release);
-                            let _ = slint::quit_event_loop();
-                            return;
-                        }
-                        let remaining = MAX_ATTEMPTS_BEFORE_CLOSE.saturating_sub(attempts);
-                        w.set_is_locked_out(false);
-                        w.set_shake_toggle(!w.get_shake_toggle());
-                        w.set_error_text(format_attempts_left(remaining, &strings_bg).into());
-                    }
-                    VerifyOutcome::ServiceUnavailable => {
-                        w.set_is_locked_out(false);
-                        w.set_shake_toggle(!w.get_shake_toggle());
-                        w.set_error_text(strings_bg.service_offline.clone().into());
-                    }
-                }
+                handle_verify_outcome(
+                    &weak_ui,
+                    outcome,
+                    &unlocked_bg,
+                    &cancelled_bg,
+                    &attempts_bg,
+                    &strings_bg,
+                );
             });
         });
     });
