@@ -358,4 +358,3 @@ mod tests {
         assert_eq!(normalize_target_path(r"D:\"), r"D:\");
     }
 }
-
