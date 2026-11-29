@@ -72,6 +72,25 @@ impl RuleEngine {
     }
 }
 
+/// Extracts a lowercase UWP/Store package name prefix from a `WindowsApps` or `SystemApps`
+/// executable path (for example `5319275a.whatsappdesktop` from
+/// `C:\Program Files\WindowsApps\5319275a.WhatsAppDesktop_2.2448.2.0_x64__cv1g1gvanyjgm\WhatsApp.exe`).
+#[must_use]
+pub fn uwp_package_prefix_from_path(image_path: &str) -> Option<String> {
+    let lower = image_path.to_ascii_lowercase();
+    for marker in [r"\windowsapps\", r"\systemapps\"] {
+        if let Some(idx) = lower.find(marker) {
+            let after = &lower[idx + marker.len()..];
+            let folder = after.split(['\\', '/']).next()?;
+            let prefix = folder.split('_').next().unwrap_or(folder).trim();
+            if !prefix.is_empty() {
+                return Some(prefix.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +126,27 @@ mod tests {
         assert!(!engine.should_lock("msedge.exe", 1350));
         engine.invalidate_all();
         assert!(engine.should_lock("msedge.exe", 1350));
+    }
+
+    #[test]
+    fn uwp_package_prefix_extracts_windowsapps_and_systemapps() {
+        assert_eq!(
+            uwp_package_prefix_from_path(
+                r"C:\Program Files\WindowsApps\5319275a.WhatsAppDesktop_2.2448.2.0_x64__cv1g1gvanyjgm\WhatsApp.exe"
+            )
+            .as_deref(),
+            Some("5319275a.whatsappdesktop")
+        );
+        assert_eq!(
+            uwp_package_prefix_from_path(
+                r"\Device\HarddiskVolume3\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe"
+            )
+            .as_deref(),
+            Some("microsoft.windows.search")
+        );
+        assert_eq!(
+            uwp_package_prefix_from_path(r"C:\Windows\System32\notepad.exe"),
+            None
+        );
     }
 }

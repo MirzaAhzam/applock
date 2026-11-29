@@ -1,3 +1,4 @@
+import { ListView } from "std-widgets.slint";
 import { Tokens } from "../tokens.slint";
 export { Tokens }
 
@@ -596,18 +597,18 @@ export component ManagerWindow inherits Window {
                     }
                 }
 
-                // Scrollable installed-apps list
-                Flickable {
+                // Virtualized scrollable installed-apps list (renders visible rows only)
+                ListView {
                     vertical-stretch: 1;
-                    viewport-height: apps-col.preferred-height;
 
-                    apps-col := VerticalLayout {
-                        width: parent.width;
-                        spacing: Tokens.space-xs;
-                        alignment: start;
+                    for entry in root.apps: Rectangle {
+                        height: 60px;
+                        background: transparent;
 
-                        for entry in root.apps: Rectangle {
+                        Rectangle {
+                            width: parent.width;
                             height: 56px;
+                            y: 2px;
                             background: Tokens.surface;
                             border-color: Tokens.border;
                             border-width: 1px;

@@ -69,6 +69,17 @@ pub fn enumerate_installed_apps() -> Vec<DiscoveredApp> {
     }
 
     scan_uwp_packages(&mut by_id);
+    scan_app_paths(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+        &mut by_id,
+    );
+    scan_app_paths(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+        &mut by_id,
+    );
+    scan_system_apps(&mut by_id);
 
     let mut apps: Vec<DiscoveredApp> = by_id.into_values().collect();
     for app in &mut apps {
@@ -363,10 +374,39 @@ fn extract_lnk_exe_target(lnk_path: &Path) -> Option<String> {
     None
 }
 
+fn expand_windows_env_vars(input: &str) -> String {
+    let mut out = input.to_string();
+    for var in [
+        "SystemRoot",
+        "windir",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "LocalAppData",
+        "AppData",
+    ] {
+        let token = format!("%{var}%");
+        if out
+            .to_ascii_lowercase()
+            .contains(&token.to_ascii_lowercase())
+        {
+            if let Ok(val) = env::var(var) {
+                let lower = out.to_ascii_lowercase();
+                let tok_lower = token.to_ascii_lowercase();
+                if let Some(idx) = lower.find(&tok_lower) {
+                    out.replace_range(idx..idx + token.len(), &val);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn find_exe_path_in_text(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
+    let expanded = expand_windows_env_vars(text);
+    let lower = expanded.to_ascii_lowercase();
     let end = lower.find(".exe")? + 4;
-    let prefix = &text[..end];
+    let prefix = &expanded[..end];
     let start = prefix.rfind(":\\").map(|i| i.saturating_sub(1))?;
     let candidate = prefix.get(start..)?.trim();
     if Path::new(candidate).exists() {
@@ -374,6 +414,78 @@ fn find_exe_path_in_text(text: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn is_uwp_framework_package(family_lower: &str) -> bool {
+    const FRAMEWORK_PREFIXES: &[&str] = &[
+        "microsoft.vclibs",
+        "microsoft.net.native",
+        "microsoft.ui.xaml",
+        "microsoft.windowsappruntime",
+        "microsoft.directx",
+        "microsoft.services.store.engagement",
+        "microsoft.advertising",
+        "microsoft.webpimageextension",
+        "microsoft.heifimageextension",
+        "microsoft.vp9videoextensions",
+        "microsoft.webmediaextensions",
+        "microsoft.rawimageextension",
+    ];
+    FRAMEWORK_PREFIXES
+        .iter()
+        .any(|p| family_lower.starts_with(p))
+}
+
+fn clean_uwp_display_name(raw_name: &str, family: &str) -> String {
+    if !raw_name.is_empty() && !raw_name.starts_with("ms-resource:") {
+        return raw_name.to_string();
+    }
+    let after_dot = family.split('.').next_back().unwrap_or(family);
+    let trimmed = after_dot.trim();
+    if trimmed.is_empty() {
+        family.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_uwp_manifest_details(root_folder: &str) -> (Option<String>, Option<String>) {
+    let manifest_path = Path::new(root_folder).join("AppxManifest.xml");
+    let Ok(xml) = fs::read_to_string(&manifest_path) else {
+        return (None, None);
+    };
+    let manifest_display = xml
+        .split("<DisplayName>")
+        .nth(1)
+        .and_then(|s| s.split("</DisplayName>").next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("ms-resource:"))
+        .map(ToString::to_string);
+
+    let exe_rel = xml.split("<Application ").skip(1).find_map(|block| {
+        let tag_end = block.find('>')?;
+        let attrs = &block[..tag_end];
+        let exe_idx = attrs.find("Executable=\"")?;
+        let after = &attrs[exe_idx + "Executable=\"".len()..];
+        let end_quote = after.find('"')?;
+        let rel = after[..end_quote].trim();
+        if rel.to_ascii_lowercase().ends_with(".exe") {
+            Some(rel.to_string())
+        } else {
+            None
+        }
+    });
+
+    let resolved_exe = exe_rel.and_then(|rel| {
+        let full = Path::new(root_folder).join(rel);
+        if full.exists() {
+            Some(full.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    });
+
+    (manifest_display, resolved_exe)
 }
 
 fn scan_uwp_packages(out: &mut HashMap<String, DiscoveredApp>) {
@@ -431,20 +543,113 @@ fn scan_uwp_packages(out: &mut HashMap<String, DiscoveredApp>) {
             )
         } == ERROR_SUCCESS
         {
-            let disp = query_reg_string(child_key, "DisplayName");
+            let disp = query_reg_string(child_key, "DisplayName").unwrap_or_default();
             let pfn = query_reg_string(child_key, "PackageID");
+            let root_folder = query_reg_string(child_key, "PackageRootFolder");
             unsafe {
                 let _ = RegCloseKey(child_key);
             }
-            if let (Some(name), Some(id)) = (disp, pfn) {
-                if !name.starts_with("ms-resource:") {
-                    let family = id.split('_').next().unwrap_or(&id).to_ascii_lowercase();
+            if let Some(id) = pfn {
+                let family = id.split('_').next().unwrap_or(&id).to_ascii_lowercase();
+                if is_uwp_framework_package(&family) {
+                    continue;
+                }
+                let (manifest_name, resolved_exe) = root_folder
+                    .as_deref()
+                    .map_or((None, None), resolve_uwp_manifest_details);
+                let display_name = manifest_name.unwrap_or_else(|| {
+                    clean_uwp_display_name(&disp, id.split('_').next().unwrap_or(&id))
+                });
+                let (app_id, exe_path) = if let Some(exe) = resolved_exe {
+                    let exe_id = Path::new(&exe)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map_or_else(|| family.clone(), str::to_ascii_lowercase);
+                    (exe_id, exe)
+                } else {
+                    (family.clone(), format!("shell:AppsFolder\\{family}"))
+                };
+                upsert_app(
+                    out,
+                    DiscoveredApp {
+                        display_name,
+                        app_id,
+                        exe_path,
+                        icon_rgba: None,
+                    },
+                );
+            }
+        }
+    }
+
+    // SAFETY: `hkey` is valid.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+fn scan_app_paths(root: HKEY, subkey: &str, out: &mut HashMap<String, DiscoveredApp>) {
+    let subkey_w = to_wide_null(subkey);
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: `subkey_w` is null-terminated; `hkey` is closed before returning.
+    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) }
+        != ERROR_SUCCESS
+    {
+        return;
+    }
+
+    let mut idx: u32 = 0;
+    loop {
+        let mut name_buf = [0_u16; 256];
+        let mut name_len = u32::try_from(name_buf.len()).unwrap_or(256);
+        // SAFETY: `hkey` is open; `name_buf` is valid stack storage.
+        let enum_status = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                idx,
+                name_buf.as_mut_ptr(),
+                &raw mut name_len,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if enum_status == ERROR_NO_MORE_ITEMS || enum_status != ERROR_SUCCESS {
+            break;
+        }
+        idx = idx.saturating_add(1);
+
+        let key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        if !key_name.to_ascii_lowercase().ends_with(".exe") {
+            continue;
+        }
+        let child_subkey = format!(r"{subkey}\{key_name}");
+        let child_w = to_wide_null(&child_subkey);
+        let mut child_key: HKEY = ptr::null_mut();
+        // SAFETY: `child_w` is null-terminated; `child_key` is closed right after querying.
+        if unsafe { RegOpenKeyExW(root, child_w.as_ptr(), 0, KEY_READ, &raw mut child_key) }
+            == ERROR_SUCCESS
+        {
+            let raw_path = query_reg_string(child_key, "");
+            unsafe {
+                let _ = RegCloseKey(child_key);
+            }
+            if let Some(raw) = raw_path {
+                let cleaned = expand_windows_env_vars(raw.trim().trim_matches('"'));
+                if Path::new(&cleaned).exists() {
+                    let app_id = key_name.to_ascii_lowercase();
+                    let display_name = key_name
+                        .strip_suffix(".exe")
+                        .or_else(|| key_name.strip_suffix(".EXE"))
+                        .unwrap_or(&key_name)
+                        .to_string();
                     upsert_app(
                         out,
                         DiscoveredApp {
-                            display_name: name,
-                            app_id: family.clone(),
-                            exe_path: format!("shell:AppsFolder\\{family}"),
+                            display_name,
+                            app_id,
+                            exe_path: cleaned,
                             icon_rgba: None,
                         },
                     );
@@ -456,6 +661,42 @@ fn scan_uwp_packages(out: &mut HashMap<String, DiscoveredApp>) {
     // SAFETY: `hkey` is valid.
     unsafe {
         let _ = RegCloseKey(hkey);
+    }
+}
+
+fn scan_system_apps(out: &mut HashMap<String, DiscoveredApp>) {
+    const SYSTEM_APPS: &[(&str, &str)] = &[
+        ("notepad.exe", "Notepad"),
+        ("calc.exe", "Calculator"),
+        ("mspaint.exe", "Paint"),
+        ("cmd.exe", "Command Prompt"),
+        ("powershell.exe", "Windows PowerShell"),
+        ("regedit.exe", "Registry Editor"),
+        ("taskmgr.exe", "Task Manager"),
+        ("control.exe", "Control Panel"),
+        ("mmc.exe", "Microsoft Management Console"),
+        ("mstsc.exe", "Remote Desktop Connection"),
+        ("snippingtool.exe", "Snipping Tool"),
+        ("charmap.exe", "Character Map"),
+        ("cleanmgr.exe", "Disk Cleanup"),
+        ("resmon.exe", "Resource Monitor"),
+        ("perfmon.exe", "Performance Monitor"),
+    ];
+    let sys_root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let sys32 = Path::new(&sys_root).join("System32");
+    for (exe, label) in SYSTEM_APPS {
+        let full = sys32.join(exe);
+        if full.exists() {
+            upsert_app(
+                out,
+                DiscoveredApp {
+                    display_name: (*label).to_string(),
+                    app_id: (*exe).to_string(),
+                    exe_path: full.to_string_lossy().to_string(),
+                    icon_rgba: None,
+                },
+            );
+        }
     }
 }
 
@@ -679,7 +920,24 @@ mod tests {
     #[test]
     fn enumerate_installed_apps_runs_cleanly() {
         let apps = enumerate_installed_apps();
-        // On Windows CI runners, at least a few built-in apps/packages exist.
+        // On Windows CI runners, system apps like notepad.exe and calc.exe are present.
         assert!(!apps.is_empty());
+        assert!(apps.iter().any(|a| a.app_id == "notepad.exe"));
+    }
+
+    #[test]
+    fn uwp_helpers_clean_ms_resource_and_filter_frameworks() {
+        assert_eq!(
+            clean_uwp_display_name("ms-resource:AppDisplayName", "5319275a.WhatsAppDesktop"),
+            "WhatsAppDesktop"
+        );
+        assert_eq!(
+            clean_uwp_display_name("WhatsApp", "5319275a.WhatsAppDesktop"),
+            "WhatsApp"
+        );
+        assert!(is_uwp_framework_package("microsoft.vclibs.140.00"));
+        assert!(!is_uwp_framework_package("5319275a.whatsappdesktop"));
+        let expanded = expand_windows_env_vars(r"%SystemRoot%\System32\notepad.exe");
+        assert!(!expanded.contains("%SystemRoot%"));
     }
 }

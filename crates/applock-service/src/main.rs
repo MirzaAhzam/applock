@@ -13,7 +13,7 @@ use applock_core::auth::{hash_secret, verify_secret};
 use applock_core::config::{
     append_tamper_event, load_with_marker, save_atomic, AppConfig, ConfigLoadOutcome,
 };
-use applock_core::rules::{LockMode, LockedApp, RuleEngine};
+use applock_core::rules::{uwp_package_prefix_from_path, LockMode, LockedApp, RuleEngine};
 use applock_ipc::{Request, Response};
 use applock_sys::crypto::fill_random;
 use applock_sys::etw::EtwSession;
@@ -405,6 +405,31 @@ fn resolve_app_id(pid: u32) -> Option<String> {
     })
 }
 
+fn resolve_matching_app_id(state: &Arc<Mutex<ServiceState>>, pid: u32, now: u64) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let path = query_image_path(pid).ok()?;
+    let exe_name = Path::new(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let uwp_prefix = uwp_package_prefix_from_path(&path);
+    if let Ok(guard) = state.lock() {
+        if let Some(ref exe) = exe_name {
+            if guard.should_lock_app(exe, now) {
+                return Some(exe.clone());
+            }
+        }
+        if let Some(ref pkg) = uwp_prefix {
+            if guard.should_lock_app(pkg, now) {
+                return Some(pkg.clone());
+            }
+        }
+    }
+    exe_name.or(uwp_prefix)
+}
+
 fn drain_pending_pids(state: &Arc<Mutex<ServiceState>>, app_id: &str) -> Vec<u32> {
     state
         .lock()
@@ -419,7 +444,7 @@ fn handle_verify_credential(
     target_pid: u32,
     secret: &[u8],
 ) -> Response {
-    let resolved_app = resolve_app_id(target_pid);
+    let resolved_app = resolve_matching_app_id(state, target_pid, now_unix_secs());
     let (allowed, lockout_remaining_secs) =
         verify_and_update(state, secret, resolved_app.as_deref());
     if allowed && target_pid != 0 {
@@ -442,6 +467,13 @@ fn handle_verify_credential(
 fn handle_cancel_lock(state: &Arc<Mutex<ServiceState>>, target_pid: u32) -> bool {
     if target_pid == 0 {
         return false;
+    }
+    if let Some(app_id) = resolve_matching_app_id(state, target_pid, now_unix_secs()) {
+        for extra_pid in drain_pending_pids(state, &app_id) {
+            if extra_pid != target_pid {
+                let _ = terminate_process(extra_pid);
+            }
+        }
     }
     if let Some(app_id) = resolve_app_id(target_pid) {
         for extra_pid in drain_pending_pids(state, &app_id) {
@@ -628,20 +660,26 @@ fn run_service(args: &[String]) -> ExitCode {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if exe_name.is_empty() {
+        let uwp_prefix = uwp_package_prefix_from_path(path);
+        if exe_name.is_empty() && uwp_prefix.is_none() {
             return;
         }
+        let now = now_unix_secs();
         let Ok(mut guard) = state_etw.lock() else {
             return;
         };
-        if !guard.should_lock_app(&exe_name, now_unix_secs()) {
+        let matched_id = if !exe_name.is_empty() && guard.should_lock_app(&exe_name, now) {
+            exe_name
+        } else if let Some(pkg) = uwp_prefix.filter(|p| guard.should_lock_app(p, now)) {
+            pkg
+        } else {
             return;
-        }
+        };
         if suspend_process(pid).is_ok() {
-            let list = guard.pending_pids.entry(exe_name.clone()).or_default();
+            let list = guard.pending_pids.entry(matched_id.clone()).or_default();
             list.push(pid);
             if list.len() == 1 {
-                let _ = tx.send((pid, exe_name));
+                let _ = tx.send((pid, matched_id));
             }
         }
     }) {
