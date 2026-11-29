@@ -167,7 +167,7 @@ fn mask_initial_locked_apps(notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>) 
             let Ok(resp_bytes) = client.read_frame() else {
                 return;
             };
-            if let Ok(Response::LockedAppsList {
+            if let Ok(Response::LockedApps {
                 nonce: resp_nonce,
                 apps,
             }) = Response::decode(&resp_bytes)
