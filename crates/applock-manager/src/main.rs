@@ -436,6 +436,22 @@ fn wire_setup_callback(
     });
 }
 
+fn apply_app_filter(
+    w: &ManagerWindow,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+    query: &str,
+    locked_only: bool,
+) {
+    let entries = locked_cache.lock().map_or_else(
+        |_| Vec::new(),
+        |guard| {
+            DISCOVERED_APPS
+                .with(|cell| build_app_entries(&cell.borrow(), &guard, query, locked_only))
+        },
+    );
+    w.set_apps(ModelRc::new(VecModel::from(entries)));
+}
+
 fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
@@ -448,19 +464,9 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
             slint::TimerMode::SingleShot,
             std::time::Duration::from_millis(60),
             move || {
-                let Some(w) = weak_timer.upgrade() else {
-                    return;
-                };
-                let locked_only = w.get_filter_locked_only();
-                let entries = lock_timer.lock().map_or_else(
-                    |_| Vec::new(),
-                    |guard| {
-                        DISCOVERED_APPS.with(|cell| {
-                            build_app_entries(&cell.borrow(), &guard, &query_owned, locked_only)
-                        })
-                    },
-                );
-                w.set_apps(ModelRc::new(VecModel::from(entries)));
+                if let Some(w) = weak_timer.upgrade() {
+                    apply_app_filter(&w, &lock_timer, &query_owned, w.get_filter_locked_only());
+                }
             },
         );
         SEARCH_DEBOUNCE_TIMER.with(|cell| {
@@ -471,23 +477,9 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
     window.on_filter_locked_toggled(move |locked_only| {
-        let Some(w) = weak.upgrade() else {
-            return;
-        };
-        let entries = lock_ref.lock().map_or_else(
-            |_| Vec::new(),
-            |guard| {
-                DISCOVERED_APPS.with(|cell| {
-                    build_app_entries(
-                        &cell.borrow(),
-                        &guard,
-                        w.get_search_query().as_str(),
-                        locked_only,
-                    )
-                })
-            },
-        );
-        w.set_apps(ModelRc::new(VecModel::from(entries)));
+        if let Some(w) = weak.upgrade() {
+            apply_app_filter(&w, &lock_ref, w.get_search_query().as_str(), locked_only);
+        }
     });
 
     let weak = window.as_weak();
