@@ -279,7 +279,8 @@ fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockS
     window.set_app_name(args.app_name.clone().into());
     window.set_title_prefix(strings.lock_title_prefix.clone().into());
     window.set_title_suffix(strings.lock_title_suffix.clone().into());
-    window.set_subtitle_text(format_subtitle(&strings.unlock_subtitle_prefix, &args.app_name).into());
+    window
+        .set_subtitle_text(format_subtitle(&strings.unlock_subtitle_prefix, &args.app_name).into());
     window.set_pin_placeholder(strings.pin_placeholder.clone().into());
     window.set_unlock_label(strings.unlock_button.clone().into());
     window.set_checking_label(strings.checking_status.clone().into());

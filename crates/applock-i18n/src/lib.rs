@@ -77,10 +77,7 @@ impl LockStrings {
             lock_title_prefix: get("lock_title_prefix", "App"),
             lock_title_suffix: get("lock_title_suffix", "Lock"),
             prompt_instruction: get("prompt_instruction", "Enter your PIN or password to open"),
-            unlock_subtitle_prefix: get(
-                "unlock_subtitle_prefix",
-                "Enter your password to unlock",
-            ),
+            unlock_subtitle_prefix: get("unlock_subtitle_prefix", "Enter your password to unlock"),
             pin_placeholder: get("pin_placeholder", "PIN or password"),
             unlock_button: get("unlock_button", "Unlock"),
             cancel_button: get("cancel_button", "Cancel and close app"),
