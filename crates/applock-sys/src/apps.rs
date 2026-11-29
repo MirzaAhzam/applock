@@ -665,8 +665,6 @@ fn scan_app_paths(root: HKEY, subkey: &str, out: &mut HashMap<String, Discovered
 }
 
 fn scan_system_apps(out: &mut HashMap<String, DiscoveredApp>) {
-    let sys_root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let sys32 = Path::new(&sys_root).join("System32");
     const SYSTEM_APPS: &[(&str, &str)] = &[
         ("notepad.exe", "Notepad"),
         ("calc.exe", "Calculator"),
@@ -684,6 +682,8 @@ fn scan_system_apps(out: &mut HashMap<String, DiscoveredApp>) {
         ("resmon.exe", "Resource Monitor"),
         ("perfmon.exe", "Performance Monitor"),
     ];
+    let sys_root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let sys32 = Path::new(&sys_root).join("System32");
     for (exe, label) in SYSTEM_APPS {
         let full = sys32.join(exe);
         if full.exists() {
