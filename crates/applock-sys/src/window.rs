@@ -372,20 +372,23 @@ mod tests {
             width: 1920,
             height: 1040,
         };
-        let _small_app = WindowBounds {
+        let small_app = WindowBounds {
             left: 50,
             top: 50,
             width: 200,
             height: 120,
         };
-        let _max_app = WindowBounds {
+        let max_app = WindowBounds {
             left: 0,
             top: 0,
             width: 1920,
             height: 1040,
         };
+        assert_ne!(small_app.width, max_app.width);
         let a = compute_centered_dialog_placement(monitor, 440, 320, 120);
         let b = compute_centered_dialog_placement(monitor, 440, 320, 120);
         assert_eq!(a, b);
+        assert_ne!(a.width, small_app.width);
+        assert_ne!(a.width, max_app.width);
     }
 }
