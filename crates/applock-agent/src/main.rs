@@ -649,7 +649,8 @@ fn handle_locked_process(
     let mut rapid_failures = 0_u8;
     loop {
         let started = Instant::now();
-        let Some(outcome) = spawn_lockui_and_wait(pid, display_name, rect, pipe_name, active_lockuis)
+        let Some(outcome) =
+            spawn_lockui_and_wait(pid, display_name, rect, pipe_name, active_lockuis)
         else {
             if query_image_path(pid).is_err() {
                 return;

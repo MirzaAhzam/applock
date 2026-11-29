@@ -14,9 +14,9 @@ use windows_sys::Win32::System::Registry::{
 
 use crate::to_wide_null;
 
-const NOTIF_SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
-const UWP_PACKAGES_KEY: &str =
-    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+const NOTIF_SETTINGS_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
+const UWP_PACKAGES_KEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
 
 /// Returns `true` if `aumid` (a Notification Settings subkey or UWP `PackageFamilyName!App`)
 /// corresponds to `app_id` (an `.exe` name or UWP package family prefix).
@@ -346,4 +346,3 @@ mod tests {
         let _ = resolve_aumids_for_app("whatsapp.exe");
     }
 }
-
