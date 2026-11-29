@@ -441,7 +441,8 @@ export component ManagerWindow inherits Window {
             background: Tokens.bg;
 
             // Tab 0: Apps
-            if root.active-tab == 0: VerticalLayout {
+            VerticalLayout {
+                visible: root.active-tab == 0;
                 padding: Tokens.space-lg;
                 spacing: Tokens.space-md;
 
@@ -742,7 +743,8 @@ export component ManagerWindow inherits Window {
             }
 
             // Tab 1: Security
-            if root.active-tab == 1: VerticalLayout {
+            VerticalLayout {
+                visible: root.active-tab == 1;
                 padding: Tokens.space-lg;
                 spacing: Tokens.space-md;
                 alignment: start;
@@ -934,7 +936,8 @@ export component ManagerWindow inherits Window {
             }
 
             // Tab 2: Activity
-            if root.active-tab == 2: VerticalLayout {
+            VerticalLayout {
+                visible: root.active-tab == 2;
                 padding: Tokens.space-lg;
                 spacing: Tokens.space-md;
                 alignment: start;
@@ -1048,7 +1051,8 @@ export component ManagerWindow inherits Window {
             }
 
             // Tab 3: Honest limits
-            if root.active-tab == 3: VerticalLayout {
+            VerticalLayout {
+                visible: root.active-tab == 3;
                 padding: Tokens.space-lg;
                 spacing: Tokens.space-md;
                 alignment: start;

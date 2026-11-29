@@ -9,10 +9,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumChildWindows, GetAncestor, GetMessageW, GetWindowThreadProcessId,
-    PostQuitMessage, TranslateMessage, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, MSG,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
+    DispatchMessageW, EnumChildWindows, GetAncestor, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostQuitMessage,
+    TranslateMessage, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE,
+    MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
 };
 
 use crate::window::{get_window_bounds, WindowBounds};
@@ -89,6 +90,7 @@ where
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
         (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         (EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE),
+        (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
     ];
 
@@ -173,9 +175,10 @@ unsafe extern "system" fn win_event_proc(
     if hwnd.is_null() {
         return;
     }
-    // Filter out child-control and caret show/hide/location noise.
+    // Filter out child-control and caret show/hide/destroy/location noise.
     if (event == EVENT_OBJECT_LOCATIONCHANGE
         || event == EVENT_OBJECT_HIDE
+        || event == EVENT_OBJECT_DESTROY
         || event == EVENT_OBJECT_SHOW)
         && (id_object != 0 || id_child != 0)
     {
@@ -185,14 +188,30 @@ unsafe extern "system" fn win_event_proc(
     let kind = match event {
         EVENT_SYSTEM_FOREGROUND => WindowEventKind::Foreground,
         EVENT_OBJECT_SHOW => {
-            // SAFETY: `hwnd` is non-null; `GetAncestor` checks whether it is a root window.
-            if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+            // Only treat SHOW as an app-open event if it is a visible, non-tool,
+            // foreground root window (prevents background message/helper popups).
+            // SAFETY: `hwnd` is non-null; Win32 queries inspect its window flags/owner.
+            let is_fg_root = unsafe {
+                GetAncestor(hwnd, GA_ROOT) == hwnd
+                    && GetForegroundWindow() == hwnd
+                    && IsWindowVisible(hwnd) != 0
+                    && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                        & isize::try_from(WS_EX_TOOLWINDOW).unwrap_or(0x80))
+                        == 0
+            };
+            if !is_fg_root {
+                return;
+            }
+            let Some(b) = get_window_bounds(hwnd as isize) else {
+                return;
+            };
+            if b.width < 100 || b.height < 100 {
                 return;
             }
             WindowEventKind::Shown
         }
         EVENT_OBJECT_LOCATIONCHANGE => WindowEventKind::LocationChanged,
-        EVENT_OBJECT_HIDE => {
+        EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY => {
             // SAFETY: `hwnd` is non-null; `GetAncestor` checks whether it is a root window.
             if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
                 return;

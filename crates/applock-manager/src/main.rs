@@ -665,30 +665,34 @@ fn wire_security_callbacks(
 fn wire_activity_callbacks(window: &ManagerWindow) {
     let weak = window.as_weak();
     window.on_refresh_activity(move || {
-        let Some(w) = weak.upgrade() else {
-            return;
-        };
-        let mut nonce = [0_u8; 16];
-        if fill_random(&mut nonce).is_err() {
-            return;
-        }
-        let rows: Vec<ActivityRow> = match send_ipc(&Request::ListActivityLog { nonce, limit: 100 })
-        {
-            Some(Response::ActivityLogEntries {
-                nonce: r_nonce,
-                entries,
-            }) if r_nonce == nonce => entries
-                .into_iter()
-                .map(|(ts, kind, target, result)| ActivityRow {
-                    time: ts.to_string().into(),
-                    kind: kind.into(),
-                    target: target.into(),
-                    result: result.into(),
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        w.set_activity_rows(ModelRc::new(VecModel::from(rows)));
+        let weak_bg = weak.clone();
+        thread::spawn(move || {
+            let mut nonce = [0_u8; 16];
+            if fill_random(&mut nonce).is_err() {
+                return;
+            }
+            let rows: Vec<ActivityRow> =
+                match send_ipc(&Request::ListActivityLog { nonce, limit: 100 }) {
+                    Some(Response::ActivityLogEntries {
+                        nonce: r_nonce,
+                        entries,
+                    }) if r_nonce == nonce => entries
+                        .into_iter()
+                        .map(|(ts, kind, target, result)| ActivityRow {
+                            time: ts.to_string().into(),
+                            kind: kind.into(),
+                            target: target.into(),
+                            result: result.into(),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = weak_bg.upgrade() {
+                    w.set_activity_rows(ModelRc::new(VecModel::from(rows)));
+                }
+            });
+        });
     });
 
     let weak = window.as_weak();
