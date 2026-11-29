@@ -545,6 +545,16 @@ impl Request {
                 out.extend_from_slice(nonce);
                 out.extend_from_slice(&target_pid.to_le_bytes());
             }
+            other => other.encode_vault_body(&mut out)?,
+        }
+        if out.len() > MAX_MESSAGE_BYTES {
+            return Err(IpcError::InvalidLength);
+        }
+        Ok(out)
+    }
+
+    fn encode_vault_body(&self, out: &mut Vec<u8>) -> Result<(), IpcError> {
+        match self {
             Self::ListLockedPaths { nonce } => {
                 out.push(14);
                 out.extend_from_slice(nonce);
@@ -552,7 +562,7 @@ impl Request {
             Self::LockPath { nonce, path } => {
                 out.push(15);
                 out.extend_from_slice(nonce);
-                write_bytes(&mut out, path.as_bytes())?;
+                write_bytes(out, path.as_bytes())?;
             }
             Self::UnlockPath {
                 nonce,
@@ -561,8 +571,8 @@ impl Request {
             } => {
                 out.push(16);
                 out.extend_from_slice(nonce);
-                write_bytes(&mut out, path.as_bytes())?;
-                write_bytes(&mut out, secret)?;
+                write_bytes(out, path.as_bytes())?;
+                write_bytes(out, secret)?;
             }
             Self::RemoveLockedPath {
                 nonce,
@@ -571,14 +581,12 @@ impl Request {
             } => {
                 out.push(17);
                 out.extend_from_slice(nonce);
-                write_bytes(&mut out, path.as_bytes())?;
-                write_bytes(&mut out, secret)?;
+                write_bytes(out, path.as_bytes())?;
+                write_bytes(out, secret)?;
             }
+            _ => return Err(IpcError::MalformedPayload),
         }
-        if out.len() > MAX_MESSAGE_BYTES {
-            return Err(IpcError::InvalidLength);
-        }
-        Ok(out)
+        Ok(())
     }
 
     /// Decodes a `Request` from raw bytes with strict length, version, and trailing-byte checks.
@@ -681,26 +689,33 @@ impl Request {
                 let target_pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
                 Ok(Self::CancelLock { nonce, target_pid })
             }
-            14 => {
-                if !rest.is_empty() {
-                    return Err(IpcError::TrailingBytes);
-                }
-                Ok(Self::ListLockedPaths { nonce })
-            }
-            15 => {
-                let (raw, tail) = read_bytes(rest)?;
-                if !tail.is_empty() {
-                    return Err(IpcError::TrailingBytes);
-                }
-                let path = std::str::from_utf8(raw)
-                    .map_err(|_| IpcError::MalformedPayload)?
-                    .to_string();
-                Ok(Self::LockPath { nonce, path })
-            }
-            16 => decode_path_and_secret(nonce, rest, false),
-            17 => decode_path_and_secret(nonce, rest, true),
+            14..=17 => decode_vault_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
+    }
+}
+
+fn decode_vault_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
+    match kind {
+        14 => {
+            if !rest.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::ListLockedPaths { nonce })
+        }
+        15 => {
+            let (raw, tail) = read_bytes(rest)?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let path = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::LockPath { nonce, path })
+        }
+        16 => decode_path_and_secret(nonce, rest, false),
+        17 => decode_path_and_secret(nonce, rest, true),
+        other => Err(IpcError::UnknownKind(other)),
     }
 }
 
