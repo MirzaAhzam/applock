@@ -72,11 +72,17 @@ pub fn resolve_aumids_for_app(app_id: &str) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SavedNotifState {
+    banner: Option<u32>,
+    action_center: Option<u32>,
+}
+
 /// Tracks and toggles per-app toast banner & Action Center visibility in `HKCU` while apps are locked,
 /// restoring original settings when unlocked or on drop.
 #[derive(Debug, Default)]
 pub struct NotificationPrivacyGuard {
-    saved: HashMap<String, (Option<u32>, Option<u32>)>,
+    saved: HashMap<String, SavedNotifState>,
 }
 
 impl NotificationPrivacyGuard {
@@ -85,9 +91,11 @@ impl NotificationPrivacyGuard {
         for aumid in resolve_aumids_for_app(app_id) {
             let subkey = format!(r"{NOTIF_SETTINGS_KEY}\{aumid}");
             if !self.saved.contains_key(&aumid) {
-                let prev_banner = read_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowBanner");
-                let prev_center = read_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowInActionCenter");
-                self.saved.insert(aumid.clone(), (prev_banner, prev_center));
+                let prev = SavedNotifState {
+                    banner: read_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowBanner"),
+                    action_center: read_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowInActionCenter"),
+                };
+                self.saved.insert(aumid.clone(), prev);
             }
             let _ = write_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowBanner", 0);
             let _ = write_reg_dword(HKEY_CURRENT_USER, &subkey, "ShowInActionCenter", 0);
@@ -103,17 +111,17 @@ impl NotificationPrivacyGuard {
             .cloned()
             .collect();
         for aumid in keys {
-            if let Some((prev_banner, prev_center)) = self.saved.remove(&aumid) {
-                restore_aumid_values(&aumid, prev_banner, prev_center);
+            if let Some(prev) = self.saved.remove(&aumid) {
+                restore_aumid_values(&aumid, prev.banner, prev.action_center);
             }
         }
     }
 
     /// Restores all notification settings modified by this guard.
     pub fn restore_all(&mut self) {
-        let all: Vec<(String, (Option<u32>, Option<u32>))> = self.saved.drain().collect();
-        for (aumid, (prev_banner, prev_center)) in all {
-            restore_aumid_values(&aumid, prev_banner, prev_center);
+        let all: Vec<(String, SavedNotifState)> = self.saved.drain().collect();
+        for (aumid, prev) in all {
+            restore_aumid_values(&aumid, prev.banner, prev.action_center);
         }
     }
 }
