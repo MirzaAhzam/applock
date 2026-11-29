@@ -29,6 +29,15 @@ enum LockDecision {
 }
 
 #[derive(Debug, Clone)]
+struct WindowOwnerRecord {
+    pid: u32,
+    exe_name: String,
+    image_path: String,
+}
+
+type WindowOwnerMap = Arc<Mutex<HashMap<isize, WindowOwnerRecord>>>;
+
+#[derive(Debug, Clone)]
 struct ActiveOverlay {
     pid: u32,
     pipe_name: String,
@@ -110,6 +119,7 @@ fn main() -> ExitCode {
         Arc::new(Mutex::new(HashMap::new()));
     let active_lockuis: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
     let unlocked_pids: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+    let hwnd_to_pid: WindowOwnerMap = Arc::new(Mutex::new(HashMap::new()));
     let notif_guard: Arc<Mutex<NotificationPrivacyGuard>> =
         Arc::new(Mutex::new(NotificationPrivacyGuard::default()));
     let self_pid = std::process::id();
@@ -128,6 +138,7 @@ fn main() -> ExitCode {
             &active_overlays,
             &active_lockuis,
             &unlocked_pids,
+            &hwnd_to_pid,
             &notif_watcher,
             self_pid,
             &ev,
@@ -317,6 +328,7 @@ fn handle_window_event(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
     unlocked_pids: &Arc<Mutex<HashSet<u32>>>,
+    hwnd_to_pid: &WindowOwnerMap,
     notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
     self_pid: u32,
     ev: &applock_sys::winevent::WindowEvent,
@@ -362,16 +374,40 @@ fn handle_window_event(
             if let Some((pipe_name, rect)) = maybe_pipe {
                 send_overlay_update(&pipe_name, rect, vis);
             }
-            if relock_on_window_hide(unlocked_pids, ev.pid) {
+            let mut relocked = relock_on_window_hide(unlocked_pids, ev.pid);
+            let mut mask_exe = exe_name.to_string();
+            let mut mask_path = ev.image_path.clone();
+            if let Ok(mut map) = hwnd_to_pid.lock() {
+                if let Some(orig) = map.remove(&ev.hwnd) {
+                    if orig.pid != ev.pid && relock_on_window_hide(unlocked_pids, orig.pid) {
+                        relocked = true;
+                        mask_exe = orig.exe_name;
+                        mask_path = orig.image_path;
+                    }
+                }
+            }
+            if relocked {
                 if let Ok(mut g) = notif_guard.lock() {
-                    g.mask_app(exe_name);
-                    if let Some(pkg) = uwp_package_prefix_from_path(&ev.image_path) {
+                    g.mask_app(&mask_exe);
+                    if let Some(pkg) = uwp_package_prefix_from_path(&mask_path) {
                         g.mask_app(&pkg);
                     }
                 }
             }
         }
         WindowEventKind::Foreground | WindowEventKind::Shown => {
+            if !should_skip_exe(exe_name) {
+                if let Ok(mut map) = hwnd_to_pid.lock() {
+                    map.insert(
+                        ev.hwnd,
+                        WindowOwnerRecord {
+                            pid: ev.pid,
+                            exe_name: exe_name.to_string(),
+                            image_path: ev.image_path.clone(),
+                        },
+                    );
+                }
+            }
             handle_foreground_event(
                 active_overlays,
                 active_lockuis,
@@ -432,10 +468,13 @@ fn handle_foreground_event(
         || uwp_pkg
             .as_deref()
             .is_some_and(|pkg| query_service_locked(pkg) == LockDecision::Locked);
-    if should_skip_exe(exe_name)
-        || unlocked_pids.lock().is_ok_and(|s| s.contains(&ev.pid))
-        || !is_locked
-    {
+    if !is_locked {
+        // Clear any stale unlocked state when the user unlocked the app in Manager
+        // so re-locking it in Manager takes effect immediately on next focus.
+        let _ = relock_on_window_hide(unlocked_pids, ev.pid);
+        return;
+    }
+    if should_skip_exe(exe_name) || unlocked_pids.lock().is_ok_and(|s| s.contains(&ev.pid)) {
         return;
     }
 
