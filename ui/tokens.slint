@@ -34,13 +34,31 @@ export global Tokens {
     out property <length> focus-ring: 2px;
 
     // Lock screen fixed dialog dimensions (DESIGN.md sections 4 and 5.1)
-    out property <length> lock-dialog-width: 440px;
-    out property <length> lock-dialog-height: 320px;
-    out property <length> lock-icon-size: 64px;
-    out property <length> lock-input-height: 40px;
-    out property <length> lock-button-height: 36px;
-    out property <length> lock-cancel-min-width: 150px;
-    out property <length> lock-unlock-min-width: 100px;
+    out property <length> lock-dialog-width: 420px;
+    out property <length> lock-dialog-height: 360px;
+    out property <length> lock-shield-size: 64px;
+    out property <length> lock-app-icon-size: 32px;
+    out property <length> lock-input-height: 44px;
+    out property <length> lock-button-height: 44px;
+    out property <length> lock-close-size: 32px;
+    out property <length> lock-radius-dialog: 14px;
+    out property <length> lock-radius-control: 10px;
+    out property <length> lock-padding: 24px;
+
+    // Lock popup palette sampled from docs/design/lock-popup-reference.png (owner-approved always-dark theme)
+    out property <color> lock-bg: #0F111D;
+    out property <color> lock-surface: #0B0B13;
+    out property <color> lock-border: #E07A16;
+    out property <color> lock-border-subtle: #2A2E42;
+    out property <color> lock-accent-from: #F9A61A;
+    out property <color> lock-accent-to: #ED8B0E;
+    out property <color> lock-on-accent: #0D0F18;
+    out property <color> lock-text: #F5F6F8;
+    out property <color> lock-text-muted: #9CA3B2;
+    out property <color> lock-danger: #F2837B;
+    out property <color> lock-glow: #F9A61A22;
+    out property <color> lock-streak: #F9A61A26;
+    out property <color> lock-transparent: #00000000;
 
     // Motion (DESIGN.md section 7)
     out property <duration> anim-duration: reduced-motion ? 0ms : 120ms;
