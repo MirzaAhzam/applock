@@ -436,9 +436,14 @@ fn is_uwp_framework_package(family_lower: &str) -> bool {
         .any(|p| family_lower.starts_with(p))
 }
 
+fn is_indirect_resource_name(raw_name: &str) -> bool {
+    let trimmed = raw_name.trim();
+    trimmed.is_empty() || trimmed.starts_with("ms-resource:") || trimmed.starts_with("@{")
+}
+
 fn clean_uwp_display_name(raw_name: &str, family: &str) -> String {
-    if !raw_name.is_empty() && !raw_name.starts_with("ms-resource:") {
-        return raw_name.to_string();
+    if !is_indirect_resource_name(raw_name) {
+        return raw_name.trim().to_string();
     }
     let after_dot = family.split('.').next_back().unwrap_or(family);
     let trimmed = after_dot.trim();
@@ -459,7 +464,7 @@ fn resolve_uwp_manifest_details(root_folder: &str) -> (Option<String>, Option<St
         .nth(1)
         .and_then(|s| s.split("</DisplayName>").next())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("ms-resource:"))
+        .filter(|s| !is_indirect_resource_name(s))
         .map(ToString::to_string);
 
     let exe_rel = xml.split("<Application ").skip(1).find_map(|block| {
@@ -930,6 +935,13 @@ mod tests {
         assert_eq!(
             clean_uwp_display_name("ms-resource:AppDisplayName", "5319275a.WhatsAppDesktop"),
             "WhatsAppDesktop"
+        );
+        assert_eq!(
+            clean_uwp_display_name(
+                "@{1527c705-839a-4832-9118-54d4Bd6a0c89?ms-resource://FilePicker/Resources/AppxManifest_DisplayName}",
+                "Microsoft.Windows.FilePicker"
+            ),
+            "FilePicker"
         );
         assert_eq!(
             clean_uwp_display_name("WhatsApp", "5319275a.WhatsAppDesktop"),
