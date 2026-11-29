@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use applock_core::rules::uwp_package_prefix_from_path;
 use applock_ipc::{OverlayUpdate, Request, Response, WindowRect, WindowVisibility};
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, EVENT_PIPE_NAME, PIPE_NAME};
@@ -329,9 +330,12 @@ fn handle_foreground_event(
         return;
     }
 
+    let is_locked = query_service_locked(exe_name) == LockDecision::Locked
+        || uwp_package_prefix_from_path(&ev.image_path)
+            .is_some_and(|pkg| query_service_locked(&pkg) == LockDecision::Locked);
     if should_skip_exe(exe_name)
         || unlocked_pids.lock().is_ok_and(|s| s.contains(&ev.pid))
-        || query_service_locked(exe_name) != LockDecision::Locked
+        || !is_locked
     {
         return;
     }

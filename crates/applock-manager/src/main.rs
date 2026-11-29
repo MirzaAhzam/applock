@@ -79,11 +79,31 @@ struct AppRowState {
     id: String,
     name: String,
     path: String,
+    search_key: String,
     icon: Option<Image>,
+}
+
+impl AppRowState {
+    fn new(id: String, name: String, path: String, icon: Option<Image>) -> Self {
+        let search_key = format!(
+            "{}\0{}\0{}",
+            name.to_ascii_lowercase(),
+            id.to_ascii_lowercase(),
+            path.to_ascii_lowercase()
+        );
+        Self {
+            id,
+            name,
+            path,
+            search_key,
+            icon,
+        }
+    }
 }
 
 thread_local! {
     static DISCOVERED_APPS: RefCell<Vec<AppRowState>> = const { RefCell::new(Vec::new()) };
+    static SEARCH_DEBOUNCE_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
 }
 
 fn rgba_to_slint_image(rgba: Option<(u32, u32, Vec<u8>)>) -> Option<Image> {
@@ -133,10 +153,7 @@ fn build_app_entries(
         if locked_only && grace.is_none() {
             continue;
         }
-        let matches = q.is_empty()
-            || row.name.to_ascii_lowercase().contains(&q)
-            || row.id.to_ascii_lowercase().contains(&q)
-            || row.path.to_ascii_lowercase().contains(&q);
+        let matches = q.is_empty() || row.search_key.contains(&q);
         if matches {
             let secs = grace.unwrap_or(0);
             entries.push(AppEntry {
@@ -257,11 +274,13 @@ fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMa
             if let Some(w) = weak_bg.upgrade() {
                 let rows: Vec<AppRowState> = raw_apps
                     .into_iter()
-                    .map(|a| AppRowState {
-                        id: a.app_id,
-                        name: a.display_name,
-                        path: a.exe_path,
-                        icon: rgba_to_slint_image(a.icon_rgba),
+                    .map(|a| {
+                        AppRowState::new(
+                            a.app_id,
+                            a.display_name,
+                            a.exe_path,
+                            rgba_to_slint_image(a.icon_rgba),
+                        )
                     })
                     .collect();
                 DISCOVERED_APPS.with(|cell| {
@@ -421,19 +440,32 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
     window.on_search_changed(move |query| {
-        let Some(w) = weak.upgrade() else {
-            return;
-        };
-        let locked_only = w.get_filter_locked_only();
-        let entries = lock_ref.lock().map_or_else(
-            |_| Vec::new(),
-            |guard| {
-                DISCOVERED_APPS.with(|cell| {
-                    build_app_entries(&cell.borrow(), &guard, query.as_str(), locked_only)
-                })
+        let query_owned = query.to_string();
+        let weak_timer = weak.clone();
+        let lock_timer = Arc::clone(&lock_ref);
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::SingleShot,
+            std::time::Duration::from_millis(60),
+            move || {
+                let Some(w) = weak_timer.upgrade() else {
+                    return;
+                };
+                let locked_only = w.get_filter_locked_only();
+                let entries = lock_timer.lock().map_or_else(
+                    |_| Vec::new(),
+                    |guard| {
+                        DISCOVERED_APPS.with(|cell| {
+                            build_app_entries(&cell.borrow(), &guard, &query_owned, locked_only)
+                        })
+                    },
+                );
+                w.set_apps(ModelRc::new(VecModel::from(entries)));
             },
         );
-        w.set_apps(ModelRc::new(VecModel::from(entries)));
+        SEARCH_DEBOUNCE_TIMER.with(|cell| {
+            *cell.borrow_mut() = Some(timer);
+        });
     });
 
     let weak = window.as_weak();
@@ -480,12 +512,7 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
                 if !rows.iter().any(|r| r.id == app_id) {
                     let name = app_id.strip_suffix(".exe").unwrap_or(&app_id).to_string();
                     let icon = rgba_to_slint_image(extract_icon_rgba(&exe_path));
-                    rows.push(AppRowState {
-                        id: app_id,
-                        name,
-                        path: exe_path,
-                        icon,
-                    });
+                    rows.push(AppRowState::new(app_id, name, exe_path, icon));
                 }
             });
             refresh_app_model(&w, &lock_ref, w.get_search_query().as_str());
@@ -754,18 +781,18 @@ mod tests {
     #[test]
     fn filter_apps_matches_case_insensitive_substring() {
         let list = vec![
-            AppRowState {
-                id: "notepad.exe".to_string(),
-                name: "Notepad".to_string(),
-                path: r"C:\Windows\System32\notepad.exe".to_string(),
-                icon: None,
-            },
-            AppRowState {
-                id: "whatsapp.exe".to_string(),
-                name: "WhatsApp".to_string(),
-                path: r"C:\Users\Test\AppData\Local\WhatsApp\WhatsApp.exe".to_string(),
-                icon: None,
-            },
+            AppRowState::new(
+                "notepad.exe".to_string(),
+                "Notepad".to_string(),
+                r"C:\Windows\System32\notepad.exe".to_string(),
+                None,
+            ),
+            AppRowState::new(
+                "whatsapp.exe".to_string(),
+                "WhatsApp".to_string(),
+                r"C:\Users\Test\AppData\Local\WhatsApp\WhatsApp.exe".to_string(),
+                None,
+            ),
         ];
         let locked = HashMap::from([("whatsapp.exe".to_string(), 300)]);
         let all = build_app_entries(&list, &locked, "", false);
