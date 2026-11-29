@@ -29,6 +29,15 @@ enum LockDecision {
 }
 
 #[derive(Debug, Clone)]
+struct WindowOwnerRecord {
+    pid: u32,
+    exe_name: String,
+    image_path: String,
+}
+
+type WindowOwnerMap = Arc<Mutex<HashMap<isize, WindowOwnerRecord>>>;
+
+#[derive(Debug, Clone)]
 struct ActiveOverlay {
     pid: u32,
     pipe_name: String,
@@ -110,8 +119,7 @@ fn main() -> ExitCode {
         Arc::new(Mutex::new(HashMap::new()));
     let active_lockuis: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
     let unlocked_pids: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
-    let hwnd_to_pid: Arc<Mutex<HashMap<isize, (u32, String, String)>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let hwnd_to_pid: WindowOwnerMap = Arc::new(Mutex::new(HashMap::new()));
     let notif_guard: Arc<Mutex<NotificationPrivacyGuard>> =
         Arc::new(Mutex::new(NotificationPrivacyGuard::default()));
     let self_pid = std::process::id();
@@ -320,7 +328,7 @@ fn handle_window_event(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
     unlocked_pids: &Arc<Mutex<HashSet<u32>>>,
-    hwnd_to_pid: &Arc<Mutex<HashMap<isize, (u32, String, String)>>>,
+    hwnd_to_pid: &WindowOwnerMap,
     notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
     self_pid: u32,
     ev: &applock_sys::winevent::WindowEvent,
@@ -370,11 +378,11 @@ fn handle_window_event(
             let mut mask_exe = exe_name.to_string();
             let mut mask_path = ev.image_path.clone();
             if let Ok(mut map) = hwnd_to_pid.lock() {
-                if let Some((orig_pid, orig_exe, orig_path)) = map.remove(&ev.hwnd) {
-                    if orig_pid != ev.pid && relock_on_window_hide(unlocked_pids, orig_pid) {
+                if let Some(orig) = map.remove(&ev.hwnd) {
+                    if orig.pid != ev.pid && relock_on_window_hide(unlocked_pids, orig.pid) {
                         relocked = true;
-                        mask_exe = orig_exe;
-                        mask_path = orig_path;
+                        mask_exe = orig.exe_name;
+                        mask_path = orig.image_path;
                     }
                 }
             }
@@ -392,7 +400,11 @@ fn handle_window_event(
                 if let Ok(mut map) = hwnd_to_pid.lock() {
                     map.insert(
                         ev.hwnd,
-                        (ev.pid, exe_name.to_string(), ev.image_path.clone()),
+                        WindowOwnerRecord {
+                            pid: ev.pid,
+                            exe_name: exe_name.to_string(),
+                            image_path: ev.image_path.clone(),
+                        },
                     );
                 }
             }
