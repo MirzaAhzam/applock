@@ -752,16 +752,31 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             nonce,
             ok: handle_cancel_lock(state, target_pid),
         },
-        Ok(Request::ListLockedPaths { nonce }) => list_locked_paths_response(state, nonce),
-        Ok(Request::LockPath { nonce, path }) => Response::Ack {
+        Ok(
+            req @ (Request::ListLockedPaths { .. }
+            | Request::LockPath { .. }
+            | Request::UnlockPath { .. }
+            | Request::RemoveLockedPath { .. }),
+        ) => handle_vault_request(state, req),
+        Err(_) => Response::Error {
+            nonce: [0_u8; 16],
+            code: 400,
+        },
+    }
+}
+
+fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Response {
+    match req {
+        Request::ListLockedPaths { nonce } => list_locked_paths_response(state, nonce),
+        Request::LockPath { nonce, path } => Response::Ack {
             nonce,
             ok: handle_lock_path(state, &path),
         },
-        Ok(Request::UnlockPath {
+        Request::UnlockPath {
             nonce,
             path,
             secret,
-        }) => {
+        } => {
             let (allowed, lockout_remaining_secs) = handle_unlock_path(state, &path, &secret);
             Response::CredentialResult {
                 nonce,
@@ -769,11 +784,11 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
                 lockout_remaining_secs,
             }
         }
-        Ok(Request::RemoveLockedPath {
+        Request::RemoveLockedPath {
             nonce,
             path,
             secret,
-        }) => {
+        } => {
             let (allowed, lockout_remaining_secs) =
                 handle_remove_locked_path(state, &path, &secret);
             Response::CredentialResult {
@@ -782,7 +797,7 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
                 lockout_remaining_secs,
             }
         }
-        Err(_) => Response::Error {
+        _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
         },

@@ -791,6 +791,65 @@ fn lock_picked_path(weak: &slint::Weak<ManagerWindow>, path: String) {
     });
 }
 
+fn submit_folder_pin_action(
+    weak: &slint::Weak<ManagerWindow>,
+    lang: Language,
+    path: &str,
+    pin: &str,
+    remove: bool,
+) {
+    let Some(w) = weak.upgrade() else {
+        return;
+    };
+    let lock_s = LockStrings::load(lang);
+    if pin.is_empty() {
+        w.set_folder_is_error(true);
+        w.set_folder_status(lock_s.wrong_credential.into());
+        return;
+    }
+    w.set_folder_pin_input(String::new().into());
+    let path_owned = path.to_string();
+    let secret = pin.as_bytes().to_vec();
+    let weak_bg = weak.clone();
+    thread::spawn(move || {
+        let mut nonce = [0_u8; 16];
+        let allowed = fill_random(&mut nonce).is_ok() && {
+            let req = if remove {
+                Request::RemoveLockedPath {
+                    nonce,
+                    path: path_owned,
+                    secret,
+                }
+            } else {
+                Request::UnlockPath {
+                    nonce,
+                    path: path_owned,
+                    secret,
+                }
+            };
+            matches!(
+                send_ipc(&req),
+                Some(Response::CredentialResult { nonce: r_nonce, allowed: true, .. }) if r_nonce == nonce
+            )
+        };
+        let rows = fetch_folder_entries();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
+                w.set_folder_is_error(!allowed);
+                w.set_folder_status(
+                    if allowed {
+                        String::new()
+                    } else {
+                        lock_s.wrong_credential
+                    }
+                    .into(),
+                );
+            }
+        });
+    });
+}
+
 fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Language>>) {
     let weak = window.as_weak();
     window.on_refresh_folders(move || refresh_folders_async(&weak));
@@ -814,93 +873,15 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
     window.on_toggle_folder_lock(move |path, currently_locked, pin| {
         if !currently_locked {
             lock_picked_path(&weak, path.to_string());
-            return;
+        } else {
+            submit_folder_pin_action(&weak, lang_cell.get(), &path, &pin, false);
         }
-        let Some(w) = weak.upgrade() else {
-            return;
-        };
-        let lock_s = LockStrings::load(lang_cell.get());
-        if pin.is_empty() {
-            w.set_folder_is_error(true);
-            w.set_folder_status(lock_s.wrong_credential.into());
-            return;
-        }
-        w.set_folder_pin_input(String::new().into());
-        let path_owned = path.to_string();
-        let secret = pin.as_bytes().to_vec();
-        let weak_bg = weak.clone();
-        thread::spawn(move || {
-            let mut nonce = [0_u8; 16];
-            let allowed = fill_random(&mut nonce).is_ok()
-                && matches!(
-                    send_ipc(&Request::UnlockPath {
-                        nonce,
-                        path: path_owned,
-                        secret,
-                    }),
-                    Some(Response::CredentialResult { nonce: r_nonce, allowed: true, .. }) if r_nonce == nonce
-                );
-            let rows = fetch_folder_entries();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = weak_bg.upgrade() {
-                    w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
-                    w.set_folder_is_error(!allowed);
-                    w.set_folder_status(
-                        if allowed {
-                            String::new()
-                        } else {
-                            lock_s.wrong_credential
-                        }
-                        .into(),
-                    );
-                }
-            });
-        });
     });
 
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
     window.on_remove_folder_clicked(move |path, pin| {
-        let Some(w) = weak.upgrade() else {
-            return;
-        };
-        let lock_s = LockStrings::load(lang_cell.get());
-        if pin.is_empty() {
-            w.set_folder_is_error(true);
-            w.set_folder_status(lock_s.wrong_credential.into());
-            return;
-        }
-        w.set_folder_pin_input(String::new().into());
-        let path_owned = path.to_string();
-        let secret = pin.as_bytes().to_vec();
-        let weak_bg = weak.clone();
-        thread::spawn(move || {
-            let mut nonce = [0_u8; 16];
-            let allowed = fill_random(&mut nonce).is_ok()
-                && matches!(
-                    send_ipc(&Request::RemoveLockedPath {
-                        nonce,
-                        path: path_owned,
-                        secret,
-                    }),
-                    Some(Response::CredentialResult { nonce: r_nonce, allowed: true, .. }) if r_nonce == nonce
-                );
-            let rows = fetch_folder_entries();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = weak_bg.upgrade() {
-                    w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
-                    w.set_folder_is_error(!allowed);
-                    w.set_folder_status(
-                        if allowed {
-                            String::new()
-                        } else {
-                            lock_s.wrong_credential
-                        }
-                        .into(),
-                    );
-                }
-            });
-        });
+        submit_folder_pin_action(&weak, lang_cell.get(), &path, &pin, true);
     });
 }
 
