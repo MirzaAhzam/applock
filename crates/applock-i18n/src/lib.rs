@@ -27,18 +27,32 @@ impl Language {
 pub struct LockStrings {
     /// Window title.
     pub lock_title: String,
+    /// Brand prefix ("App").
+    pub lock_title_prefix: String,
+    /// Brand suffix ("Lock").
+    pub lock_title_suffix: String,
     /// Instruction line shown above the input field.
     pub prompt_instruction: String,
+    /// Subtitle prefix before the target app name.
+    pub unlock_subtitle_prefix: String,
     /// Placeholder for the PIN/password field.
     pub pin_placeholder: String,
     /// Primary unlock button label.
     pub unlock_button: String,
     /// Cancel and terminate button label.
     pub cancel_button: String,
+    /// Accessible label for showing the secret.
+    pub show_password_label: String,
+    /// Accessible label for hiding the secret.
+    pub hide_password_label: String,
     /// Status shown if verification takes longer than 300 ms.
     pub checking_status: String,
     /// Error shown on wrong credential.
     pub wrong_credential: String,
+    /// Message shown when 1 attempt remains before lockout.
+    pub attempts_left_singular: String,
+    /// Suffix shown after the remaining attempts count (>1).
+    pub attempts_left_plural_suffix: String,
     /// Prefix for escalating lockout countdown.
     pub lockout_prefix: String,
     /// Seconds suffix for lockout countdown.
@@ -60,12 +74,28 @@ impl LockStrings {
             |k: &str, fallback: &str| map.get(k).cloned().unwrap_or_else(|| fallback.to_string());
         Self {
             lock_title: get("lock_title", "AppLock"),
+            lock_title_prefix: get("lock_title_prefix", "App"),
+            lock_title_suffix: get("lock_title_suffix", "Lock"),
             prompt_instruction: get("prompt_instruction", "Enter your PIN or password to open"),
+            unlock_subtitle_prefix: get(
+                "unlock_subtitle_prefix",
+                "Enter your password to unlock",
+            ),
             pin_placeholder: get("pin_placeholder", "PIN or password"),
             unlock_button: get("unlock_button", "Unlock"),
             cancel_button: get("cancel_button", "Cancel and close app"),
+            show_password_label: get("show_password_label", "Show password"),
+            hide_password_label: get("hide_password_label", "Hide password"),
             checking_status: get("checking_status", "Checking..."),
             wrong_credential: get("wrong_credential", "The PIN or password is wrong."),
+            attempts_left_singular: get(
+                "attempts_left_singular",
+                "1 attempt left before a 30-second wait",
+            ),
+            attempts_left_plural_suffix: get(
+                "attempts_left_plural_suffix",
+                "attempts left before a 30-second wait",
+            ),
             lockout_prefix: get("lockout_prefix", "Too many attempts. Try again in"),
             seconds_suffix: get("seconds_suffix", "s."),
             service_offline: get("service_offline", "AppLock service is not running."),

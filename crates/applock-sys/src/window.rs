@@ -5,7 +5,10 @@ use std::ptr;
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY,
@@ -250,6 +253,25 @@ pub fn get_monitor_work_area(target_point: Option<(i32, i32)>) -> MonitorWorkAre
     }
 }
 
+/// Requests Windows 11 rounded corners via DWM; safely no-ops on Windows 10.
+pub fn apply_rounded_corners(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let raw_hwnd = hwnd as HWND;
+    let preference = u32::try_from(DWMWCP_ROUND).unwrap_or(2);
+    let size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    // SAFETY: `raw_hwnd` is non-zero and `preference` is a valid stack `u32` of `size` bytes.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            raw_hwnd,
+            u32::try_from(DWMWA_WINDOW_CORNER_PREFERENCE).unwrap_or(33),
+            (&raw const preference).cast(),
+            size,
+        )
+    };
+}
+
 /// Centers `hwnd` in the target monitor's work area at the given logical size and DPI,
 /// sets it topmost, shows it, and brings it to foreground.
 pub fn activate_centered_dialog(
@@ -262,6 +284,7 @@ pub fn activate_centered_dialog(
     if hwnd == 0 || logical_width <= 0 || logical_height <= 0 {
         return;
     }
+    apply_rounded_corners(hwnd);
     let work_area = get_monitor_work_area(target_point);
     let p = compute_centered_dialog_placement(work_area, logical_width, logical_height, dpi);
     configure_lock_overlay_hwnd(

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use applock_i18n::{Language, LockStrings};
 use applock_ipc::{OverlayUpdate, Request, Response, WindowVisibility};
@@ -20,8 +20,34 @@ use applock_sys::window::{
     activate_centered_dialog, configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds,
 };
 
-const LOCK_DIALOG_WIDTH: i32 = 440;
-const LOCK_DIALOG_HEIGHT: i32 = 320;
+const LOCK_DIALOG_WIDTH: i32 = 420;
+const LOCK_DIALOG_HEIGHT: i32 = 360;
+const MAX_ATTEMPTS_BEFORE_CLOSE: u8 = 3;
+
+fn format_subtitle(prefix: &str, app_name: &str) -> String {
+    format!("{prefix} {app_name}")
+}
+
+fn format_attempts_left(remaining: u8, strings: &LockStrings) -> String {
+    if remaining <= 1 {
+        strings.attempts_left_singular.clone()
+    } else {
+        format!("{remaining} {}", strings.attempts_left_plural_suffix)
+    }
+}
+
+fn remaining_lockout_secs<F>(deadline: Instant, now_fn: F) -> u64
+where
+    F: Fn() -> Instant,
+{
+    deadline.saturating_duration_since(now_fn()).as_secs()
+}
+
+fn format_lockout_countdown(remaining_secs: u64, strings: &LockStrings) -> String {
+    let mins = remaining_secs / 60;
+    let secs = remaining_secs % 60;
+    format!("{} {mins}:{secs:02}.", strings.lockout_prefix)
+}
 
 fn target_center_point(bounds: Option<WindowBounds>) -> Option<(i32, i32)> {
     bounds.map(|b| {
@@ -251,11 +277,15 @@ fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockS
     });
 
     window.set_app_name(args.app_name.clone().into());
-    window.set_prompt_instruction(strings.prompt_instruction.clone().into());
+    window.set_title_prefix(strings.lock_title_prefix.clone().into());
+    window.set_title_suffix(strings.lock_title_suffix.clone().into());
+    window.set_subtitle_text(format_subtitle(&strings.unlock_subtitle_prefix, &args.app_name).into());
     window.set_pin_placeholder(strings.pin_placeholder.clone().into());
     window.set_unlock_label(strings.unlock_button.clone().into());
     window.set_checking_label(strings.checking_status.clone().into());
     window.set_cancel_label(strings.cancel_button.clone().into());
+    window.set_show_password_label(strings.show_password_label.clone().into());
+    window.set_hide_password_label(strings.hide_password_label.clone().into());
 }
 
 fn run_lockui(args: &CliArgs) -> ExitCode {
@@ -281,11 +311,13 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
     let unlocked = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let failed_attempts = Arc::new(AtomicU8::new(0));
+    let lockout_timer = Arc::new(Mutex::new(None::<slint::Timer>));
     let weak = window.as_weak();
     let unlocked_cb = Arc::clone(&unlocked);
     let cancelled_unlock = Arc::clone(&cancelled);
     let cancelled_cb = Arc::clone(&cancelled);
     let failed_attempts_cb = Arc::clone(&failed_attempts);
+    let lockout_timer_cb = Arc::clone(&lockout_timer);
     let strings_cb = strings;
     let target_pid = args.pid;
 
@@ -294,19 +326,21 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
             return;
         };
         if secret.is_empty() {
+            w.set_shake_toggle(!w.get_shake_toggle());
             w.set_error_text(strings_cb.wrong_credential.clone().into());
             return;
         }
 
         w.set_busy(true);
-        w.set_error_text("".into());
+        w.set_error_text(String::new().into());
         let secret_owned = secret.to_string();
-        w.set_secret_input("".into());
+        w.set_secret_input(String::new().into());
 
         let weak_ui = weak.clone();
         let unlocked_bg = Arc::clone(&unlocked_cb);
         let cancelled_bg = Arc::clone(&cancelled_unlock);
         let attempts_bg = Arc::clone(&failed_attempts_cb);
+        let timer_bg = Arc::clone(&lockout_timer_cb);
         let strings_bg = strings_cb.clone();
 
         thread::spawn(move || {
@@ -319,22 +353,63 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
                 match outcome {
                     VerifyOutcome::Allowed => {
                         unlocked_bg.store(true, Ordering::Release);
-                        let _ = slint::quit_event_loop();
+                        w.set_unlocking_fade(true);
+                        slint::Timer::single_shot(Duration::from_millis(100), || {
+                            let _ = slint::quit_event_loop();
+                        });
                     }
                     VerifyOutcome::Denied {
                         lockout_remaining_secs,
                     } => {
+                        if lockout_remaining_secs > 0 {
+                            let deadline =
+                                Instant::now() + Duration::from_secs(lockout_remaining_secs);
+                            w.set_is_locked_out(true);
+                            w.set_shake_toggle(!w.get_shake_toggle());
+                            w.set_error_text(
+                                format_lockout_countdown(lockout_remaining_secs, &strings_bg)
+                                    .into(),
+                            );
+                            let weak_timer = weak_ui.clone();
+                            let strings_timer = strings_bg.clone();
+                            let timer = slint::Timer::default();
+                            timer.start(
+                                slint::TimerMode::Repeated,
+                                Duration::from_secs(1),
+                                move || {
+                                    let Some(wt) = weak_timer.upgrade() else {
+                                        return;
+                                    };
+                                    let rem = remaining_lockout_secs(deadline, Instant::now);
+                                    if rem == 0 {
+                                        wt.set_is_locked_out(false);
+                                        wt.set_error_text(String::new().into());
+                                    } else {
+                                        wt.set_error_text(
+                                            format_lockout_countdown(rem, &strings_timer).into(),
+                                        );
+                                    }
+                                },
+                            );
+                            if let Ok(mut guard) = timer_bg.lock() {
+                                *guard = Some(timer);
+                            }
+                            return;
+                        }
                         let attempts = attempts_bg.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-                        if attempts >= 3 || lockout_remaining_secs > 0 {
+                        if attempts >= MAX_ATTEMPTS_BEFORE_CLOSE {
                             cancelled_bg.store(true, Ordering::Release);
                             let _ = slint::quit_event_loop();
                             return;
                         }
+                        let remaining = MAX_ATTEMPTS_BEFORE_CLOSE.saturating_sub(attempts);
                         w.set_is_locked_out(false);
-                        w.set_error_text(strings_bg.wrong_credential.clone().into());
+                        w.set_shake_toggle(!w.get_shake_toggle());
+                        w.set_error_text(format_attempts_left(remaining, &strings_bg).into());
                     }
                     VerifyOutcome::ServiceUnavailable => {
                         w.set_is_locked_out(false);
+                        w.set_shake_toggle(!w.get_shake_toggle());
                         w.set_error_text(strings_bg.service_offline.clone().into());
                     }
                 }
@@ -496,7 +571,7 @@ mod tests {
         let long_name = "VeryLongApplicationName".repeat(6);
         let parsed = parse_args(["--app".to_string(), long_name.clone()]);
         assert_eq!(parsed.app_name, long_name);
-        assert_eq!((LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT), (440, 320));
+        assert_eq!((LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT), (420, 360));
         assert_eq!(dpi_from_scale_factor(1.0), 96);
         assert_eq!(dpi_from_scale_factor(1.5), 144);
         assert_eq!(dpi_from_scale_factor(2.0), 192);
@@ -515,5 +590,55 @@ mod tests {
         }));
         assert_eq!(center, Some((-1520, 400)));
         assert_eq!(target_center_point(None), None);
+    }
+
+    #[test]
+    fn attempts_left_and_lockout_countdown_use_injected_clock() {
+        let en = LockStrings::load(Language::En);
+        assert_eq!(
+            format_attempts_left(2, &en),
+            "2 attempts left before a 30-second wait"
+        );
+        assert_eq!(
+            format_attempts_left(1, &en),
+            "1 attempt left before a 30-second wait"
+        );
+        assert_eq!(
+            format_subtitle(&en.unlock_subtitle_prefix, "OneNote"),
+            "Enter your password to unlock OneNote"
+        );
+
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(30);
+        let elapsed_3s = base + Duration::from_secs(3);
+        let rem = remaining_lockout_secs(deadline, || elapsed_3s);
+        assert_eq!(rem, 27);
+        assert_eq!(
+            format_lockout_countdown(rem, &en),
+            "Too many attempts. Try again in 0:27."
+        );
+        assert_eq!(
+            remaining_lockout_secs(deadline, || deadline + Duration::from_secs(5)),
+            0
+        );
+    }
+
+    #[test]
+    fn all_lock_strings_exist_in_en_and_ur() {
+        for lang in [Language::En, Language::Ur] {
+            let s = LockStrings::load(lang);
+            assert!(!s.lock_title_prefix.is_empty());
+            assert!(!s.lock_title_suffix.is_empty());
+            assert!(!s.unlock_subtitle_prefix.is_empty());
+            assert!(!s.pin_placeholder.is_empty());
+            assert!(!s.unlock_button.is_empty());
+            assert!(!s.cancel_button.is_empty());
+            assert!(!s.show_password_label.is_empty());
+            assert!(!s.hide_password_label.is_empty());
+            assert!(!s.attempts_left_singular.is_empty());
+            assert!(!s.attempts_left_plural_suffix.is_empty());
+            assert!(!s.lockout_prefix.is_empty());
+            assert!(!s.service_offline.is_empty());
+        }
     }
 }

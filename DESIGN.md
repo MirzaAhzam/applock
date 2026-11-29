@@ -37,7 +37,7 @@ Defined once as tokens in `ui/tokens.slint`. Components never use raw hex values
 
 Rules:
 - One accent color only. Deep teal-green was chosen on purpose: it avoids the default blue-purple gradient look and reads as calm and secure.
-- **No gradients, no glow, no glass/blur effects, no drop-shadow stacks.** Separation comes from spacing and 1 px borders.
+- **No gradients, no glow, no glass/blur effects, no drop-shadow stacks** in Manager or general surfaces; separation comes from spacing and 1 px borders. **Owner-approved exception (Lock popup only):** the lock popup (`applock-lockui`) uses a fixed dark navy (`#0F111D`) and orange/amber gradient (`#F9A61A` -> `#ED8B0E`) with subtle static corner streaks and a static concentric ring around the shield-lock emblem (no runtime blur) as the owner's brand choice, regardless of Windows light/dark theme.
 - Every text/background pair must meet WCAG AA (4.5:1 body, 3:1 large text and UI parts). Verify with the contrast checker that ships with antislop. Never show state by color alone; add text or an icon.
 
 ## 3. Typography
@@ -65,12 +65,17 @@ Rules:
 ## 5. Screens
 
 ### 5.1 Lock screen (most important)
-- A small, centered, topmost window over a dimmed screen; dim is a flat 55% black, no blur.
-- Top to bottom: app icon (64 px), app name (28 px), one line: "Enter your PIN to open *App name*." Field or PIN pad. Primary button "Unlock". Secondary text links: "Use Windows Hello" (only if supported), "Forgot password?".
-- Wrong attempt: field outline turns `danger`, a short shake (max 120 ms, skipped under reduced motion), and the text "Wrong PIN. 2 attempts left before a 30-second wait."
-- Lockout: field disabled, text "Too many attempts. Try again in 0:27." with a live countdown.
-- Esc closes the window and ends the app. State this in the cancel button text: "Cancel and close app".
-- Focus starts in the field. Enter submits. Full keyboard use.
+- Fixed-size (`420 x 360` logical px, non-resizable), centered in the target app's monitor work area, topmost window. Uses the owner-approved always-dark navy (`#0F111D`) + orange (`#F9A61A` / `#ED8B0E`) palette (`docs/design/lock-popup-reference.png`) in both Windows light and dark themes.
+- Windows 11 uses DWM rounded corners (`DWMWCP_ROUND`); Windows 10 falls back cleanly to straight corners without clipping.
+- Top to bottom:
+  1. Top-right (top-left in RTL) circular **X** button: accessible name and tooltip `"Cancel and close app"`. Clicking X or pressing `Esc` closes the lock popup and terminates the locked app; it never unlocks.
+  2. Top-center shield + lock emblem (orange gradient, static concentric glow ring — no runtime blur).
+  3. Brand title `"AppLock"` (`"App"` white, `"Lock"` orange, localized and mirrored in RTL).
+  4. 32 px app icon placeholder + subtitle `"Enter your password to unlock <App name>"` (ellipsized if long, fixed height so layout never shifts).
+  5. Password/PIN input field (`44 px` height, orange border, leading lock icon, trailing eye show/hide button with accessible state, mirrored in RTL). Accepts both PIN and password (`"PIN or password"`).
+  6. Full-width orange-gradient `"Unlock"` button (`44 px` height, dark text `#0D0F18` + unlock icon).
+  7. Bottom status line (no decorative tagline or shield-tick badge): empty by default; on wrong attempt shows `"N attempts left before a 30-second wait"` + 120 ms field shake (skipped under reduced motion); on lockout shows live countdown `"Too many attempts. Try again in 0:27."` with input disabled.
+- Focus starts in the field; `Enter` submits; `Esc` cancels; Tab order is field -> eye -> Unlock -> X.
 
 ### 5.2 First-run wizard
 Four steps, one decision per screen: 1) Create PIN or password, 2) Add recovery (Google/Microsoft email), 3) Save recovery codes (copy, print, or save), 4) Choose apps to lock. Show "Step 2 of 4", nothing else decorative. Each step can be revisited from Security settings.
