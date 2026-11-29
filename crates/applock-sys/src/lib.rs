@@ -6,6 +6,7 @@ pub mod apps;
 pub mod crypto;
 pub mod etw;
 pub mod lock_dialog;
+pub mod notifications;
 pub mod pipe;
 pub mod process;
 pub mod scm;
