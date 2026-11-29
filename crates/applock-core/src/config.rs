@@ -15,8 +15,20 @@ use crate::rules::{LockMode, LockedApp};
 use crate::CoreError;
 
 const CONFIG_MAGIC: &[u8; 4] = b"APCF";
-const CONFIG_VERSION: u16 = 1;
+const CONFIG_VERSION_V1: u16 = 1;
+const CONFIG_VERSION: u16 = 2;
 const MAX_TAMPER_LOG_BYTES: u64 = 256 * 1024;
+
+/// Persistent folder/file Quick Lock entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedPath {
+    /// Normalized file or directory path.
+    pub path: String,
+    /// `true` if directory, `false` if regular file.
+    pub is_dir: bool,
+    /// `true` when Quick Lock (NTFS Deny + Hidden) is currently active.
+    pub locked: bool,
+}
 
 /// Result of loading configuration with install-marker awareness (`FR-TAMP-04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +54,8 @@ pub struct AppConfig {
     pub lockout: LockoutState,
     /// Protected applications and their lock modes.
     pub locked_apps: Vec<LockedApp>,
+    /// Protected folders and files (Quick Lock).
+    pub locked_paths: Vec<LockedPath>,
 }
 
 impl Default for AppConfig {
@@ -52,6 +66,7 @@ impl Default for AppConfig {
             pin_hash: None,
             lockout: LockoutState::default(),
             locked_apps: Vec::new(),
+            locked_paths: Vec::new(),
         }
     }
 }
@@ -64,7 +79,7 @@ impl AppConfig {
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(CONFIG_MAGIC);
-        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&CONFIG_VERSION.to_le_bytes());
         write_opt_str(&mut out, self.password_hash.as_deref())?;
         write_opt_str(&mut out, self.pin_hash.as_deref())?;
         out.extend_from_slice(&self.lockout.failed_count.to_le_bytes());
@@ -88,6 +103,14 @@ impl AppConfig {
                 }
             }
         }
+        let path_count =
+            u32::try_from(self.locked_paths.len()).map_err(|_| CoreError::CorruptConfig)?;
+        out.extend_from_slice(&path_count.to_le_bytes());
+        for lp in &self.locked_paths {
+            write_str(&mut out, &lp.path)?;
+            out.push(u8::from(lp.is_dir));
+            out.push(u8::from(lp.locked));
+        }
         Ok(out)
     }
 
@@ -100,7 +123,7 @@ impl AppConfig {
             return Err(CoreError::CorruptConfig);
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != CONFIG_VERSION {
+        if version != CONFIG_VERSION_V1 && version != CONFIG_VERSION {
             return Err(CoreError::CorruptConfig);
         }
         let mut cur = &bytes[6..];
@@ -156,11 +179,43 @@ impl AppConfig {
             };
             locked_apps.push(LockedApp { app_id, mode });
         }
+        let mut locked_paths = Vec::new();
+        if version == CONFIG_VERSION {
+            if cur.len() < 4 {
+                return Err(CoreError::CorruptConfig);
+            }
+            let path_count =
+                usize::try_from(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]])).unwrap_or(0);
+            cur = &cur[4..];
+            locked_paths.reserve(path_count.min(4096));
+            for _ in 0..path_count {
+                let path = read_str(&mut cur)?;
+                if cur.len() < 2 {
+                    return Err(CoreError::CorruptConfig);
+                }
+                let is_dir = match cur[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(CoreError::CorruptConfig),
+                };
+                let locked = match cur[1] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(CoreError::CorruptConfig),
+                };
+                cur = &cur[2..];
+                locked_paths.push(LockedPath {
+                    path,
+                    is_dir,
+                    locked,
+                });
+            }
+        }
         if !cur.is_empty() {
             return Err(CoreError::CorruptConfig);
         }
         Ok(Self {
-            version,
+            version: CONFIG_VERSION,
             password_hash,
             pin_hash,
             lockout: LockoutState {
@@ -168,6 +223,7 @@ impl AppConfig {
                 locked_until_unix_secs,
             },
             locked_apps,
+            locked_paths,
         })
     }
 }
@@ -341,6 +397,11 @@ mod tests {
             locked_apps: vec![LockedApp {
                 app_id: "notepad.exe".to_string(),
                 mode: LockMode::Grace { seconds: 60 },
+            }],
+            locked_paths: vec![LockedPath {
+                path: r"C:\Users\Test\SecretFolder".to_string(),
+                is_dir: true,
+                locked: true,
             }],
         };
 

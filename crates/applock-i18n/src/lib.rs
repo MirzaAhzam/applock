@@ -171,6 +171,26 @@ pub struct ManagerStrings {
     pub limits_safemode: String,
     /// Honest limit: disk without `BitLocker`.
     pub limits_disk: String,
+    /// Folders navigation tab.
+    pub tab_folders: String,
+    /// Honest Quick Lock description.
+    pub folders_note: String,
+    /// Add folder button label.
+    pub add_folder: String,
+    /// Add file button label.
+    pub add_file: String,
+    /// Empty folder list state.
+    pub empty_folders: String,
+    /// Folder type badge.
+    pub folder_badge: String,
+    /// File type badge.
+    pub file_badge: String,
+    /// Lock item action label.
+    pub lock_action: String,
+    /// Remove item action label.
+    pub remove_action: String,
+    /// PIN prompt placeholder for folder unlock/remove.
+    pub folder_pin_prompt: String,
 }
 
 impl ManagerStrings {
@@ -239,6 +259,22 @@ impl ManagerStrings {
             limits_disk: get(
                 "mgr_limits_disk",
                 "Reading files directly from the drive if BitLocker is turned off.",
+            ),
+            tab_folders: get("mgr_tab_folders", "Folders"),
+            folders_note: get(
+                "mgr_folders_note",
+                "Hides the item and blocks normal access. It does not encrypt it.",
+            ),
+            add_folder: get("mgr_add_folder", "Add folder"),
+            add_file: get("mgr_add_file", "Add file"),
+            empty_folders: get("mgr_empty_folders", "No folders or files locked yet."),
+            folder_badge: get("mgr_folder_badge", "Folder"),
+            file_badge: get("mgr_file_badge", "File"),
+            lock_action: get("mgr_lock_action", "Lock"),
+            remove_action: get("mgr_remove_action", "Remove"),
+            folder_pin_prompt: get(
+                "mgr_folder_pin_prompt",
+                "Enter PIN or password to unlock or remove",
             ),
         }
     }
