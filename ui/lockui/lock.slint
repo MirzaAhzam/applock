@@ -19,9 +19,11 @@ export component LockWindow inherits Window {
     title: "AppLock";
     no-frame: true;
     always-on-top: true;
-    width: 440px;
-    height: 310px;
-    background: #121413;
+    min-width: Tokens.lock-dialog-width;
+    max-width: Tokens.lock-dialog-width;
+    min-height: Tokens.lock-dialog-height;
+    max-height: Tokens.lock-dialog-height;
+    background: Tokens.bg;
     default-font-family: Tokens.font-family;
 
     forward-focus: pin-field;
@@ -64,18 +66,18 @@ export component LockWindow inherits Window {
                     alignment: Tokens.rtl ? end : start;
 
                     Rectangle {
-                        width: 40px;
-                        height: 40px;
+                        width: Tokens.lock-icon-size;
+                        height: Tokens.lock-icon-size;
                         border-radius: Tokens.radius-control;
                         background: Tokens.bg;
                         border-color: Tokens.border;
                         border-width: 1px;
 
                         Path {
-                            width: 20px;
-                            height: 20px;
-                            x: 10px;
-                            y: 10px;
+                            width: 24px;
+                            height: 24px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
                             viewbox-width: 24;
                             viewbox-height: 24;
                             fill: Tokens.accent;
@@ -88,6 +90,8 @@ export component LockWindow inherits Window {
                         color: Tokens.text;
                         font-size: Tokens.font-app-name;
                         font-weight: 600;
+                        min-width: 0px;
+                        overflow: elide;
                         vertical-alignment: center;
                         horizontal-alignment: Tokens.rtl ? right : left;
                     }
@@ -99,12 +103,15 @@ export component LockWindow inherits Window {
                     color: Tokens.text-muted;
                     font-size: Tokens.font-body;
                     wrap: word-wrap;
+                    min-width: 0px;
+                    max-height: Tokens.font-body * 3;
+                    overflow: elide;
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
 
                 // Credential input with visible focus ring and error border
                 Rectangle {
-                    height: 38px;
+                    height: Tokens.lock-input-height;
                     background: Tokens.surface;
                     border-radius: Tokens.radius-control;
                     border-width: pin-field.has-focus || root.error-text != "" ? Tokens.focus-ring : 1px;
@@ -159,8 +166,8 @@ export component LockWindow inherits Window {
                     alignment: Tokens.rtl ? start : end;
 
                     cancel-btn := Rectangle {
-                        height: 36px;
-                        min-width: 150px;
+                        height: Tokens.lock-button-height;
+                        min-width: Tokens.lock-cancel-min-width;
                         border-radius: Tokens.radius-control;
                         background: cancel-touch.pressed ? Tokens.border : (cancel-touch.has-hover ? Tokens.bg : Tokens.surface);
                         border-color: cancel-scope.has-focus ? Tokens.accent : Tokens.border;
@@ -196,8 +203,8 @@ export component LockWindow inherits Window {
                     }
 
                     unlock-btn := Rectangle {
-                        height: 36px;
-                        min-width: 100px;
+                        height: Tokens.lock-button-height;
+                        min-width: Tokens.lock-unlock-min-width;
                         border-radius: Tokens.radius-control;
                         opacity: root.is-locked-out || root.busy ? 0.5 : 1.0;
                         background: Tokens.accent;

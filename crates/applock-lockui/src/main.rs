@@ -17,8 +17,37 @@ use applock_ipc::{OverlayUpdate, Request, Response, WindowVisibility};
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
 use applock_sys::window::{
-    activate_center_window, configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds,
+    activate_centered_dialog, configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds,
 };
+
+const LOCK_DIALOG_WIDTH: i32 = 440;
+const LOCK_DIALOG_HEIGHT: i32 = 320;
+
+fn target_center_point(bounds: Option<WindowBounds>) -> Option<(i32, i32)> {
+    bounds.map(|b| {
+        (
+            b.left.saturating_add(b.width / 2),
+            b.top.saturating_add(b.height / 2),
+        )
+    })
+}
+
+fn dpi_from_scale_factor(scale: f32) -> u32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return 96;
+    }
+    let rounded = (scale * 96.0).round();
+    if rounded <= 96.0 {
+        96
+    } else if rounded >= 480.0 {
+        480
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            rounded as u32
+        }
+    }
+}
 
 #[allow(
     clippy::all,
@@ -210,26 +239,16 @@ fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockS
     tokens.set_dark_mode(args.dark);
     tokens.set_rtl(args.lang.is_rtl());
 
-    if let Some(b) = args.bounds {
-        window
-            .window()
-            .set_position(slint::PhysicalPosition::new(b.left, b.top));
-        window.window().set_size(slint::PhysicalSize::new(
-            u32::try_from(b.width).unwrap_or(420),
-            u32::try_from(b.height).unwrap_or(290),
-        ));
-        slint::Timer::single_shot(Duration::from_millis(15), move || {
-            if let Some(hwnd) = find_own_window_hwnd() {
-                configure_lock_overlay_hwnd(hwnd, b, true);
-            }
-        });
-    } else {
-        slint::Timer::single_shot(Duration::from_millis(15), move || {
-            if let Some(hwnd) = find_own_window_hwnd() {
-                activate_center_window(hwnd, 440, 310);
-            }
-        });
-    }
+    let target_pt = target_center_point(args.bounds);
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(15), move || {
+        let dpi = weak
+            .upgrade()
+            .map_or(96, |w| dpi_from_scale_factor(w.window().scale_factor()));
+        if let Some(hwnd) = find_own_window_hwnd() {
+            activate_centered_dialog(hwnd, target_pt, LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT, dpi);
+        }
+    });
 
     window.set_app_name(args.app_name.clone().into());
     window.set_prompt_instruction(strings.prompt_instruction.clone().into());
@@ -372,20 +391,35 @@ fn apply_overlay_update(
 ) {
     let visible = update.visibility == WindowVisibility::Visible;
     let _ = bounds_state;
+    let target_pt = if update.rect.width > 0 && update.rect.height > 0 {
+        Some((
+            update.rect.x.saturating_add(update.rect.width / 2),
+            update.rect.y.saturating_add(update.rect.height / 2),
+        ))
+    } else {
+        None
+    };
     let weak_ui = weak_win.clone();
     let _ = slint::invoke_from_event_loop(move || {
-        if let Some(_w) = weak_ui.upgrade() {
+        if let Some(w) = weak_ui.upgrade() {
+            let dpi = dpi_from_scale_factor(w.window().scale_factor());
             if let Some(hwnd) = find_own_window_hwnd() {
                 if visible {
-                    activate_center_window(hwnd, 440, 310);
+                    activate_centered_dialog(
+                        hwnd,
+                        target_pt,
+                        LOCK_DIALOG_WIDTH,
+                        LOCK_DIALOG_HEIGHT,
+                        dpi,
+                    );
                 } else {
                     configure_lock_overlay_hwnd(
                         hwnd,
                         WindowBounds {
                             left: 0,
                             top: 0,
-                            width: 440,
-                            height: 310,
+                            width: LOCK_DIALOG_WIDTH,
+                            height: LOCK_DIALOG_HEIGHT,
                         },
                         false,
                     );
@@ -455,5 +489,31 @@ mod tests {
         assert_eq!(parsed.lang, Language::En);
         assert!(!parsed.dark);
         assert!(parsed.bounds.is_none());
+    }
+
+    #[test]
+    fn long_app_name_and_dpi_scale_keep_fixed_logical_dimensions() {
+        let long_name = "VeryLongApplicationName".repeat(6);
+        let parsed = parse_args(["--app".to_string(), long_name.clone()]);
+        assert_eq!(parsed.app_name, long_name);
+        assert_eq!((LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT), (440, 320));
+        assert_eq!(dpi_from_scale_factor(1.0), 96);
+        assert_eq!(dpi_from_scale_factor(1.5), 144);
+        assert_eq!(dpi_from_scale_factor(2.0), 192);
+        assert_eq!(dpi_from_scale_factor(3.0), 288);
+    }
+
+    #[test]
+    fn empty_app_name_and_target_center_point_behave_safely() {
+        let parsed = parse_args(["--app".to_string(), String::new()]);
+        assert_eq!(parsed.app_name, "App");
+        let center = target_center_point(Some(WindowBounds {
+            left: -1920,
+            top: 100,
+            width: 800,
+            height: 600,
+        }));
+        assert_eq!(center, Some((-1520, 400)));
+        assert_eq!(target_center_point(None), None);
     }
 }

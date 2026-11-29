@@ -4,8 +4,12 @@ use std::mem::zeroed;
 use std::ptr;
 
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
@@ -153,26 +157,128 @@ pub fn configure_lock_overlay_hwnd(hwnd: isize, bounds: WindowBounds, visible: b
     }
 }
 
-/// Centers `hwnd` on the primary monitor, sets it topmost, shows it, and brings it to foreground.
-pub fn activate_center_window(hwnd: isize, width: i32, height: i32) {
-    if hwnd == 0 || width <= 0 || height <= 0 {
+/// Physical screen work area of a monitor (excluding taskbar/docked bars).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorWorkArea {
+    /// Left coordinate in physical screen pixels.
+    pub left: i32,
+    /// Top coordinate in physical screen pixels.
+    pub top: i32,
+    /// Width in physical screen pixels.
+    pub width: i32,
+    /// Height in physical screen pixels.
+    pub height: i32,
+}
+
+/// Computed physical screen placement for the fixed-size lock dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedDialogPlacement {
+    /// Left coordinate in physical screen pixels.
+    pub left: i32,
+    /// Top coordinate in physical screen pixels.
+    pub top: i32,
+    /// Width in physical screen pixels.
+    pub width: i32,
+    /// Height in physical screen pixels.
+    pub height: i32,
+}
+
+/// Computes a centered physical pixel placement for a fixed logical dialog size
+/// within `work_area` at `dpi` (where `96` = 100% scale).
+///
+/// The result is clamped so it never exceeds `work_area` and never depends on any
+/// target application's window size.
+#[must_use]
+pub fn compute_centered_dialog_placement(
+    work_area: MonitorWorkArea,
+    logical_width: i32,
+    logical_height: i32,
+    dpi: u32,
+) -> FixedDialogPlacement {
+    let effective_dpi = i64::from(dpi.max(96));
+    let safe_w = i64::from(logical_width.max(1));
+    let safe_h = i64::from(logical_height.max(1));
+    let scaled_w = i32::try_from((safe_w * effective_dpi + 48) / 96).unwrap_or(logical_width);
+    let scaled_h = i32::try_from((safe_h * effective_dpi + 48) / 96).unwrap_or(logical_height);
+
+    let area_w = work_area.width.max(1);
+    let area_h = work_area.height.max(1);
+    let width = scaled_w.min(area_w).max(1);
+    let height = scaled_h.min(area_h).max(1);
+    let left = work_area.left.saturating_add((area_w - width) / 2);
+    let top = work_area.top.saturating_add((area_h - height) / 2);
+
+    FixedDialogPlacement {
+        left,
+        top,
+        width,
+        height,
+    }
+}
+
+/// Returns the monitor work area containing `target_point`, or the primary monitor work area.
+#[must_use]
+pub fn get_monitor_work_area(target_point: Option<(i32, i32)>) -> MonitorWorkArea {
+    // SAFETY: `MonitorFromPoint` and `GetMonitorInfoW` take valid stack structs.
+    unsafe {
+        let hmon = match target_point {
+            Some((x, y)) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+        };
+        if !hmon.is_null() {
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(40);
+            if GetMonitorInfoW(hmon, &raw mut info) != 0 {
+                let w = info.rcWork.right.saturating_sub(info.rcWork.left);
+                let h = info.rcWork.bottom.saturating_sub(info.rcWork.top);
+                if w > 0 && h > 0 {
+                    return MonitorWorkArea {
+                        left: info.rcWork.left,
+                        top: info.rcWork.top,
+                        width: w,
+                        height: h,
+                    };
+                }
+            }
+        }
+        MonitorWorkArea {
+            left: 0,
+            top: 0,
+            width: GetSystemMetrics(SM_CXSCREEN).max(1),
+            height: GetSystemMetrics(SM_CYSCREEN).max(1),
+        }
+    }
+}
+
+/// Centers `hwnd` in the target monitor's work area at the given logical size and DPI,
+/// sets it topmost, shows it, and brings it to foreground.
+pub fn activate_centered_dialog(
+    hwnd: isize,
+    target_point: Option<(i32, i32)>,
+    logical_width: i32,
+    logical_height: i32,
+    dpi: u32,
+) {
+    if hwnd == 0 || logical_width <= 0 || logical_height <= 0 {
         return;
     }
-    // SAFETY: `GetSystemMetrics` reads primary screen pixel dimensions with no pointers.
-    let (screen_w, screen_h) =
-        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let left = (screen_w.saturating_sub(width)) / 2;
-    let top = (screen_h.saturating_sub(height)) / 2;
+    let work_area = get_monitor_work_area(target_point);
+    let p = compute_centered_dialog_placement(work_area, logical_width, logical_height, dpi);
     configure_lock_overlay_hwnd(
         hwnd,
         WindowBounds {
-            left,
-            top,
-            width,
-            height,
+            left: p.left,
+            top: p.top,
+            width: p.width,
+            height: p.height,
         },
         true,
     );
+}
+
+/// Centers `hwnd` on the primary monitor at 96 DPI, sets it topmost, and brings it to foreground.
+pub fn activate_center_window(hwnd: isize, width: i32, height: i32) {
+    activate_centered_dialog(hwnd, None, width, height, 96);
 }
 
 #[cfg(test)]
@@ -193,5 +299,96 @@ mod tests {
                 height: 300,
             })
         );
+    }
+
+    #[test]
+    fn small_monitor_clamps_dialog_inside_work_area() {
+        let small = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            width: 400,
+            height: 280,
+        };
+        let p = compute_centered_dialog_placement(small, 440, 320, 96);
+        assert_eq!(p.width, 400);
+        assert_eq!(p.height, 280);
+        assert_eq!(p.left, 0);
+        assert_eq!(p.top, 0);
+    }
+
+    #[test]
+    fn large_monitor_centers_dialog_in_work_area() {
+        let large = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            width: 2560,
+            height: 1400,
+        };
+        let p = compute_centered_dialog_placement(large, 440, 320, 96);
+        assert_eq!(p.width, 440);
+        assert_eq!(p.height, 320);
+        assert_eq!(p.left, (2560 - 440) / 2);
+        assert_eq!(p.top, (1400 - 320) / 2);
+    }
+
+    #[test]
+    fn dpi_100_150_200_300_scaling_preserves_logical_size() {
+        let uhd = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2100,
+        };
+        let p100 = compute_centered_dialog_placement(uhd, 440, 320, 96);
+        let p150 = compute_centered_dialog_placement(uhd, 440, 320, 144);
+        let p200 = compute_centered_dialog_placement(uhd, 440, 320, 192);
+        let p300 = compute_centered_dialog_placement(uhd, 440, 320, 288);
+        assert_eq!((p100.width, p100.height), (440, 320));
+        assert_eq!((p150.width, p150.height), (660, 480));
+        assert_eq!((p200.width, p200.height), (880, 640));
+        assert_eq!((p300.width, p300.height), (1320, 960));
+    }
+
+    #[test]
+    fn negative_coordinates_second_monitor_centers_correctly() {
+        let left_monitor = MonitorWorkArea {
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let p = compute_centered_dialog_placement(left_monitor, 440, 320, 144);
+        assert_eq!(p.width, 660);
+        assert_eq!(p.height, 480);
+        assert_eq!(p.left, -1920 + (1920 - 660) / 2);
+        assert_eq!(p.top, (1040 - 480) / 2);
+    }
+
+    #[test]
+    fn placement_is_independent_of_target_app_rect() {
+        let monitor = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let small_app = WindowBounds {
+            left: 50,
+            top: 50,
+            width: 200,
+            height: 120,
+        };
+        let max_app = WindowBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1040,
+        };
+        assert_ne!(small_app.width, max_app.width);
+        let a = compute_centered_dialog_placement(monitor, 440, 320, 120);
+        let b = compute_centered_dialog_placement(monitor, 440, 320, 120);
+        assert_eq!(a, b);
+        assert_ne!(a.width, small_app.width);
+        assert_ne!(a.width, max_app.width);
     }
 }
