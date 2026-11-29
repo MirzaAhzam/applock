@@ -179,38 +179,11 @@ impl AppConfig {
             };
             locked_apps.push(LockedApp { app_id, mode });
         }
-        let mut locked_paths = Vec::new();
-        if version == CONFIG_VERSION {
-            if cur.len() < 4 {
-                return Err(CoreError::CorruptConfig);
-            }
-            let path_count =
-                usize::try_from(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]])).unwrap_or(0);
-            cur = &cur[4..];
-            locked_paths.reserve(path_count.min(4096));
-            for _ in 0..path_count {
-                let path = read_str(&mut cur)?;
-                if cur.len() < 2 {
-                    return Err(CoreError::CorruptConfig);
-                }
-                let is_dir = match cur[0] {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(CoreError::CorruptConfig),
-                };
-                let locked = match cur[1] {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(CoreError::CorruptConfig),
-                };
-                cur = &cur[2..];
-                locked_paths.push(LockedPath {
-                    path,
-                    is_dir,
-                    locked,
-                });
-            }
-        }
+        let locked_paths = if version == CONFIG_VERSION {
+            decode_locked_paths(&mut cur)?
+        } else {
+            Vec::new()
+        };
         if !cur.is_empty() {
             return Err(CoreError::CorruptConfig);
         }
@@ -226,6 +199,39 @@ impl AppConfig {
             locked_paths,
         })
     }
+}
+
+fn decode_locked_paths(cur: &mut &[u8]) -> Result<Vec<LockedPath>, CoreError> {
+    if cur.len() < 4 {
+        return Err(CoreError::CorruptConfig);
+    }
+    let path_count =
+        usize::try_from(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]])).unwrap_or(0);
+    *cur = &cur[4..];
+    let mut locked_paths = Vec::with_capacity(path_count.min(4096));
+    for _ in 0..path_count {
+        let path = read_str(cur)?;
+        if cur.len() < 2 {
+            return Err(CoreError::CorruptConfig);
+        }
+        let is_dir = match cur[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(CoreError::CorruptConfig),
+        };
+        let locked = match cur[1] {
+            0 => false,
+            1 => true,
+            _ => return Err(CoreError::CorruptConfig),
+        };
+        *cur = &cur[2..];
+        locked_paths.push(LockedPath {
+            path,
+            is_dir,
+            locked,
+        });
+    }
+    Ok(locked_paths)
 }
 
 /// Encrypts `cfg` with DPAPI and writes it atomically, preserving a validated `.bak` copy.
