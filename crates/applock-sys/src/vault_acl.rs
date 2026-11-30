@@ -5,7 +5,9 @@ use std::mem::{size_of, zeroed};
 use std::path::Path;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_SUCCESS, HLOCAL, MAX_PATH};
+use windows_sys::Win32::Foundation::{
+    GetLastError, LocalFree, ERROR_SUCCESS, HLOCAL, HWND, MAX_PATH,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
@@ -25,7 +27,11 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE,
+    BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetWindowTextW, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
 };
 
 use crate::{to_wide_null, WinError};
@@ -331,6 +337,64 @@ fn write_hkcu_sz(subkey: &str, value_name: &str, value: &str) -> bool {
         let _ = RegCloseKey(hkey);
     }
     status == ERROR_SUCCESS
+}
+
+/// Returns `(class_name, window_title)` for `hwnd`, or `None` if `hwnd` is invalid.
+#[must_use]
+pub fn get_window_class_and_title(hwnd: isize) -> Option<(String, String)> {
+    if hwnd == 0 {
+        return None;
+    }
+    let handle = hwnd as HWND;
+    let mut class_buf = [0_u16; 128];
+    // SAFETY: `class_buf` is valid for 128 UTF-16 units.
+    let class_len = unsafe { GetClassNameW(handle, class_buf.as_mut_ptr(), 128) };
+    if class_len <= 0 {
+        return None;
+    }
+    let class_len = usize::try_from(class_len).unwrap_or(0);
+    let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+
+    let mut title_buf = [0_u16; 260];
+    // SAFETY: `title_buf` is valid for 260 UTF-16 units.
+    let title_len = unsafe { GetWindowTextW(handle, title_buf.as_mut_ptr(), 260) };
+    let title = if let Ok(len) = usize::try_from(title_len).filter(|&n| n > 0) {
+        String::from_utf16_lossy(&title_buf[..len])
+    } else {
+        String::new()
+    };
+    Some((class_name, title))
+}
+
+/// Posts `WM_CLOSE` to `hwnd` to dismiss a window cleanly without blocking.
+pub fn close_window_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: `PostMessageW` safely ignores invalid handles.
+    unsafe {
+        let _ = PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+    }
+}
+
+/// Opens a file or folder in Windows Explorer using `ShellExecuteW`.
+#[must_use]
+pub fn open_path_in_shell(path: &Path) -> bool {
+    let verb_w = to_wide_null("open");
+    let path_str = path.to_string_lossy();
+    let path_w = to_wide_null(&path_str);
+    // SAFETY: `verb_w` and `path_w` are null-terminated UTF-16 strings.
+    let hinst = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (hinst as isize) > 32
 }
 
 #[cfg(test)]

@@ -791,6 +791,52 @@ fn lock_picked_path(weak: &slint::Weak<ManagerWindow>, path: String) {
     });
 }
 
+fn resolve_lockui_exe() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("applock-lockui.exe");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from("applock-lockui.exe")
+}
+
+fn prompt_folder_pin_via_lockui(
+    weak: &slint::Weak<ManagerWindow>,
+    lang: Language,
+    path: String,
+    remove: bool,
+) {
+    let weak_bg = weak.clone();
+    let lang_arg = match lang {
+        Language::Ur => "ur",
+        Language::En => "en",
+    };
+    let flag = if remove {
+        "--remove-path"
+    } else {
+        "--toggle-path"
+    };
+    thread::spawn(move || {
+        let ok = std::process::Command::new(resolve_lockui_exe())
+            .args([flag, &path, "--lang", lang_arg])
+            .status()
+            .is_ok_and(|s| s.success());
+        let rows = fetch_folder_entries();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
+                if ok {
+                    w.set_folder_is_error(false);
+                    w.set_folder_status(String::new().into());
+                }
+            }
+        });
+    });
+}
+
 fn submit_folder_pin_action(
     weak: &slint::Weak<ManagerWindow>,
     lang: Language,
@@ -801,12 +847,12 @@ fn submit_folder_pin_action(
     let Some(w) = weak.upgrade() else {
         return;
     };
-    let lock_s = LockStrings::load(lang);
     if pin.is_empty() {
-        w.set_folder_is_error(true);
-        w.set_folder_status(lock_s.wrong_credential.into());
+        w.set_folder_status(String::new().into());
+        prompt_folder_pin_via_lockui(weak, lang, path.to_string(), remove);
         return;
     }
+    let lock_s = LockStrings::load(lang);
     w.set_folder_pin_input(String::new().into());
     let path_owned = path.to_string();
     let secret = pin.as_bytes().to_vec();
