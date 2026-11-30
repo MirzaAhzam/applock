@@ -39,8 +39,9 @@ use crate::{to_wide_null, WinError};
 /// SDDL string revision (`SDDL_REVISION_1`).
 const SDDL_REVISION_1: u32 = 1;
 
-/// Blocks all interactive users (`BU`, `AU`) while keeping `SYSTEM` (`SY`) full control.
-const SDDL_QUICK_LOCK: &str = "D:P(D;OICI;FA;;;BU)(D;OICI;FA;;;AU)(A;OICI;FA;;;SY)";
+/// Blocks Read/Write/Execute/Delete for interactive users (`BU`, `AU`) while keeping `SYSTEM` (`SY`)
+/// full control and leaving `WRITE_DAC` undenied so `quick_unlock_path` can always restore the DACL.
+const SDDL_QUICK_LOCK: &str = "D:P(D;OICI;GRGWGXSD;;;BU)(D;OICI;GRGWGXSD;;;AU)(A;OICI;FA;;;SY)";
 /// Restores normal inherited access for `SYSTEM`, `Administrators`, and `Authenticated Users`.
 const SDDL_QUICK_UNLOCK: &str = "D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)";
 
