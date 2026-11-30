@@ -37,7 +37,8 @@ use windows_sys::Win32::UI::Shell::{
     BIF_RETURNONLYFSDIRS, BROWSEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetWindowTextW, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
+    GetAncestor, GetClassNameW, GetWindowTextW, PostMessageW, ShowWindow, GA_ROOT, SW_HIDE,
+    SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND,
 };
 
 use crate::{to_wide_null, WinError};
@@ -631,6 +632,21 @@ fn write_hkcu_sz(subkey: &str, value_name: &str, value: &str) -> bool {
     status == ERROR_SUCCESS
 }
 
+/// Returns the root ancestor `HWND` for `hwnd`, or `hwnd` itself if none.
+#[must_use]
+pub fn get_root_window_hwnd(hwnd: isize) -> isize {
+    if hwnd == 0 {
+        return 0;
+    }
+    // SAFETY: `GetAncestor` safely returns null on invalid handles.
+    let root = unsafe { GetAncestor(hwnd as HWND, GA_ROOT) };
+    if root.is_null() {
+        hwnd
+    } else {
+        root as isize
+    }
+}
+
 /// Returns `(class_name, window_title)` for `hwnd`, or `None` if `hwnd` is invalid.
 #[must_use]
 pub fn get_window_class_and_title(hwnd: isize) -> Option<(String, String)> {
@@ -658,14 +674,17 @@ pub fn get_window_class_and_title(hwnd: isize) -> Option<(String, String)> {
     Some((class_name, title))
 }
 
-/// Posts `WM_CLOSE` to `hwnd` to dismiss a window cleanly without blocking.
+/// Hides `hwnd` immediately and posts `IDCANCEL` + `WM_CLOSE` to dismiss it cleanly.
 pub fn close_window_hwnd(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
-    // SAFETY: `PostMessageW` safely ignores invalid handles.
+    let handle = hwnd as HWND;
+    // SAFETY: `ShowWindow` and `PostMessageW` safely ignore invalid handles.
     unsafe {
-        let _ = PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+        let _ = ShowWindow(handle, SW_HIDE);
+        let _ = PostMessageW(handle, WM_COMMAND, 2, 0);
+        let _ = PostMessageW(handle, WM_CLOSE, 0, 0);
     }
 }
 
