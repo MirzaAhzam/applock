@@ -109,6 +109,9 @@ export component ManagerWindow inherits Window {
     in-out property <string> folder-status: "";
     in-out property <bool> folder-is-error: false;
     in-out property <bool> repaint-flip: false;
+    private property <color> repaint-bg: Tokens.dark-mode
+        ? (root.repaint-flip ? #121413 : #131514)
+        : (root.repaint-flip ? #F6F5F2 : #F5F4F1);
 
     callback gate-submitted(string);
     callback setup-submitted(string, string);
@@ -129,13 +132,14 @@ export component ManagerWindow inherits Window {
     callback toggle-folder-lock(string, bool, string);
     callback remove-folder-clicked(string, string);
     callback unlock-all-folders-clicked(string);
+    callback tab-changed();
 
     title: root.window-title;
     min-width: 680px;
     min-height: 460px;
     preferred-width: 760px;
     preferred-height: 520px;
-    background: Tokens.bg;
+    background: root.repaint-bg;
     default-font-family: Tokens.font-family;
 
     if !root.unlocked && root.needs-setup: Rectangle {
@@ -398,7 +402,7 @@ export component ManagerWindow inherits Window {
     if root.unlocked: Rectangle {
         width: 100%;
         height: 100%;
-        background: root.repaint-flip ? Tokens.bg : Tokens.bg.darker(0.004);
+        background: root.repaint-bg;
     }
 
     if root.unlocked: HorizontalLayout {
@@ -445,6 +449,7 @@ export component ManagerWindow inherits Window {
                             if (event.text == Key.Return || event.text == " ") {
                                 root.active-tab = nav.idx;
                                 root.repaint-flip = !root.repaint-flip;
+                                root.tab-changed();
                                 if (nav.idx == 2) {
                                     root.refresh-activity();
                                 } else if (nav.idx == 4) {
@@ -460,6 +465,7 @@ export component ManagerWindow inherits Window {
                         clicked => {
                             root.active-tab = nav.idx;
                             root.repaint-flip = !root.repaint-flip;
+                            root.tab-changed();
                             if (nav.idx == 2) {
                                 root.refresh-activity();
                             } else if (nav.idx == 4) {

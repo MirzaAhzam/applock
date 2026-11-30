@@ -108,6 +108,7 @@ impl AppRowState {
 thread_local! {
     static DISCOVERED_APPS: RefCell<Vec<AppRowState>> = const { RefCell::new(Vec::new()) };
     static SEARCH_DEBOUNCE_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+    static REPAINT_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
 }
 
 fn rgba_to_slint_image(rgba: Option<(u32, u32, Vec<u8>)>) -> Option<Image> {
@@ -266,6 +267,21 @@ fn fetch_locked_apps() -> HashMap<String, u64> {
 fn trigger_full_repaint(w: &ManagerWindow) {
     w.set_repaint_flip(!w.get_repaint_flip());
     w.window().request_redraw();
+    let weak = w.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::SingleShot,
+        std::time::Duration::from_millis(45),
+        move || {
+            if let Some(win) = weak.upgrade() {
+                win.set_repaint_flip(!win.get_repaint_flip());
+                win.window().request_redraw();
+            }
+        },
+    );
+    REPAINT_TIMER.with(|cell| {
+        *cell.borrow_mut() = Some(timer);
+    });
 }
 
 fn refresh_app_model(
@@ -512,6 +528,7 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
             return;
         };
         let Some(exe_path) = browse_exe_dialog() else {
+            trigger_full_repaint(&w);
             return;
         };
         let Some(app_id) = Path::new(&exe_path)
@@ -519,6 +536,7 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase)
         else {
+            trigger_full_repaint(&w);
             return;
         };
         if send_set_app_locked(&app_id, true) {
@@ -531,6 +549,8 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
                 }
             });
             refresh_app_model(&w, &lock_ref, w.get_search_query().as_str());
+        } else {
+            trigger_full_repaint(&w);
         }
     });
 
@@ -1001,6 +1021,8 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
     window.on_add_folder_clicked(move || {
         if let Some(path) = browse_folder_dialog() {
             lock_picked_path(&weak, lang_cell.get(), path);
+        } else if let Some(w) = weak.upgrade() {
+            trigger_full_repaint(&w);
         }
     });
 
@@ -1009,6 +1031,8 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
     window.on_add_file_clicked(move || {
         if let Some(path) = browse_any_file_dialog() {
             lock_picked_path(&weak, lang_cell.get(), path);
+        } else if let Some(w) = weak.upgrade() {
+            trigger_full_repaint(&w);
         }
     });
 
@@ -1087,6 +1111,13 @@ fn main() -> ExitCode {
     wire_folders_callbacks(&window, &current_lang);
     wire_security_callbacks(&window, &current_lang, &dark_mode);
     wire_activity_callbacks(&window);
+
+    let weak_tab = window.as_weak();
+    window.on_tab_changed(move || {
+        if let Some(w) = weak_tab.upgrade() {
+            trigger_full_repaint(&w);
+        }
+    });
 
     if window.run().is_err() {
         return ExitCode::FAILURE;
