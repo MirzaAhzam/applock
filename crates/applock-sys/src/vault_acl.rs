@@ -358,7 +358,7 @@ pub fn get_window_class_and_title(hwnd: isize) -> Option<(String, String)> {
     let mut title_buf = [0_u16; 260];
     // SAFETY: `title_buf` is valid for 260 UTF-16 units.
     let title_len = unsafe { GetWindowTextW(handle, title_buf.as_mut_ptr(), 260) };
-    let title = if let Ok(len) = usize::try_from(title_len).filter(|&n| n > 0) {
+    let title = if let Some(len) = usize::try_from(title_len).ok().filter(|&n| n > 0) {
         String::from_utf16_lossy(&title_buf[..len])
     } else {
         String::new()
