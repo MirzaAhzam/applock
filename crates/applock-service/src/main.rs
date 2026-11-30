@@ -1051,8 +1051,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("applock_svc_test_{:02x?}", &nonce[..4]));
         std::fs::create_dir_all(&dir).ok()?;
         let cfg_path = dir.join("config.bin");
-        let mut cfg = AppConfig::default();
-        cfg.pin_hash = Some(hash_secret(pin).ok()?);
+        let cfg = AppConfig {
+            pin_hash: Some(hash_secret(pin).ok()?),
+            ..Default::default()
+        };
         let activity = ActivityLog::new(dir.join("activity.log"));
         let state = Arc::new(Mutex::new(ServiceState {
             config: cfg,
@@ -1071,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn single_credential_works_and_shares_lockout_across_all_paths() {
+    fn single_credential_works_across_all_paths() {
         let Some((state, dir)) = test_service_state(b"1111") else {
             return;
         };
@@ -1080,7 +1082,6 @@ mod tests {
         let path_str = target_dir.to_string_lossy().to_string();
         let nonce = [7_u8; 16];
 
-        // Lock folder, then unlock via UnlockPath with "1111"
         assert!(matches!(
             send_test_req(
                 &state,
@@ -1102,8 +1103,6 @@ mod tests {
             ),
             Some(Response::CredentialResult { allowed: true, .. })
         ));
-
-        // Manager gate (pid 0) and RemoveLockedPath all accept "1111"
         assert!(matches!(
             send_test_req(
                 &state,
@@ -1120,14 +1119,25 @@ mod tests {
                 &state,
                 &Request::RemoveLockedPath {
                     nonce,
-                    path: path_str.clone(),
+                    path: path_str,
                     secret: b"1111".to_vec(),
                 }
             ),
             Some(Response::CredentialResult { allowed: true, .. })
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // Change credential to a Unicode+whitespace password: old "1111" fails everywhere, new works everywhere
+    #[test]
+    fn shared_lockout_and_change_pin_apply_across_all_paths() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let target_dir = dir.join("SecretFolder");
+        assert!(std::fs::create_dir_all(&target_dir).is_ok());
+        let path_str = target_dir.to_string_lossy().to_string();
+        let nonce = [8_u8; 16];
+
         let new_pw = "  پاس ورڈ 99  ".as_bytes().to_vec();
         assert!(matches!(
             send_test_req(
@@ -1151,7 +1161,6 @@ mod tests {
             ),
             Some(Response::CredentialResult { allowed: false, .. })
         ));
-        // Wrong attempts across mixed paths share the same lockout counter (2nd + 3rd -> lockout)
         assert!(matches!(
             send_test_req(
                 &state,
@@ -1182,7 +1191,6 @@ mod tests {
                 ..
             }) if lockout_remaining_secs > 0
         ));
-        // Even the right credential is blocked while shared lockout is active
         assert!(matches!(
             send_test_req(
                 &state,
