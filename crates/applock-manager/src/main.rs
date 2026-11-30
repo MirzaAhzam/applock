@@ -870,7 +870,7 @@ fn submit_folder_pin_action(
     let weak_bg = weak.clone();
     thread::spawn(move || {
         let mut nonce = [0_u8; 16];
-        let allowed = if fill_random(&mut nonce).is_ok() {
+        let (allowed, status_msg) = if fill_random(&mut nonce).is_ok() {
             let req = if remove {
                 Request::RemoveLockedPath {
                     nonce,
@@ -884,26 +884,31 @@ fn submit_folder_pin_action(
                     secret,
                 }
             };
-            matches!(
-                send_ipc(&req),
-                Some(Response::CredentialResult { nonce: r_nonce, allowed: true, .. }) if r_nonce == nonce
-            )
+            match send_ipc(&req) {
+                Some(Response::CredentialResult {
+                    nonce: r_nonce,
+                    allowed: true,
+                    ..
+                }) if r_nonce == nonce => (true, String::new()),
+                Some(Response::Error { nonce: r_nonce, .. }) if r_nonce == nonce => {
+                    (false, lock_s.unlock_io_failed)
+                }
+                Some(Response::CredentialResult {
+                    nonce: r_nonce,
+                    allowed: false,
+                    ..
+                }) if r_nonce == nonce => (false, lock_s.wrong_credential),
+                _ => (false, lock_s.service_offline),
+            }
         } else {
-            false
+            (false, lock_s.wrong_credential)
         };
         let rows = fetch_folder_entries();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
                 w.set_folder_is_error(!allowed);
-                w.set_folder_status(
-                    if allowed {
-                        String::new()
-                    } else {
-                        lock_s.wrong_credential
-                    }
-                    .into(),
-                );
+                w.set_folder_status(status_msg.into());
                 trigger_full_repaint(&w);
             }
         });

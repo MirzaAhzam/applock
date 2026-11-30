@@ -566,22 +566,47 @@ fn handle_lock_path(state: &Arc<Mutex<ServiceState>>, raw_path: &str) -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathActionOutcome {
+    Ok,
+    AuthFailed(u64),
+    IoFailed,
+}
+
+impl PathActionOutcome {
+    fn into_response(self, nonce: [u8; 16]) -> Response {
+        match self {
+            Self::Ok => Response::CredentialResult {
+                nonce,
+                allowed: true,
+                lockout_remaining_secs: 0,
+            },
+            Self::AuthFailed(lockout_remaining_secs) => Response::CredentialResult {
+                nonce,
+                allowed: false,
+                lockout_remaining_secs,
+            },
+            Self::IoFailed => Response::Error { nonce, code: 500 },
+        }
+    }
+}
+
 fn handle_unlock_path(
     state: &Arc<Mutex<ServiceState>>,
     raw_path: &str,
     secret: &[u8],
-) -> (bool, u64) {
+) -> PathActionOutcome {
     let (allowed, lockout_secs) = verify_and_update(state, secret, None);
     if !allowed {
-        return (false, lockout_secs);
+        return PathActionOutcome::AuthFailed(lockout_secs);
     }
     let norm = normalize_target_path(raw_path);
     let target = Path::new(&norm);
     if quick_unlock_path(target).is_err() {
-        return (false, 0);
+        return PathActionOutcome::IoFailed;
     }
     let Ok(mut guard) = state.lock() else {
-        return (false, 0);
+        return PathActionOutcome::IoFailed;
     };
     if let Some(existing) = guard
         .config
@@ -600,17 +625,21 @@ fn handle_unlock_path(
         target: norm,
         result: if ok { "unlocked" } else { "error" }.to_string(),
     });
-    (ok, 0)
+    if ok {
+        PathActionOutcome::Ok
+    } else {
+        PathActionOutcome::IoFailed
+    }
 }
 
 fn handle_remove_locked_path(
     state: &Arc<Mutex<ServiceState>>,
     raw_path: &str,
     secret: &[u8],
-) -> (bool, u64) {
+) -> PathActionOutcome {
     let (allowed, lockout_secs) = verify_and_update(state, secret, None);
     if !allowed {
-        return (false, lockout_secs);
+        return PathActionOutcome::AuthFailed(lockout_secs);
     }
     let norm = normalize_target_path(raw_path);
     let target = Path::new(&norm);
@@ -618,7 +647,7 @@ fn handle_remove_locked_path(
         let _ = quick_unlock_path(target);
     }
     let Ok(mut guard) = state.lock() else {
-        return (false, 0);
+        return PathActionOutcome::IoFailed;
     };
     guard
         .config
@@ -633,7 +662,11 @@ fn handle_remove_locked_path(
         target: norm,
         result: if ok { "removed" } else { "error" }.to_string(),
     });
-    (ok, 0)
+    if ok {
+        PathActionOutcome::Ok
+    } else {
+        PathActionOutcome::IoFailed
+    }
 }
 
 fn handle_setup_initial_credential(state: &Arc<Mutex<ServiceState>>, secret: &[u8]) -> bool {
@@ -776,27 +809,12 @@ fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Respo
             nonce,
             path,
             secret,
-        } => {
-            let (allowed, lockout_remaining_secs) = handle_unlock_path(state, &path, &secret);
-            Response::CredentialResult {
-                nonce,
-                allowed,
-                lockout_remaining_secs,
-            }
-        }
+        } => handle_unlock_path(state, &path, &secret).into_response(nonce),
         Request::RemoveLockedPath {
             nonce,
             path,
             secret,
-        } => {
-            let (allowed, lockout_remaining_secs) =
-                handle_remove_locked_path(state, &path, &secret);
-            Response::CredentialResult {
-                nonce,
-                allowed,
-                lockout_remaining_secs,
-            }
-        }
+        } => handle_remove_locked_path(state, &path, &secret).into_response(nonce),
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -1021,4 +1039,187 @@ fn percentile(sorted: &[u64], pct: usize) -> u64 {
     }
     let idx = (sorted.len().saturating_sub(1) * pct) / 100;
     sorted.get(idx).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_service_state(pin: &[u8]) -> Option<(Arc<Mutex<ServiceState>>, PathBuf)> {
+        let mut nonce = [0_u8; 16];
+        let _ = applock_sys::crypto::fill_random(&mut nonce);
+        let dir = std::env::temp_dir().join(format!("applock_svc_test_{:02x?}", &nonce[..4]));
+        std::fs::create_dir_all(&dir).ok()?;
+        let cfg_path = dir.join("config.bin");
+        let mut cfg = AppConfig::default();
+        cfg.pin_hash = Some(hash_secret(pin).ok()?);
+        let activity = ActivityLog::new(dir.join("activity.log"));
+        let state = Arc::new(Mutex::new(ServiceState {
+            config: cfg,
+            config_path: cfg_path,
+            rules: RuleEngine::from_apps(&[]),
+            pending_pids: HashMap::new(),
+            activity,
+            tamper_locked: false,
+        }));
+        Some((state, dir))
+    }
+
+    fn send_test_req(state: &Arc<Mutex<ServiceState>>, req: &Request) -> Option<Response> {
+        let frame = req.encode().ok()?;
+        Some(handle_ipc_frame(state, &frame))
+    }
+
+    #[test]
+    fn single_credential_works_and_shares_lockout_across_all_paths() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let target_dir = dir.join("SecretFolder");
+        assert!(std::fs::create_dir_all(&target_dir).is_ok());
+        let path_str = target_dir.to_string_lossy().to_string();
+        let nonce = [7_u8; 16];
+
+        // Lock folder, then unlock via UnlockPath with "1111"
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::LockPath {
+                    nonce,
+                    path: path_str.clone(),
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockPath {
+                    nonce,
+                    path: path_str.clone(),
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+
+        // Manager gate (pid 0) and RemoveLockedPath all accept "1111"
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::VerifyCredential {
+                    nonce,
+                    target_pid: 0,
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::RemoveLockedPath {
+                    nonce,
+                    path: path_str.clone(),
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+
+        // Change credential to a Unicode+whitespace password: old "1111" fails everywhere, new works everywhere
+        let new_pw = "  پاس ورڈ 99  ".as_bytes().to_vec();
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::ChangePin {
+                    nonce,
+                    current_secret: b"1111".to_vec(),
+                    new_secret: new_pw.clone(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockPath {
+                    nonce,
+                    path: path_str.clone(),
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: false, .. })
+        ));
+        // Wrong attempts across mixed paths share the same lockout counter (2nd + 3rd -> lockout)
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::VerifyCredential {
+                    nonce,
+                    target_pid: 0,
+                    secret: b"wrong".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult {
+                allowed: false,
+                lockout_remaining_secs: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::RemoveLockedPath {
+                    nonce,
+                    path: path_str.clone(),
+                    secret: b"wrong".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult {
+                allowed: false,
+                lockout_remaining_secs,
+                ..
+            }) if lockout_remaining_secs > 0
+        ));
+        // Even the right credential is blocked while shared lockout is active
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockPath {
+                    nonce,
+                    path: path_str,
+                    secret: new_pw,
+                }
+            ),
+            Some(Response::CredentialResult {
+                allowed: false,
+                lockout_remaining_secs,
+                ..
+            }) if lockout_remaining_secs > 0
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlock_path_io_failure_never_reports_wrong_credential() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let missing = dir.join("DoesNotExist").to_string_lossy().to_string();
+        let resp = send_test_req(
+            &state,
+            &Request::UnlockPath {
+                nonce: [9_u8; 16],
+                path: missing,
+                secret: b"1111".to_vec(),
+            },
+        );
+        assert!(matches!(
+            resp,
+            Some(Response::Error { code: 500, .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
