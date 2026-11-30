@@ -374,31 +374,29 @@ pub fn quick_unlock_path_reversible(
             unsafe { SetFileAttributesW(path_w.as_ptr(), cur_attrs & !FILE_ATTRIBUTE_READONLY) };
     }
 
-    match saved_sddl {
-        Some("") => {}
-        Some(sddl) => {
-            let protected = sddl.starts_with("D:P");
-            apply_sddl_to_file_object(&path_w, sddl, protected)?;
+    let mut acl_restored = false;
+    if let Some(sddl) = saved_sddl.filter(|s| !s.trim().is_empty()) {
+        let protected = sddl.starts_with("D:P");
+        if apply_sddl_to_file_object(&path_w, sddl, protected).is_ok() {
+            acl_restored = true;
         }
-        None => {
-            if let Err(err) = apply_sddl_to_file_object(&path_w, SDDL_QUICK_UNLOCK, false) {
-                if err.code != ERROR_INVALID_FUNCTION && err.code != ERROR_NOT_SUPPORTED {
-                    return Err(err);
-                }
-            }
-        }
+    }
+
+    if !acl_restored {
+        let _ = apply_sddl_to_file_object(&path_w, SDDL_QUICK_UNLOCK, false);
     }
 
     if let Some(orig) = saved_attrs {
         let final_attrs = if orig == 0 {
             FILE_ATTRIBUTE_NORMAL
         } else {
-            orig
+            orig & !FILE_ATTRIBUTE_READONLY
         };
         // SAFETY: `path_w` is null-terminated.
         let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), final_attrs) };
     } else if cur_attrs != INVALID_FILE_ATTRIBUTES {
-        let cleaned = cur_attrs & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        let cleaned =
+            cur_attrs & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY);
         let final_attrs = if cleaned == 0 {
             FILE_ATTRIBUTE_NORMAL
         } else {

@@ -299,11 +299,26 @@ fn query_path_locked(path: &str) -> Option<bool> {
         Some(Response::LockedPaths {
             nonce: resp_nonce,
             paths,
-        }) if resp_nonce == nonce => Some(
-            paths
-                .iter()
-                .any(|(p, _, locked)| *locked && p.eq_ignore_ascii_case(path)),
-        ),
+        }) if resp_nonce == nonce => {
+            let norm_target = normalize_target_path(path);
+            let target_name = std::path::Path::new(&norm_target)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&norm_target);
+            Some(paths.iter().any(|(p, _, locked)| {
+                if !*locked {
+                    return false;
+                }
+                if p.eq_ignore_ascii_case(&norm_target) {
+                    return true;
+                }
+                let p_name = std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p);
+                p_name.eq_ignore_ascii_case(target_name)
+            }))
+        }
         _ => None,
     }
 }
