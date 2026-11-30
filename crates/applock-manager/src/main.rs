@@ -261,6 +261,11 @@ fn fetch_locked_apps() -> HashMap<String, u64> {
     }
 }
 
+fn trigger_full_repaint(w: &ManagerWindow) {
+    w.set_repaint_flip(!w.get_repaint_flip());
+    w.window().request_redraw();
+}
+
 fn refresh_app_model(
     window: &ManagerWindow,
     locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
@@ -274,6 +279,7 @@ fn refresh_app_model(
     let entries =
         DISCOVERED_APPS.with(|cell| build_app_entries(&cell.borrow(), &locked, query, locked_only));
     window.set_apps(ModelRc::new(VecModel::from(entries)));
+    trigger_full_repaint(window);
 }
 
 fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
@@ -311,6 +317,7 @@ fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMa
                     )
                 });
                 w.set_apps(ModelRc::new(VecModel::from(entries)));
+                trigger_full_repaint(&w);
             }
         });
     });
@@ -463,6 +470,7 @@ fn apply_app_filter(
         },
     );
     w.set_apps(ModelRc::new(VecModel::from(entries)));
+    trigger_full_repaint(w);
 }
 
 fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
@@ -766,6 +774,7 @@ fn refresh_folders_async(weak: &slint::Weak<ManagerWindow>) {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
+                trigger_full_repaint(&w);
             }
         });
     });
@@ -786,6 +795,54 @@ fn lock_picked_path(weak: &slint::Weak<ManagerWindow>, path: String) {
                 w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
                 w.set_folder_is_error(!ok);
                 w.set_folder_status(if ok { "" } else { "Failed to lock item." }.into());
+                trigger_full_repaint(&w);
+            }
+        });
+    });
+}
+
+fn resolve_lockui_exe() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("applock-lockui.exe");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from("applock-lockui.exe")
+}
+
+fn prompt_folder_pin_via_lockui(
+    weak: &slint::Weak<ManagerWindow>,
+    lang: Language,
+    path: String,
+    remove: bool,
+) {
+    let weak_bg = weak.clone();
+    let lang_arg = match lang {
+        Language::Ur => "ur",
+        Language::En => "en",
+    };
+    let flag = if remove {
+        "--remove-path"
+    } else {
+        "--toggle-path"
+    };
+    thread::spawn(move || {
+        let ok = std::process::Command::new(resolve_lockui_exe())
+            .args([flag, &path, "--lang", lang_arg])
+            .status()
+            .is_ok_and(|s| s.success());
+        let rows = fetch_folder_entries();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
+                if ok {
+                    w.set_folder_is_error(false);
+                    w.set_folder_status(String::new().into());
+                }
+                trigger_full_repaint(&w);
             }
         });
     });
@@ -801,12 +858,12 @@ fn submit_folder_pin_action(
     let Some(w) = weak.upgrade() else {
         return;
     };
-    let lock_s = LockStrings::load(lang);
     if pin.is_empty() {
-        w.set_folder_is_error(true);
-        w.set_folder_status(lock_s.wrong_credential.into());
+        w.set_folder_status(String::new().into());
+        prompt_folder_pin_via_lockui(weak, lang, path.to_string(), remove);
         return;
     }
+    let lock_s = LockStrings::load(lang);
     w.set_folder_pin_input(String::new().into());
     let path_owned = path.to_string();
     let secret = pin.as_bytes().to_vec();
@@ -847,6 +904,7 @@ fn submit_folder_pin_action(
                     }
                     .into(),
                 );
+                trigger_full_repaint(&w);
             }
         });
     });

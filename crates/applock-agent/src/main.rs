@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,9 @@ use applock_sys::pipe::{PipeClient, EVENT_PIPE_NAME, PIPE_NAME};
 use applock_sys::process::{
     current_cpu_time_100ns, current_private_memory_bytes, query_image_path, resume_process,
     terminate_process, try_acquire_singleton,
+};
+use applock_sys::vault_acl::{
+    close_window_hwnd, get_window_class_and_title, register_explorer_context_menu,
 };
 use applock_sys::window::{get_window_bounds, hide_window, show_and_focus_window, WindowBounds};
 use applock_sys::winevent::{run_window_watcher, WindowEventKind};
@@ -77,6 +80,93 @@ fn to_window_rect(b: WindowBounds) -> WindowRect {
     }
 }
 
+fn match_locked_dir_by_title<'a>(
+    entries: &'a [(String, bool, bool)],
+    title: &str,
+) -> Option<&'a str> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    entries.iter().find_map(|(path, is_dir, locked)| {
+        if !(*is_dir && *locked) {
+            return None;
+        }
+        let name = Path::new(path).file_name().and_then(|n| n.to_str())?;
+        if name.eq_ignore_ascii_case(trimmed) {
+            Some(path.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+fn query_locked_paths() -> Vec<(String, bool, bool)> {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return Vec::new();
+    }
+    let Ok(bytes) = (Request::ListLockedPaths { nonce }).encode() else {
+        return Vec::new();
+    };
+    let Ok(client) = PipeClient::connect(PIPE_NAME, 300) else {
+        return Vec::new();
+    };
+    if client.write_frame(&bytes).is_err() {
+        return Vec::new();
+    }
+    let Ok(resp_bytes) = client.read_frame() else {
+        return Vec::new();
+    };
+    match Response::decode(&resp_bytes) {
+        Ok(Response::LockedPaths {
+            nonce: r_nonce,
+            paths,
+        }) if r_nonce == nonce => paths,
+        _ => Vec::new(),
+    }
+}
+
+fn maybe_intercept_locked_folder_dialog(hwnd: isize) {
+    static COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let Some((class_name, title)) = get_window_class_and_title(hwnd) else {
+        return;
+    };
+    if class_name != "#32770" || title.trim().is_empty() {
+        return;
+    }
+    let paths = query_locked_paths();
+    let Some(matched_path) = match_locked_dir_by_title(&paths, &title).map(str::to_string) else {
+        return;
+    };
+    close_window_hwnd(hwnd);
+
+    let key = matched_path.to_ascii_lowercase();
+    let map = COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    let should_spawn = map.lock().is_ok_and(|mut g| {
+        let now = Instant::now();
+        if let Some(&prev) = g.get(&key) {
+            if now.duration_since(prev) < Duration::from_secs(2) {
+                return false;
+            }
+        }
+        g.insert(key, now);
+        true
+    });
+    if !should_spawn {
+        return;
+    }
+
+    let lockui = resolve_lockui_path();
+    let _ = thread::Builder::new()
+        .name("applock-folder-unlock".to_string())
+        .spawn(move || {
+            let _ = Command::new(lockui)
+                .args(["--toggle-path", &matched_path, "--open-after-unlock"])
+                .status();
+        });
+}
+
 fn make_overlay_pipe_name(pid: u32) -> String {
     let mut rnd = [0_u8; 4];
     let _ = fill_random(&mut rnd);
@@ -114,6 +204,7 @@ fn main() -> ExitCode {
     let Some(_singleton) = try_acquire_singleton("Local\\AppLockAgentSingleton") else {
         return ExitCode::SUCCESS;
     };
+    register_explorer_context_menu(&resolve_lockui_path());
 
     let active_overlays: Arc<Mutex<HashMap<isize, ActiveOverlay>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -449,6 +540,9 @@ fn handle_foreground_event(
 ) {
     if !exe_name.eq_ignore_ascii_case("applock-lockui.exe") {
         notify_unfocused_overlays(active_overlays, ev.hwnd);
+    }
+    if exe_name.eq_ignore_ascii_case("explorer.exe") {
+        maybe_intercept_locked_folder_dialog(ev.hwnd);
     }
 
     let existing = active_overlays.lock().ok().and_then(|mut map| {
@@ -837,5 +931,29 @@ mod tests {
         assert!(unlocked
             .lock()
             .is_ok_and(|s| !s.contains(&4242) && s.contains(&9999)));
+    }
+
+    #[test]
+    fn match_locked_dir_by_title_matches_only_locked_directories() {
+        let entries = vec![
+            (r"C:\Users\alice\Desktop\AnyDesk".to_string(), true, true),
+            (
+                r"C:\Users\alice\Desktop\UnlockedDir".to_string(),
+                true,
+                false,
+            ),
+            (
+                r"C:\Users\alice\Desktop\secret.txt".to_string(),
+                false,
+                true,
+            ),
+        ];
+        assert_eq!(
+            match_locked_dir_by_title(&entries, "anydesk"),
+            Some(r"C:\Users\alice\Desktop\AnyDesk")
+        );
+        assert_eq!(match_locked_dir_by_title(&entries, "UnlockedDir"), None);
+        assert_eq!(match_locked_dir_by_title(&entries, "secret.txt"), None);
+        assert_eq!(match_locked_dir_by_title(&entries, ""), None);
     }
 }

@@ -17,7 +17,7 @@ use applock_i18n::{Language, LockStrings};
 use applock_ipc::{OverlayUpdate, Request, Response, WindowVisibility};
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
-use applock_sys::vault_acl::normalize_target_path;
+use applock_sys::vault_acl::{normalize_target_path, open_path_in_shell};
 use applock_sys::window::{
     activate_centered_dialog, configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds,
 };
@@ -102,6 +102,8 @@ struct CliArgs {
     bounds: Option<WindowBounds>,
     overlay_pipe: Option<String>,
     toggle_path: Option<String>,
+    remove_path: Option<String>,
+    open_after_unlock: bool,
 }
 
 impl Default for CliArgs {
@@ -114,6 +116,8 @@ impl Default for CliArgs {
             bounds: None,
             overlay_pipe: None,
             toggle_path: None,
+            remove_path: None,
+            open_after_unlock: false,
         }
     }
 }
@@ -192,6 +196,16 @@ where
                         args.toggle_path = Some(val);
                     }
                 }
+            }
+            "--remove-path" => {
+                if let Some(val) = it.next() {
+                    if !val.trim().is_empty() {
+                        args.remove_path = Some(val);
+                    }
+                }
+            }
+            "--open-after-unlock" => {
+                args.open_after_unlock = true;
             }
             _ => {}
         }
@@ -311,6 +325,19 @@ fn path_display_name(normalized: &str) -> String {
         .to_string()
 }
 
+fn remove_path_with_service(path: &str, secret: &str) -> VerifyOutcome {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return VerifyOutcome::ServiceUnavailable;
+    }
+    let req = Request::RemoveLockedPath {
+        nonce,
+        path: path.to_string(),
+        secret: secret.as_bytes().to_vec(),
+    };
+    verify_credential_outcome(&req, nonce)
+}
+
 fn run_toggle_path(args: &CliArgs, raw_path: &str) -> ExitCode {
     let path = normalize_target_path(raw_path);
     if path.is_empty() {
@@ -327,12 +354,29 @@ fn run_toggle_path(args: &CliArgs, raw_path: &str) -> ExitCode {
         Some(true) => {
             let mut prompt_args = args.clone();
             prompt_args.app_name = path_display_name(&path);
-            run_lockui_with_verifier(&prompt_args, move |secret| {
+            let path_for_open = path.clone();
+            let code = run_lockui_with_verifier(&prompt_args, move |secret| {
                 unlock_path_with_service(&path, secret)
-            })
+            });
+            if code == ExitCode::SUCCESS && args.open_after_unlock {
+                let _ = open_path_in_shell(std::path::Path::new(&path_for_open));
+            }
+            code
         }
         None => ExitCode::FAILURE,
     }
+}
+
+fn run_remove_path(args: &CliArgs, raw_path: &str) -> ExitCode {
+    let path = normalize_target_path(raw_path);
+    if path.is_empty() {
+        return ExitCode::FAILURE;
+    }
+    let mut prompt_args = args.clone();
+    prompt_args.app_name = path_display_name(&path);
+    run_lockui_with_verifier(&prompt_args, move |secret| {
+        remove_path_with_service(&path, secret)
+    })
 }
 
 fn main() -> ExitCode {
@@ -342,6 +386,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let args = parse_args(raw_args);
+    if let Some(raw_path) = args.remove_path.as_deref() {
+        return run_remove_path(&args, raw_path);
+    }
     if let Some(raw_path) = args.toggle_path.as_deref() {
         return run_toggle_path(&args, raw_path);
     }
@@ -767,9 +814,19 @@ mod tests {
         let parsed = parse_args([
             "--toggle-path".to_string(),
             r"C:\Users\alice\Documents\SecretFolder".to_string(),
+            "--open-after-unlock".to_string(),
         ]);
         assert_eq!(
             parsed.toggle_path.as_deref(),
+            Some(r"C:\Users\alice\Documents\SecretFolder")
+        );
+        assert!(parsed.open_after_unlock);
+        let removed = parse_args([
+            "--remove-path".to_string(),
+            r"C:\Users\alice\Documents\SecretFolder".to_string(),
+        ]);
+        assert_eq!(
+            removed.remove_path.as_deref(),
             Some(r"C:\Users\alice\Documents\SecretFolder")
         );
         assert_eq!(

@@ -107,6 +107,7 @@ export component ManagerWindow inherits Window {
     in-out property <string> folder-pin-input: "";
     in-out property <string> folder-status: "";
     in-out property <bool> folder-is-error: false;
+    in-out property <bool> repaint-flip: false;
 
     callback gate-submitted(string);
     callback setup-submitted(string, string);
@@ -392,6 +393,12 @@ export component ManagerWindow inherits Window {
         }
     }
 
+    if root.unlocked: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.repaint-flip ? Tokens.bg : Tokens.bg.darker(0.004);
+    }
+
     if root.unlocked: HorizontalLayout {
         width: 100%;
         height: 100%;
@@ -435,6 +442,7 @@ export component ManagerWindow inherits Window {
                         key-pressed(event) => {
                             if (event.text == Key.Return || event.text == " ") {
                                 root.active-tab = nav.idx;
+                                root.repaint-flip = !root.repaint-flip;
                                 if (nav.idx == 2) {
                                     root.refresh-activity();
                                 } else if (nav.idx == 4) {
@@ -449,6 +457,7 @@ export component ManagerWindow inherits Window {
                     nav-touch := TouchArea {
                         clicked => {
                             root.active-tab = nav.idx;
+                            root.repaint-flip = !root.repaint-flip;
                             if (nav.idx == 2) {
                                 root.refresh-activity();
                             } else if (nav.idx == 4) {
