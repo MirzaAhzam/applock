@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/MirzaAhzam/applock/compare/v0.4.0...v0.4.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **vault:** lock Desktop, known folders and all drives reliably ([#45](https://github.com/MirzaAhzam/applock/issues/45)) ([3dbb48d](https://github.com/MirzaAhzam/applock/commit/3dbb48dbc0c4e91cbfe71cf5d86281c80cb6689d))
+
 ## [0.4.0](https://github.com/MirzaAhzam/applock/compare/v0.3.3...v0.4.0) (2026-11-30)
 
 
