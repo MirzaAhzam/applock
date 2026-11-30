@@ -19,7 +19,8 @@ use applock_sys::apps::{
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PIPE_NAME};
 use applock_sys::vault_acl::{
-    browse_any_file_dialog, browse_folder_dialog, register_explorer_context_menu,
+    browse_any_file_dialog, browse_folder_dialog, is_onedrive_or_sync_path,
+    register_explorer_context_menu,
 };
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
@@ -241,6 +242,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_file_badge_label(mgr_s.file_badge.into());
     window.set_lock_action_label(mgr_s.lock_action.into());
     window.set_remove_action_label(mgr_s.remove_action.into());
+    window.set_unlock_all_folders_label(mgr_s.unlock_all_folders.into());
     window.set_folder_pin_prompt(mgr_s.folder_pin_prompt.into());
 }
 
@@ -780,8 +782,9 @@ fn refresh_folders_async(weak: &slint::Weak<ManagerWindow>) {
     });
 }
 
-fn lock_picked_path(weak: &slint::Weak<ManagerWindow>, path: String) {
+fn lock_picked_path(weak: &slint::Weak<ManagerWindow>, lang: Language, path: String) {
     let weak_bg = weak.clone();
+    let onedrive = is_onedrive_or_sync_path(&path);
     thread::spawn(move || {
         let mut nonce = [0_u8; 16];
         let ok = fill_random(&mut nonce).is_ok()
@@ -790,11 +793,18 @@ fn lock_picked_path(weak: &slint::Weak<ManagerWindow>, path: String) {
                 Some(Response::Ack { nonce: r_nonce, ok: true }) if r_nonce == nonce
             );
         let rows = fetch_folder_entries();
+        let status = if !ok {
+            "Failed to lock item (protected system path or missing).".to_string()
+        } else if onedrive {
+            ManagerStrings::load(lang).onedrive_warning
+        } else {
+            String::new()
+        };
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
                 w.set_folder_is_error(!ok);
-                w.set_folder_status(if ok { "" } else { "Failed to lock item." }.into());
+                w.set_folder_status(status.into());
                 trigger_full_repaint(&w);
             }
         });
@@ -915,21 +925,90 @@ fn submit_folder_pin_action(
     });
 }
 
+fn unlock_all_folders_action(weak: &slint::Weak<ManagerWindow>, lang: Language, pin: &str) {
+    let Some(w) = weak.upgrade() else {
+        return;
+    };
+    if pin.is_empty() {
+        let weak_bg = weak.clone();
+        let lang_arg = match lang {
+            Language::Ur => "ur",
+            Language::En => "en",
+        };
+        thread::spawn(move || {
+            let ok = std::process::Command::new(resolve_lockui_exe())
+                .args(["--unlock-all-paths", "--lang", lang_arg])
+                .status()
+                .is_ok_and(|s| s.success());
+            let rows = fetch_folder_entries();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = weak_bg.upgrade() {
+                    w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
+                    if ok {
+                        w.set_folder_is_error(false);
+                        w.set_folder_status(String::new().into());
+                    }
+                    trigger_full_repaint(&w);
+                }
+            });
+        });
+        return;
+    }
+    let lock_s = LockStrings::load(lang);
+    w.set_folder_pin_input(String::new().into());
+    let secret = pin.as_bytes().to_vec();
+    let weak_bg = weak.clone();
+    thread::spawn(move || {
+        let mut nonce = [0_u8; 16];
+        let (allowed, status_msg) = if fill_random(&mut nonce).is_ok() {
+            match send_ipc(&Request::UnlockAllPaths { nonce, secret }) {
+                Some(Response::CredentialResult {
+                    nonce: r_nonce,
+                    allowed: true,
+                    ..
+                }) if r_nonce == nonce => (true, String::new()),
+                Some(Response::Error { nonce: r_nonce, .. }) if r_nonce == nonce => {
+                    (false, lock_s.unlock_io_failed)
+                }
+                Some(Response::CredentialResult {
+                    nonce: r_nonce,
+                    allowed: false,
+                    ..
+                }) if r_nonce == nonce => (false, lock_s.wrong_credential),
+                _ => (false, lock_s.service_offline),
+            }
+        } else {
+            (false, lock_s.wrong_credential)
+        };
+        let rows = fetch_folder_entries();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
+                w.set_folder_is_error(!allowed);
+                w.set_folder_status(status_msg.into());
+                trigger_full_repaint(&w);
+            }
+        });
+    });
+}
+
 fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Language>>) {
     let weak = window.as_weak();
     window.on_refresh_folders(move || refresh_folders_async(&weak));
 
     let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
     window.on_add_folder_clicked(move || {
         if let Some(path) = browse_folder_dialog() {
-            lock_picked_path(&weak, path);
+            lock_picked_path(&weak, lang_cell.get(), path);
         }
     });
 
     let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
     window.on_add_file_clicked(move || {
         if let Some(path) = browse_any_file_dialog() {
-            lock_picked_path(&weak, path);
+            lock_picked_path(&weak, lang_cell.get(), path);
         }
     });
 
@@ -939,7 +1018,7 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
         if currently_locked {
             submit_folder_pin_action(&weak, lang_cell.get(), &path, &pin, false);
         } else {
-            lock_picked_path(&weak, path.to_string());
+            lock_picked_path(&weak, lang_cell.get(), path.to_string());
         }
     });
 
@@ -947,6 +1026,12 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
     let lang_cell = Rc::clone(current_lang);
     window.on_remove_folder_clicked(move |path, pin| {
         submit_folder_pin_action(&weak, lang_cell.get(), &path, &pin, true);
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_unlock_all_folders_clicked(move |pin| {
+        unlock_all_folders_action(&weak, lang_cell.get(), &pin);
     });
 }
 

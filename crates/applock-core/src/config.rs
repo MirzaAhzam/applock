@@ -16,18 +16,27 @@ use crate::CoreError;
 
 const CONFIG_MAGIC: &[u8; 4] = b"APCF";
 const CONFIG_VERSION_V1: u16 = 1;
-const CONFIG_VERSION: u16 = 2;
+const CONFIG_VERSION_V2: u16 = 2;
+const CONFIG_VERSION: u16 = 3;
 const MAX_TAMPER_LOG_BYTES: u64 = 256 * 1024;
 
 /// Persistent folder/file Quick Lock entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedPath {
-    /// Normalized file or directory path.
+    /// Canonical file or directory path.
     pub path: String,
     /// `true` if directory, `false` if regular file.
     pub is_dir: bool,
     /// `true` when Quick Lock (NTFS Deny + Hidden) is currently active.
     pub locked: bool,
+    /// Volume serial number from `GetFileInformationByHandle` (`0` if unknown).
+    pub volume_serial: u32,
+    /// 64-bit NTFS file index (`0` if unknown).
+    pub file_id: u64,
+    /// Captured original DACL SDDL string before locking (for exact restoration).
+    pub original_sddl: Option<String>,
+    /// Captured original Win32 file attributes before locking.
+    pub original_attrs: Option<u32>,
 }
 
 /// Result of loading configuration with install-marker awareness (`FR-TAMP-04`).
@@ -110,6 +119,16 @@ impl AppConfig {
             write_str(&mut out, &lp.path)?;
             out.push(u8::from(lp.is_dir));
             out.push(u8::from(lp.locked));
+            out.extend_from_slice(&lp.volume_serial.to_le_bytes());
+            out.extend_from_slice(&lp.file_id.to_le_bytes());
+            write_opt_str(&mut out, lp.original_sddl.as_deref())?;
+            match lp.original_attrs {
+                Some(attrs) => {
+                    out.push(1);
+                    out.extend_from_slice(&attrs.to_le_bytes());
+                }
+                None => out.push(0),
+            }
         }
         Ok(out)
     }
@@ -179,8 +198,8 @@ impl AppConfig {
             };
             locked_apps.push(LockedApp { app_id, mode });
         }
-        let locked_paths = if version == CONFIG_VERSION {
-            decode_locked_paths(&mut cur)?
+        let locked_paths = if version >= CONFIG_VERSION_V2 {
+            decode_locked_paths(&mut cur, version)?
         } else {
             Vec::new()
         };
@@ -201,7 +220,7 @@ impl AppConfig {
     }
 }
 
-fn decode_locked_paths(cur: &mut &[u8]) -> Result<Vec<LockedPath>, CoreError> {
+fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>, CoreError> {
     if cur.len() < 4 {
         return Err(CoreError::CorruptConfig);
     }
@@ -225,13 +244,148 @@ fn decode_locked_paths(cur: &mut &[u8]) -> Result<Vec<LockedPath>, CoreError> {
             _ => return Err(CoreError::CorruptConfig),
         };
         *cur = &cur[2..];
+        let (volume_serial, file_id, original_sddl, original_attrs) = if version >= CONFIG_VERSION {
+            if cur.len() < 12 {
+                return Err(CoreError::CorruptConfig);
+            }
+            let vol = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+            let fid = u64::from_le_bytes([
+                cur[4], cur[5], cur[6], cur[7], cur[8], cur[9], cur[10], cur[11],
+            ]);
+            *cur = &cur[12..];
+            let sddl = read_opt_str(cur)?;
+            if cur.is_empty() {
+                return Err(CoreError::CorruptConfig);
+            }
+            let tag = cur[0];
+            *cur = &cur[1..];
+            let attrs = match tag {
+                0 => None,
+                1 => {
+                    if cur.len() < 4 {
+                        return Err(CoreError::CorruptConfig);
+                    }
+                    let a = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+                    *cur = &cur[4..];
+                    Some(a)
+                }
+                _ => return Err(CoreError::CorruptConfig),
+            };
+            (vol, fid, sddl, attrs)
+        } else {
+            (0, 0, None, None)
+        };
         locked_paths.push(LockedPath {
             path,
             is_dir,
             locked,
+            volume_serial,
+            file_id,
+            original_sddl,
+            original_attrs,
         });
     }
     Ok(locked_paths)
+}
+
+/// Crash-recovery journal entry for in-flight Quick Lock / Unlock mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultJournalOp {
+    /// Lock was started; if not committed to `config.bin`, roll back to `original_sddl`/`original_attrs`.
+    PendingLock {
+        /// Canonical path of item being locked.
+        path: String,
+        /// Original SDDL captured before locking.
+        original_sddl: String,
+        /// Original attributes captured before locking.
+        original_attrs: u32,
+    },
+    /// Unlock was started; if not committed to `config.bin`, complete the unlock.
+    PendingUnlock {
+        /// Canonical path of item being unlocked.
+        path: String,
+    },
+}
+
+/// Writes a DPAPI-protected crash-recovery journal entry alongside `config.bin`.
+///
+/// # Errors
+/// Returns `CoreError` if DPAPI protection or file I/O fails.
+pub fn write_vault_journal(journal_path: &Path, op: &VaultJournalOp) -> Result<(), CoreError> {
+    let mut raw = Vec::with_capacity(128);
+    match op {
+        VaultJournalOp::PendingLock {
+            path,
+            original_sddl,
+            original_attrs,
+        } => {
+            raw.push(1);
+            write_str(&mut raw, path)?;
+            write_str(&mut raw, original_sddl)?;
+            raw.extend_from_slice(&original_attrs.to_le_bytes());
+        }
+        VaultJournalOp::PendingUnlock { path } => {
+            raw.push(2);
+            write_str(&mut raw, path)?;
+        }
+    }
+    let encrypted = dpapi_protect_machine(&raw)?;
+    let tmp = journal_path.with_extension("journal.tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(&encrypted)?;
+        f.sync_all()?;
+    }
+    if journal_path.exists() {
+        let _ = fs::remove_file(journal_path);
+    }
+    fs::rename(&tmp, journal_path)?;
+    Ok(())
+}
+
+/// Reads a pending crash-recovery journal entry if present and valid.
+#[must_use]
+pub fn read_vault_journal(journal_path: &Path) -> Option<VaultJournalOp> {
+    let bytes = fs::read(journal_path).ok()?;
+    let plain = dpapi_unprotect_machine(&bytes).ok()?;
+    let mut cur = plain.as_slice();
+    if cur.is_empty() {
+        return None;
+    }
+    let tag = cur[0];
+    cur = &cur[1..];
+    match tag {
+        1 => {
+            let path = read_str(&mut cur).ok()?;
+            let original_sddl = read_str(&mut cur).ok()?;
+            if cur.len() != 4 {
+                return None;
+            }
+            let original_attrs = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+            Some(VaultJournalOp::PendingLock {
+                path,
+                original_sddl,
+                original_attrs,
+            })
+        }
+        2 => {
+            let path = read_str(&mut cur).ok()?;
+            if !cur.is_empty() {
+                return None;
+            }
+            Some(VaultJournalOp::PendingUnlock { path })
+        }
+        _ => None,
+    }
+}
+
+/// Removes the crash-recovery journal after an operation commits cleanly.
+pub fn clear_vault_journal(journal_path: &Path) {
+    let _ = fs::remove_file(journal_path);
 }
 
 /// Encrypts `cfg` with DPAPI and writes it atomically, preserving a validated `.bak` copy.
@@ -408,6 +562,10 @@ mod tests {
                 path: r"C:\Users\Test\SecretFolder".to_string(),
                 is_dir: true,
                 locked: true,
+                volume_serial: 0x1234_5678,
+                file_id: 42,
+                original_sddl: Some("D:AI(A;OICI;FA;;;SY)".to_string()),
+                original_attrs: Some(0x10),
             }],
         };
 
@@ -425,6 +583,17 @@ mod tests {
             load_with_marker(&cfg_path, true)?,
             ConfigLoadOutcome::Loaded(cfg)
         );
+
+        let j_path = dir.join("vault.journal");
+        let op = VaultJournalOp::PendingLock {
+            path: r"C:\Users\Test\SecretFolder".to_string(),
+            original_sddl: "D:AI(A;OICI;FA;;;SY)".to_string(),
+            original_attrs: 0x10,
+        };
+        write_vault_journal(&j_path, &op)?;
+        assert_eq!(read_vault_journal(&j_path), Some(op));
+        clear_vault_journal(&j_path);
+        assert_eq!(read_vault_journal(&j_path), None);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

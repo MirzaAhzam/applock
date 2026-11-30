@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use applock_core::activity::{ActivityEntry, ActivityLog};
 use applock_core::auth::{hash_secret, verify_secret};
 use applock_core::config::{
-    append_tamper_event, load_with_marker, save_atomic, AppConfig, ConfigLoadOutcome, LockedPath,
+    append_tamper_event, clear_vault_journal, load_with_marker, read_vault_journal, save_atomic,
+    write_vault_journal, AppConfig, ConfigLoadOutcome, LockedPath, VaultJournalOp,
 };
 use applock_core::rules::{uwp_package_prefix_from_path, LockMode, LockedApp, RuleEngine};
 use applock_ipc::{Request, Response};
@@ -26,7 +27,10 @@ use applock_sys::scm::{run_as_windows_service, ScmOutcome};
 use applock_sys::security::{
     clear_install_marker, has_install_marker, set_install_marker, verify_and_repair_dir_acl,
 };
-use applock_sys::vault_acl::{normalize_target_path, quick_lock_path, quick_unlock_path};
+use applock_sys::vault_acl::{
+    canonicalize_lock_path, capture_sddl_and_attrs, normalize_target_path, quick_lock_path,
+    quick_lock_path_reversible, quick_unlock_path_reversible,
+};
 
 struct ServiceState {
     config_path: PathBuf,
@@ -523,39 +527,163 @@ fn list_locked_paths_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16])
     Response::LockedPaths { nonce, paths }
 }
 
+fn vault_journal_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("vault.journal")
+}
+
+fn resolve_path_identity(raw_path: &str) -> (String, u32, u64, bool) {
+    if let Ok(canon) = canonicalize_lock_path(raw_path) {
+        (
+            canon.canonical_path,
+            canon.volume_serial,
+            canon.file_id,
+            canon.is_dir,
+        )
+    } else {
+        let norm = normalize_target_path(raw_path);
+        let is_dir = Path::new(&norm).is_dir();
+        (norm, 0, 0, is_dir)
+    }
+}
+
+fn find_locked_path_index(
+    list: &[LockedPath],
+    norm: &str,
+    volume_serial: u32,
+    file_id: u64,
+) -> Option<usize> {
+    list.iter().position(|p| {
+        p.path.eq_ignore_ascii_case(norm)
+            || (volume_serial != 0
+                && file_id != 0
+                && p.volume_serial == volume_serial
+                && p.file_id == file_id)
+    })
+}
+
+fn reconcile_vault_on_startup(state: &Arc<Mutex<ServiceState>>) {
+    let Ok(mut guard) = state.lock() else {
+        return;
+    };
+    let j_path = vault_journal_path(&guard.config_path);
+    if let Some(op) = read_vault_journal(&j_path) {
+        match op {
+            VaultJournalOp::PendingLock {
+                path,
+                original_sddl,
+                original_attrs,
+            } => {
+                let committed = guard
+                    .config
+                    .locked_paths
+                    .iter()
+                    .any(|p| p.path.eq_ignore_ascii_case(&path) && p.locked);
+                if !committed && Path::new(&path).exists() {
+                    let _ = quick_unlock_path_reversible(
+                        Path::new(&path),
+                        Some(&original_sddl),
+                        Some(original_attrs),
+                    );
+                }
+            }
+            VaultJournalOp::PendingUnlock { path } => {
+                if let Some(entry) = guard
+                    .config
+                    .locked_paths
+                    .iter_mut()
+                    .find(|p| p.path.eq_ignore_ascii_case(&path))
+                {
+                    let _ = quick_unlock_path_reversible(
+                        Path::new(&entry.path),
+                        entry.original_sddl.as_deref(),
+                        entry.original_attrs,
+                    );
+                    entry.locked = false;
+                    let cfg_clone = guard.config.clone();
+                    let cfg_path = guard.config_path.clone();
+                    let _ = save_atomic(&cfg_path, &cfg_clone);
+                }
+            }
+        }
+        clear_vault_journal(&j_path);
+    }
+    for lp in &guard.config.locked_paths {
+        if lp.locked && Path::new(&lp.path).exists() {
+            let _ = quick_lock_path(Path::new(&lp.path));
+        }
+    }
+}
+
 fn handle_lock_path(state: &Arc<Mutex<ServiceState>>, raw_path: &str) -> bool {
-    let norm = normalize_target_path(raw_path);
+    let (norm, volume_serial, file_id, is_dir) = resolve_path_identity(raw_path);
     let target = Path::new(&norm);
     if !target.exists() {
         return false;
     }
-    let is_dir = target.is_dir();
-    if quick_lock_path(target).is_err() {
-        return false;
+    let j_path = state
+        .lock()
+        .ok()
+        .map(|g| vault_journal_path(&g.config_path));
+    if let (Some(jp), Ok((pre_sddl, pre_attrs))) = (&j_path, capture_sddl_and_attrs(target)) {
+        let _ = write_vault_journal(
+            jp,
+            &VaultJournalOp::PendingLock {
+                path: norm.clone(),
+                original_sddl: pre_sddl,
+                original_attrs: pre_attrs,
+            },
+        );
     }
-    let Ok(mut guard) = state.lock() else {
-        let _ = quick_unlock_path(target);
+    let Ok((orig_sddl, orig_attrs)) = quick_lock_path_reversible(target) else {
+        if let Some(jp) = &j_path {
+            clear_vault_journal(jp);
+        }
         return false;
     };
-    if let Some(existing) = guard
-        .config
-        .locked_paths
-        .iter_mut()
-        .find(|p| p.path.eq_ignore_ascii_case(&norm))
+    let Ok(mut guard) = state.lock() else {
+        let _ = quick_unlock_path_reversible(target, Some(&orig_sddl), Some(orig_attrs));
+        if let Some(jp) = &j_path {
+            clear_vault_journal(jp);
+        }
+        return false;
+    };
+    if let Some(idx) =
+        find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id)
     {
+        let existing = &mut guard.config.locked_paths[idx];
+        existing.path.clone_from(&norm);
         existing.is_dir = is_dir;
         existing.locked = true;
+        existing.volume_serial = volume_serial;
+        existing.file_id = file_id;
+        if existing.original_sddl.is_none() {
+            existing.original_sddl = Some(orig_sddl.clone());
+        }
+        if existing.original_attrs.is_none() {
+            existing.original_attrs = Some(orig_attrs);
+        }
     } else {
         guard.config.locked_paths.push(LockedPath {
             path: norm.clone(),
             is_dir,
             locked: true,
+            volume_serial,
+            file_id,
+            original_sddl: Some(orig_sddl.clone()),
+            original_attrs: Some(orig_attrs),
         });
     }
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     if save_atomic(&path_clone, &cfg_clone).is_err() {
+        let _ = quick_unlock_path_reversible(target, Some(&orig_sddl), Some(orig_attrs));
+        if let Some(jp) = &j_path {
+            clear_vault_journal(jp);
+        }
         return false;
+    }
+    if let Some(jp) = &j_path {
+        clear_vault_journal(jp);
     }
     guard.activity.append(&ActivityEntry {
         timestamp_unix_secs: now_unix_secs(),
@@ -600,29 +728,52 @@ fn handle_unlock_path(
     if !allowed {
         return PathActionOutcome::AuthFailed(lockout_secs);
     }
-    let norm = normalize_target_path(raw_path);
-    let target = Path::new(&norm);
-    if quick_unlock_path(target).is_err() {
+    let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
+    let (j_path, saved_sddl, saved_attrs, stored_path) = {
+        let Ok(guard) = state.lock() else {
+            return PathActionOutcome::IoFailed;
+        };
+        let jp = vault_journal_path(&guard.config_path);
+        let idx = find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id);
+        let entry = idx.map(|i| &guard.config.locked_paths[i]);
+        (
+            jp,
+            entry.and_then(|e| e.original_sddl.clone()),
+            entry.and_then(|e| e.original_attrs),
+            entry.map_or_else(|| norm.clone(), |e| e.path.clone()),
+        )
+    };
+    let _ = write_vault_journal(
+        &j_path,
+        &VaultJournalOp::PendingUnlock {
+            path: stored_path.clone(),
+        },
+    );
+    let target = Path::new(&stored_path);
+    if quick_unlock_path_reversible(target, saved_sddl.as_deref(), saved_attrs).is_err() {
+        clear_vault_journal(&j_path);
         return PathActionOutcome::IoFailed;
     }
     let Ok(mut guard) = state.lock() else {
+        clear_vault_journal(&j_path);
         return PathActionOutcome::IoFailed;
     };
-    if let Some(existing) = guard
-        .config
-        .locked_paths
-        .iter_mut()
-        .find(|p| p.path.eq_ignore_ascii_case(&norm))
-    {
-        existing.locked = false;
+    if let Some(idx) = find_locked_path_index(
+        &guard.config.locked_paths,
+        &stored_path,
+        volume_serial,
+        file_id,
+    ) {
+        guard.config.locked_paths[idx].locked = false;
     }
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     let ok = save_atomic(&path_clone, &cfg_clone).is_ok();
+    clear_vault_journal(&j_path);
     guard.activity.append(&ActivityEntry {
         timestamp_unix_secs: now_unix_secs(),
         kind: "folder_unlock".to_string(),
-        target: norm,
+        target: stored_path,
         result: if ok { "unlocked" } else { "error" }.to_string(),
     });
     if ok {
@@ -641,26 +792,75 @@ fn handle_remove_locked_path(
     if !allowed {
         return PathActionOutcome::AuthFailed(lockout_secs);
     }
-    let norm = normalize_target_path(raw_path);
-    let target = Path::new(&norm);
+    let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
+    let (saved_sddl, saved_attrs, stored_path) = {
+        let Ok(guard) = state.lock() else {
+            return PathActionOutcome::IoFailed;
+        };
+        let idx = find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id);
+        let entry = idx.map(|i| &guard.config.locked_paths[i]);
+        (
+            entry.and_then(|e| e.original_sddl.clone()),
+            entry.and_then(|e| e.original_attrs),
+            entry.map_or_else(|| norm.clone(), |e| e.path.clone()),
+        )
+    };
+    let target = Path::new(&stored_path);
     if target.exists() {
-        let _ = quick_unlock_path(target);
+        let _ = quick_unlock_path_reversible(target, saved_sddl.as_deref(), saved_attrs);
     }
     let Ok(mut guard) = state.lock() else {
         return PathActionOutcome::IoFailed;
     };
-    guard
-        .config
-        .locked_paths
-        .retain(|p| !p.path.eq_ignore_ascii_case(&norm));
+    guard.config.locked_paths.retain(|p| {
+        !(p.path.eq_ignore_ascii_case(&stored_path)
+            || (volume_serial != 0
+                && file_id != 0
+                && p.volume_serial == volume_serial
+                && p.file_id == file_id))
+    });
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     let ok = save_atomic(&path_clone, &cfg_clone).is_ok();
     guard.activity.append(&ActivityEntry {
         timestamp_unix_secs: now_unix_secs(),
         kind: "folder_remove".to_string(),
-        target: norm,
+        target: stored_path,
         result: if ok { "removed" } else { "error" }.to_string(),
+    });
+    if ok {
+        PathActionOutcome::Ok
+    } else {
+        PathActionOutcome::IoFailed
+    }
+}
+
+fn handle_unlock_all_paths(state: &Arc<Mutex<ServiceState>>, secret: &[u8]) -> PathActionOutcome {
+    let (allowed, lockout_secs) = verify_and_update(state, secret, None);
+    if !allowed {
+        return PathActionOutcome::AuthFailed(lockout_secs);
+    }
+    let Ok(mut guard) = state.lock() else {
+        return PathActionOutcome::IoFailed;
+    };
+    for lp in &mut guard.config.locked_paths {
+        if lp.locked && Path::new(&lp.path).exists() {
+            let _ = quick_unlock_path_reversible(
+                Path::new(&lp.path),
+                lp.original_sddl.as_deref(),
+                lp.original_attrs,
+            );
+        }
+        lp.locked = false;
+    }
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    let ok = save_atomic(&path_clone, &cfg_clone).is_ok();
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now_unix_secs(),
+        kind: "folder_unlock_all".to_string(),
+        target: "all".to_string(),
+        result: if ok { "unlocked" } else { "error" }.to_string(),
     });
     if ok {
         PathActionOutcome::Ok
@@ -789,7 +989,8 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             req @ (Request::ListLockedPaths { .. }
             | Request::LockPath { .. }
             | Request::UnlockPath { .. }
-            | Request::RemoveLockedPath { .. }),
+            | Request::RemoveLockedPath { .. }
+            | Request::UnlockAllPaths { .. }),
         ) => handle_vault_request(state, req),
         Err(_) => Response::Error {
             nonce: [0_u8; 16],
@@ -815,6 +1016,9 @@ fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Respo
             path,
             secret,
         } => handle_remove_locked_path(state, &path, &secret).into_response(nonce),
+        Request::UnlockAllPaths { nonce, secret } => {
+            handle_unlock_all_paths(state, &secret).into_response(nonce)
+        }
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -840,6 +1044,7 @@ fn run_service(args: &[String]) -> ExitCode {
         tamper_locked,
         pending_pids: HashMap::new(),
     }));
+    reconcile_vault_on_startup(&state);
 
     spawn_pipe_server(Arc::clone(&state));
 
@@ -1225,6 +1430,76 @@ mod tests {
             },
         );
         assert!(matches!(resp, Some(Response::Error { code: 500, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_journal_pending_lock_rolls_back_on_startup() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let target = dir.join("CrashDir");
+        assert!(std::fs::create_dir_all(&target).is_ok());
+        let Ok((orig_sddl, orig_attrs)) = quick_lock_path_reversible(&target) else {
+            return;
+        };
+        assert!(std::fs::read_dir(&target).is_err());
+
+        let j_path = dir.join("vault.journal");
+        assert!(write_vault_journal(
+            &j_path,
+            &VaultJournalOp::PendingLock {
+                path: target.to_string_lossy().to_string(),
+                original_sddl: orig_sddl,
+                original_attrs: orig_attrs,
+            }
+        )
+        .is_ok());
+
+        reconcile_vault_on_startup(&state);
+        assert!(std::fs::read_dir(&target).is_ok());
+        assert_eq!(read_vault_journal(&j_path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlock_all_paths_unlocks_every_locked_item() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let d1 = dir.join("One");
+        let d2 = dir.join("Two");
+        assert!(std::fs::create_dir_all(&d1).is_ok());
+        assert!(std::fs::create_dir_all(&d2).is_ok());
+        let nonce = [10_u8; 16];
+
+        for d in [&d1, &d2] {
+            assert!(matches!(
+                send_test_req(
+                    &state,
+                    &Request::LockPath {
+                        nonce,
+                        path: d.to_string_lossy().to_string(),
+                    }
+                ),
+                Some(Response::Ack { ok: true, .. })
+            ));
+        }
+        assert!(std::fs::read_dir(&d1).is_err());
+        assert!(std::fs::read_dir(&d2).is_err());
+
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockAllPaths {
+                    nonce,
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        assert!(std::fs::read_dir(&d1).is_ok());
+        assert!(std::fs::read_dir(&d2).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

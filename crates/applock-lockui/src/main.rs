@@ -103,6 +103,7 @@ struct CliArgs {
     overlay_pipe: Option<String>,
     toggle_path: Option<String>,
     remove_path: Option<String>,
+    unlock_all_paths: bool,
     open_after_unlock: bool,
 }
 
@@ -117,6 +118,7 @@ impl Default for CliArgs {
             overlay_pipe: None,
             toggle_path: None,
             remove_path: None,
+            unlock_all_paths: false,
             open_after_unlock: false,
         }
     }
@@ -206,6 +208,9 @@ where
             }
             "--open-after-unlock" => {
                 args.open_after_unlock = true;
+            }
+            "--unlock-all-paths" => {
+                args.unlock_all_paths = true;
             }
             _ => {}
         }
@@ -383,6 +388,24 @@ fn run_remove_path(args: &CliArgs, raw_path: &str) -> ExitCode {
     })
 }
 
+fn unlock_all_paths_with_service(secret: &str) -> VerifyOutcome {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return VerifyOutcome::ServiceUnavailable;
+    }
+    let req = Request::UnlockAllPaths {
+        nonce,
+        secret: secret.as_bytes().to_vec(),
+    };
+    verify_credential_outcome(&req, nonce)
+}
+
+fn run_unlock_all_paths(args: &CliArgs) -> ExitCode {
+    let mut prompt_args = args.clone();
+    prompt_args.app_name = "All locked items".to_string();
+    run_lockui_with_verifier(&prompt_args, unlock_all_paths_with_service)
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--version" || a == "-V") {
@@ -390,6 +413,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let args = parse_args(raw_args);
+    if args.unlock_all_paths {
+        return run_unlock_all_paths(&args);
+    }
     if let Some(raw_path) = args.remove_path.as_deref() {
         return run_remove_path(&args, raw_path);
     }

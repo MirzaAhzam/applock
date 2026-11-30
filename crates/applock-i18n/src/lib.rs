@@ -197,6 +197,10 @@ pub struct ManagerStrings {
     pub remove_action: String,
     /// PIN prompt placeholder for folder unlock/remove.
     pub folder_pin_prompt: String,
+    /// Emergency unlock-all button label.
+    pub unlock_all_folders: String,
+    /// Warning shown for OneDrive-synced items.
+    pub onedrive_warning: String,
 }
 
 impl ManagerStrings {
@@ -281,6 +285,11 @@ impl ManagerStrings {
             folder_pin_prompt: get(
                 "mgr_folder_pin_prompt",
                 "Enter PIN or password to unlock or remove",
+            ),
+            unlock_all_folders: get("mgr_unlock_all_folders", "Unlock all"),
+            onedrive_warning: get(
+                "mgr_onedrive_warning",
+                "OneDrive sync may report an error while a synced item is locked.",
             ),
         }
     }
