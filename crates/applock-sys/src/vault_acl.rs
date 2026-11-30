@@ -327,7 +327,8 @@ pub fn quick_lock_path_reversible(path: &Path) -> Result<(String, u32), WinError
 
     if (orig_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
         // SAFETY: `path_w` is null-terminated; clear READONLY temporarily so ACL update succeeds.
-        let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), orig_attrs & !FILE_ATTRIBUTE_READONLY) };
+        let _ =
+            unsafe { SetFileAttributesW(path_w.as_ptr(), orig_attrs & !FILE_ATTRIBUTE_READONLY) };
     }
 
     if !orig_sddl.is_empty() {
@@ -366,7 +367,8 @@ pub fn quick_unlock_path_reversible(
     let cur_attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
     if cur_attrs != INVALID_FILE_ATTRIBUTES && (cur_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
         // SAFETY: `path_w` is null-terminated.
-        let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), cur_attrs & !FILE_ATTRIBUTE_READONLY) };
+        let _ =
+            unsafe { SetFileAttributesW(path_w.as_ptr(), cur_attrs & !FILE_ATTRIBUTE_READONLY) };
     }
 
     match saved_sddl {
@@ -385,7 +387,11 @@ pub fn quick_unlock_path_reversible(
     }
 
     if let Some(orig) = saved_attrs {
-        let final_attrs = if orig == 0 { FILE_ATTRIBUTE_NORMAL } else { orig };
+        let final_attrs = if orig == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            orig
+        };
         // SAFETY: `path_w` is null-terminated.
         let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), final_attrs) };
     } else if cur_attrs != INVALID_FILE_ATTRIBUTES {
@@ -751,7 +757,8 @@ mod tests {
 
         // Canonicalization must still succeed while locked
         let Ok(canon) = canonicalize_lock_path(&one_drive_sim.to_string_lossy()) else {
-            let _ = quick_unlock_path_reversible(&one_drive_sim, Some(&saved_sddl), Some(saved_attrs));
+            let _ =
+                quick_unlock_path_reversible(&one_drive_sim, Some(&saved_sddl), Some(saved_attrs));
             return;
         };
         assert!(canon.is_dir);
@@ -761,7 +768,10 @@ mod tests {
         assert!(std::fs::read_dir(&one_drive_sim).is_err());
 
         // Unlock restores exact original SDDL & attributes
-        assert!(quick_unlock_path_reversible(&one_drive_sim, Some(&saved_sddl), Some(saved_attrs)).is_ok());
+        assert!(
+            quick_unlock_path_reversible(&one_drive_sim, Some(&saved_sddl), Some(saved_attrs))
+                .is_ok()
+        );
         if let Ok((restored_sddl, restored_attrs)) = capture_sddl_and_attrs(&one_drive_sim) {
             assert_eq!(restored_sddl, orig_sddl);
             assert_eq!(restored_attrs, orig_attrs);
@@ -773,7 +783,10 @@ mod tests {
             assert_ne!(f_attrs & FILE_ATTRIBUTE_READONLY, 0);
             assert!(std::fs::read(&ro_file).is_err());
             assert!(quick_unlock_path_reversible(&ro_file, Some(&f_sddl), Some(f_attrs)).is_ok());
-            assert_eq!(std::fs::read(&ro_file).ok().as_deref(), Some(b"secret-content".as_slice()));
+            assert_eq!(
+                std::fs::read(&ro_file).ok().as_deref(),
+                Some(b"secret-content".as_slice())
+            );
             if let Ok((_, restored_f_attrs)) = capture_sddl_and_attrs(&ro_file) {
                 assert_ne!(restored_f_attrs & FILE_ATTRIBUTE_READONLY, 0);
             }
