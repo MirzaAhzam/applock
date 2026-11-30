@@ -937,8 +937,16 @@ mod tests {
     fn match_locked_dir_by_title_matches_only_locked_directories() {
         let entries = vec![
             (r"C:\Users\alice\Desktop\AnyDesk".to_string(), true, true),
-            (r"C:\Users\alice\Desktop\UnlockedDir".to_string(), true, false),
-            (r"C:\Users\alice\Desktop\secret.txt".to_string(), false, true),
+            (
+                r"C:\Users\alice\Desktop\UnlockedDir".to_string(),
+                true,
+                false,
+            ),
+            (
+                r"C:\Users\alice\Desktop\secret.txt".to_string(),
+                false,
+                true,
+            ),
         ];
         assert_eq!(
             match_locked_dir_by_title(&entries, "anydesk"),
