@@ -240,6 +240,36 @@ pub enum Request {
         /// Target frozen process ID.
         target_pid: u32,
     },
+    /// List configured locked folders and files.
+    ListLockedPaths {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+    },
+    /// Lock a folder or file with Quick Lock (NTFS Deny + Hidden).
+    LockPath {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target file or directory path.
+        path: String,
+    },
+    /// Unlock a locked folder or file after verifying the master credential.
+    UnlockPath {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target file or directory path.
+        path: String,
+        /// Plaintext credential bytes (redacted in `Debug`).
+        secret: Vec<u8>,
+    },
+    /// Unlock (if locked) and remove a folder/file entry from the list.
+    RemoveLockedPath {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target file or directory path.
+        path: String,
+        /// Plaintext credential bytes (redacted in `Debug`).
+        secret: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -316,6 +346,27 @@ impl fmt::Debug for Request {
                 .field("nonce", nonce)
                 .field("target_pid", target_pid)
                 .finish(),
+            Self::ListLockedPaths { nonce } => f
+                .debug_struct("ListLockedPaths")
+                .field("nonce", nonce)
+                .finish(),
+            Self::LockPath { nonce, path } => f
+                .debug_struct("LockPath")
+                .field("nonce", nonce)
+                .field("path", path)
+                .finish(),
+            Self::UnlockPath { nonce, path, .. } => f
+                .debug_struct("UnlockPath")
+                .field("nonce", nonce)
+                .field("path", path)
+                .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::RemoveLockedPath { nonce, path, .. } => f
+                .debug_struct("RemoveLockedPath")
+                .field("nonce", nonce)
+                .field("path", path)
+                .field("secret", &"[REDACTED]")
+                .finish(),
         }
     }
 }
@@ -371,6 +422,13 @@ pub enum Response {
         nonce: [u8; 16],
         /// `true` if a credential is already configured (or tamper-locked).
         configured: bool,
+    },
+    /// Reply to `ListLockedPaths`.
+    LockedPaths {
+        /// Matching request nonce.
+        nonce: [u8; 16],
+        /// Tuples of `(path, is_dir, locked)`.
+        paths: Vec<(String, bool, bool)>,
     },
     /// Service-to-agent event when ETW freezes a newly launched locked app.
     LockEvent {
@@ -487,11 +545,48 @@ impl Request {
                 out.extend_from_slice(nonce);
                 out.extend_from_slice(&target_pid.to_le_bytes());
             }
+            other => other.encode_vault_body(&mut out)?,
         }
         if out.len() > MAX_MESSAGE_BYTES {
             return Err(IpcError::InvalidLength);
         }
         Ok(out)
+    }
+
+    fn encode_vault_body(&self, out: &mut Vec<u8>) -> Result<(), IpcError> {
+        match self {
+            Self::ListLockedPaths { nonce } => {
+                out.push(14);
+                out.extend_from_slice(nonce);
+            }
+            Self::LockPath { nonce, path } => {
+                out.push(15);
+                out.extend_from_slice(nonce);
+                write_bytes(out, path.as_bytes())?;
+            }
+            Self::UnlockPath {
+                nonce,
+                path,
+                secret,
+            } => {
+                out.push(16);
+                out.extend_from_slice(nonce);
+                write_bytes(out, path.as_bytes())?;
+                write_bytes(out, secret)?;
+            }
+            Self::RemoveLockedPath {
+                nonce,
+                path,
+                secret,
+            } => {
+                out.push(17);
+                out.extend_from_slice(nonce);
+                write_bytes(out, path.as_bytes())?;
+                write_bytes(out, secret)?;
+            }
+            _ => return Err(IpcError::MalformedPayload),
+        }
+        Ok(())
     }
 
     /// Decodes a `Request` from raw bytes with strict length, version, and trailing-byte checks.
@@ -594,8 +689,33 @@ impl Request {
                 let target_pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
                 Ok(Self::CancelLock { nonce, target_pid })
             }
+            14..=17 => decode_vault_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
+    }
+}
+
+fn decode_vault_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
+    match kind {
+        14 => {
+            if !rest.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::ListLockedPaths { nonce })
+        }
+        15 => {
+            let (raw, tail) = read_bytes(rest)?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let path = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::LockPath { nonce, path })
+        }
+        16 => decode_path_and_secret(nonce, rest, false),
+        17 => decode_path_and_secret(nonce, rest, true),
+        other => Err(IpcError::UnknownKind(other)),
     }
 }
 
@@ -663,6 +783,17 @@ impl Response {
                 out.push(108);
                 out.extend_from_slice(nonce);
                 out.push(u8::from(*configured));
+            }
+            Self::LockedPaths { nonce, paths } => {
+                out.push(110);
+                out.extend_from_slice(nonce);
+                let count = u16::try_from(paths.len()).map_err(|_| IpcError::InvalidLength)?;
+                out.extend_from_slice(&count.to_le_bytes());
+                for (path, is_dir, locked) in paths {
+                    write_bytes(&mut out, path.as_bytes())?;
+                    out.push(u8::from(*is_dir));
+                    out.push(u8::from(*locked));
+                }
             }
             Self::LockEvent { nonce, pid, app_id } => {
                 out.push(109);
@@ -763,6 +894,7 @@ impl Response {
                 })
             }
             109 => decode_lock_event(nonce, rest),
+            110 => decode_locked_paths(nonce, rest),
             255 => {
                 if rest.len() != 2 {
                     return Err(IpcError::MalformedPayload);
@@ -773,6 +905,59 @@ impl Response {
             other => Err(IpcError::UnknownKind(other)),
         }
     }
+}
+
+fn decode_path_and_secret(
+    nonce: [u8; 16],
+    rest: &[u8],
+    is_remove: bool,
+) -> Result<Request, IpcError> {
+    let (raw_path, after_path) = read_bytes(rest)?;
+    let (secret_slice, tail) = read_bytes(after_path)?;
+    if !tail.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    let path = std::str::from_utf8(raw_path)
+        .map_err(|_| IpcError::MalformedPayload)?
+        .to_string();
+    let secret = secret_slice.to_vec();
+    if is_remove {
+        Ok(Request::RemoveLockedPath {
+            nonce,
+            path,
+            secret,
+        })
+    } else {
+        Ok(Request::UnlockPath {
+            nonce,
+            path,
+            secret,
+        })
+    }
+}
+
+fn decode_locked_paths(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
+    if rest.len() < 2 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let count = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+    let mut cursor = &rest[2..];
+    let mut paths = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let (raw, next) = read_bytes(cursor)?;
+        if next.len() < 2 || next[0] > 1 || next[1] > 1 {
+            return Err(IpcError::MalformedPayload);
+        }
+        let path = std::str::from_utf8(raw)
+            .map_err(|_| IpcError::MalformedPayload)?
+            .to_string();
+        paths.push((path, next[0] == 1, next[1] == 1));
+        cursor = &next[2..];
+    }
+    if !cursor.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    Ok(Response::LockedPaths { nonce, paths })
 }
 
 fn decode_lock_event(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
@@ -1104,6 +1289,45 @@ mod tests {
             *last = 99;
         }
         assert_eq!(OverlayUpdate::decode(&bad), Err(IpcError::MalformedPayload));
+        Ok(())
+    }
+
+    #[test]
+    fn folder_lock_requests_and_response_roundtrip_and_redact_secrets() -> Result<(), IpcError> {
+        let nonce = [7_u8; 16];
+        let reqs = [
+            Request::ListLockedPaths { nonce },
+            Request::LockPath {
+                nonce,
+                path: r"C:\Users\Test\Secret".to_string(),
+            },
+            Request::UnlockPath {
+                nonce,
+                path: r"C:\Users\Test\Secret".to_string(),
+                secret: b"1234".to_vec(),
+            },
+            Request::RemoveLockedPath {
+                nonce,
+                path: r"C:\Users\Test\Secret\file.txt".to_string(),
+                secret: b"1234".to_vec(),
+            },
+        ];
+        for req in &reqs {
+            let dbg = format!("{req:?}");
+            assert!(!dbg.contains("1234"));
+            let enc = req.encode()?;
+            assert_eq!(&Request::decode(&enc)?, req);
+        }
+
+        let resp = Response::LockedPaths {
+            nonce,
+            paths: vec![
+                (r"C:\Users\Test\Secret".to_string(), true, true),
+                (r"C:\Users\Test\file.txt".to_string(), false, false),
+            ],
+        };
+        let enc_resp = resp.encode()?;
+        assert_eq!(Response::decode(&enc_resp)?, resp);
         Ok(())
     }
 }

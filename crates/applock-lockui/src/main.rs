@@ -17,6 +17,7 @@ use applock_i18n::{Language, LockStrings};
 use applock_ipc::{OverlayUpdate, Request, Response, WindowVisibility};
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
+use applock_sys::vault_acl::normalize_target_path;
 use applock_sys::window::{
     activate_centered_dialog, configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds,
 };
@@ -100,6 +101,7 @@ struct CliArgs {
     dark: bool,
     bounds: Option<WindowBounds>,
     overlay_pipe: Option<String>,
+    toggle_path: Option<String>,
 }
 
 impl Default for CliArgs {
@@ -111,6 +113,7 @@ impl Default for CliArgs {
             dark: true,
             bounds: None,
             overlay_pipe: None,
+            toggle_path: None,
         }
     }
 }
@@ -183,6 +186,13 @@ where
                     }
                 }
             }
+            "--toggle-path" => {
+                if let Some(val) = it.next() {
+                    if !val.trim().is_empty() {
+                        args.toggle_path = Some(val);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -206,40 +216,21 @@ enum VerifyOutcome {
     ServiceUnavailable,
 }
 
-fn verify_with_service(target_pid: u32, secret: &str) -> VerifyOutcome {
-    let mut nonce = [0_u8; 16];
-    if fill_random(&mut nonce).is_err() {
-        return VerifyOutcome::ServiceUnavailable;
-    }
+fn send_ipc_request(req: &Request) -> Option<Response> {
+    let bytes = req.encode().ok()?;
+    let client = PipeClient::connect(PIPE_NAME, 1000).ok()?;
+    client.write_frame(&bytes).ok()?;
+    let resp_bytes = client.read_frame().ok()?;
+    Response::decode(&resp_bytes).ok()
+}
 
-    let req = Request::VerifyCredential {
-        nonce,
-        target_pid,
-        secret: secret.as_bytes().to_vec(),
-    };
-    let Ok(bytes) = req.encode() else {
-        return VerifyOutcome::ServiceUnavailable;
-    };
-
-    let Ok(client) = PipeClient::connect(PIPE_NAME, 1000) else {
-        return VerifyOutcome::ServiceUnavailable;
-    };
-    if client.write_frame(&bytes).is_err() {
-        return VerifyOutcome::ServiceUnavailable;
-    }
-    let Ok(resp_bytes) = client.read_frame() else {
-        return VerifyOutcome::ServiceUnavailable;
-    };
-    let Ok(resp) = Response::decode(&resp_bytes) else {
-        return VerifyOutcome::ServiceUnavailable;
-    };
-
-    match resp {
-        Response::CredentialResult {
+fn verify_credential_outcome(req: &Request, expected_nonce: [u8; 16]) -> VerifyOutcome {
+    match send_ipc_request(req) {
+        Some(Response::CredentialResult {
             nonce: resp_nonce,
             allowed,
             lockout_remaining_secs,
-        } if resp_nonce == nonce => {
+        }) if resp_nonce == expected_nonce => {
             if allowed {
                 VerifyOutcome::Allowed
             } else {
@@ -252,6 +243,98 @@ fn verify_with_service(target_pid: u32, secret: &str) -> VerifyOutcome {
     }
 }
 
+fn verify_with_service(target_pid: u32, secret: &str) -> VerifyOutcome {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return VerifyOutcome::ServiceUnavailable;
+    }
+    let req = Request::VerifyCredential {
+        nonce,
+        target_pid,
+        secret: secret.as_bytes().to_vec(),
+    };
+    verify_credential_outcome(&req, nonce)
+}
+
+fn unlock_path_with_service(path: &str, secret: &str) -> VerifyOutcome {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return VerifyOutcome::ServiceUnavailable;
+    }
+    let req = Request::UnlockPath {
+        nonce,
+        path: path.to_string(),
+        secret: secret.as_bytes().to_vec(),
+    };
+    verify_credential_outcome(&req, nonce)
+}
+
+fn query_path_locked(path: &str) -> Option<bool> {
+    let mut nonce = [0_u8; 16];
+    fill_random(&mut nonce).ok()?;
+    match send_ipc_request(&Request::ListLockedPaths { nonce }) {
+        Some(Response::LockedPaths {
+            nonce: resp_nonce,
+            paths,
+        }) if resp_nonce == nonce => Some(
+            paths
+                .iter()
+                .any(|(p, _, locked)| *locked && p.eq_ignore_ascii_case(path)),
+        ),
+        _ => None,
+    }
+}
+
+fn lock_path_with_service(path: &str) -> bool {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return false;
+    }
+    matches!(
+        send_ipc_request(&Request::LockPath {
+            nonce,
+            path: path.to_string(),
+        }),
+        Some(Response::Ack {
+            nonce: resp_nonce,
+            ok: true,
+        }) if resp_nonce == nonce
+    )
+}
+
+fn path_display_name(normalized: &str) -> String {
+    std::path::Path::new(normalized)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(normalized)
+        .to_string()
+}
+
+fn run_toggle_path(args: &CliArgs, raw_path: &str) -> ExitCode {
+    let path = normalize_target_path(raw_path);
+    if path.is_empty() {
+        return ExitCode::FAILURE;
+    }
+    match query_path_locked(&path) {
+        Some(false) => {
+            if lock_path_with_service(&path) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some(true) => {
+            let mut prompt_args = args.clone();
+            prompt_args.app_name = path_display_name(&path);
+            run_lockui_with_verifier(&prompt_args, move |secret| {
+                unlock_path_with_service(&path, secret)
+            })
+        }
+        None => ExitCode::FAILURE,
+    }
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--version" || a == "-V") {
@@ -259,6 +342,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let args = parse_args(raw_args);
+    if let Some(raw_path) = args.toggle_path.as_deref() {
+        return run_toggle_path(&args, raw_path);
+    }
     run_lockui(&args)
 }
 
@@ -376,6 +462,14 @@ fn handle_verify_outcome(
 }
 
 fn run_lockui(args: &CliArgs) -> ExitCode {
+    let target_pid = args.pid;
+    run_lockui_with_verifier(args, move |secret| verify_with_service(target_pid, secret))
+}
+
+fn run_lockui_with_verifier<F>(args: &CliArgs, verifier: F) -> ExitCode
+where
+    F: Fn(&str) -> VerifyOutcome + Send + Sync + 'static,
+{
     let strings = LockStrings::load(args.lang);
 
     let Ok(window) = LockWindow::new() else {
@@ -398,13 +492,13 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
     let unlocked = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let failed_attempts = Arc::new(AtomicU8::new(0));
+    let verifier = Arc::new(verifier);
     let weak = window.as_weak();
     let unlocked_cb = Arc::clone(&unlocked);
     let cancelled_unlock = Arc::clone(&cancelled);
     let cancelled_cb = Arc::clone(&cancelled);
     let failed_attempts_cb = Arc::clone(&failed_attempts);
     let strings_cb = strings;
-    let target_pid = args.pid;
 
     window.on_unlock_submitted(move |secret| {
         let Some(w) = weak.upgrade() else {
@@ -426,9 +520,10 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
         let cancelled_bg = Arc::clone(&cancelled_unlock);
         let attempts_bg = Arc::clone(&failed_attempts_cb);
         let strings_bg = strings_cb.clone();
+        let verifier_bg = Arc::clone(&verifier);
 
         thread::spawn(move || {
-            let outcome = verify_with_service(target_pid, &secret_owned);
+            let outcome = verifier_bg(&secret_owned);
             let _ = slint::invoke_from_event_loop(move || {
                 handle_verify_outcome(
                     &weak_ui,
@@ -665,5 +760,23 @@ mod tests {
             assert!(!s.lockout_prefix.is_empty());
             assert!(!s.service_offline.is_empty());
         }
+    }
+
+    #[test]
+    fn toggle_path_arg_and_display_name_work() {
+        let parsed = parse_args([
+            "--toggle-path".to_string(),
+            r"C:\Users\alice\Documents\SecretFolder".to_string(),
+        ]);
+        assert_eq!(
+            parsed.toggle_path.as_deref(),
+            Some(r"C:\Users\alice\Documents\SecretFolder")
+        );
+        assert_eq!(
+            path_display_name(r"c:\users\alice\documents\secretfolder"),
+            "secretfolder"
+        );
+        let empty = parse_args(["--toggle-path".to_string(), "   ".to_string()]);
+        assert_eq!(empty.toggle_path, None);
     }
 }

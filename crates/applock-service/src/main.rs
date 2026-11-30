@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use applock_core::activity::{ActivityEntry, ActivityLog};
 use applock_core::auth::{hash_secret, verify_secret};
 use applock_core::config::{
-    append_tamper_event, load_with_marker, save_atomic, AppConfig, ConfigLoadOutcome,
+    append_tamper_event, load_with_marker, save_atomic, AppConfig, ConfigLoadOutcome, LockedPath,
 };
 use applock_core::rules::{uwp_package_prefix_from_path, LockMode, LockedApp, RuleEngine};
 use applock_ipc::{Request, Response};
@@ -26,6 +26,7 @@ use applock_sys::scm::{run_as_windows_service, ScmOutcome};
 use applock_sys::security::{
     clear_install_marker, has_install_marker, set_install_marker, verify_and_repair_dir_acl,
 };
+use applock_sys::vault_acl::{normalize_target_path, quick_lock_path, quick_unlock_path};
 
 struct ServiceState {
     config_path: PathBuf,
@@ -507,6 +508,134 @@ fn list_app_modes_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) ->
     Response::AppModes { nonce, apps }
 }
 
+fn list_locked_paths_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) -> Response {
+    let mut paths: Vec<(String, bool, bool)> = state
+        .lock()
+        .map(|g| {
+            g.config
+                .locked_paths
+                .iter()
+                .map(|p| (p.path.clone(), p.is_dir, p.locked))
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    Response::LockedPaths { nonce, paths }
+}
+
+fn handle_lock_path(state: &Arc<Mutex<ServiceState>>, raw_path: &str) -> bool {
+    let norm = normalize_target_path(raw_path);
+    let target = Path::new(&norm);
+    if !target.exists() {
+        return false;
+    }
+    let is_dir = target.is_dir();
+    if quick_lock_path(target).is_err() {
+        return false;
+    }
+    let Ok(mut guard) = state.lock() else {
+        let _ = quick_unlock_path(target);
+        return false;
+    };
+    if let Some(existing) = guard
+        .config
+        .locked_paths
+        .iter_mut()
+        .find(|p| p.path.eq_ignore_ascii_case(&norm))
+    {
+        existing.is_dir = is_dir;
+        existing.locked = true;
+    } else {
+        guard.config.locked_paths.push(LockedPath {
+            path: norm.clone(),
+            is_dir,
+            locked: true,
+        });
+    }
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    if save_atomic(&path_clone, &cfg_clone).is_err() {
+        return false;
+    }
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now_unix_secs(),
+        kind: "folder_lock".to_string(),
+        target: norm,
+        result: "locked".to_string(),
+    });
+    true
+}
+
+fn handle_unlock_path(
+    state: &Arc<Mutex<ServiceState>>,
+    raw_path: &str,
+    secret: &[u8],
+) -> (bool, u64) {
+    let (allowed, lockout_secs) = verify_and_update(state, secret, None);
+    if !allowed {
+        return (false, lockout_secs);
+    }
+    let norm = normalize_target_path(raw_path);
+    let target = Path::new(&norm);
+    if quick_unlock_path(target).is_err() {
+        return (false, 0);
+    }
+    let Ok(mut guard) = state.lock() else {
+        return (false, 0);
+    };
+    if let Some(existing) = guard
+        .config
+        .locked_paths
+        .iter_mut()
+        .find(|p| p.path.eq_ignore_ascii_case(&norm))
+    {
+        existing.locked = false;
+    }
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    let ok = save_atomic(&path_clone, &cfg_clone).is_ok();
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now_unix_secs(),
+        kind: "folder_unlock".to_string(),
+        target: norm,
+        result: if ok { "unlocked" } else { "error" }.to_string(),
+    });
+    (ok, 0)
+}
+
+fn handle_remove_locked_path(
+    state: &Arc<Mutex<ServiceState>>,
+    raw_path: &str,
+    secret: &[u8],
+) -> (bool, u64) {
+    let (allowed, lockout_secs) = verify_and_update(state, secret, None);
+    if !allowed {
+        return (false, lockout_secs);
+    }
+    let norm = normalize_target_path(raw_path);
+    let target = Path::new(&norm);
+    if target.exists() {
+        let _ = quick_unlock_path(target);
+    }
+    let Ok(mut guard) = state.lock() else {
+        return (false, 0);
+    };
+    guard
+        .config
+        .locked_paths
+        .retain(|p| !p.path.eq_ignore_ascii_case(&norm));
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    let ok = save_atomic(&path_clone, &cfg_clone).is_ok();
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now_unix_secs(),
+        kind: "folder_remove".to_string(),
+        target: norm,
+        result: if ok { "removed" } else { "error" }.to_string(),
+    });
+    (ok, 0)
+}
+
 fn handle_setup_initial_credential(state: &Arc<Mutex<ServiceState>>, secret: &[u8]) -> bool {
     if secret.len() < 4 {
         return false;
@@ -623,7 +752,52 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             nonce,
             ok: handle_cancel_lock(state, target_pid),
         },
+        Ok(
+            req @ (Request::ListLockedPaths { .. }
+            | Request::LockPath { .. }
+            | Request::UnlockPath { .. }
+            | Request::RemoveLockedPath { .. }),
+        ) => handle_vault_request(state, req),
         Err(_) => Response::Error {
+            nonce: [0_u8; 16],
+            code: 400,
+        },
+    }
+}
+
+fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Response {
+    match req {
+        Request::ListLockedPaths { nonce } => list_locked_paths_response(state, nonce),
+        Request::LockPath { nonce, path } => Response::Ack {
+            nonce,
+            ok: handle_lock_path(state, &path),
+        },
+        Request::UnlockPath {
+            nonce,
+            path,
+            secret,
+        } => {
+            let (allowed, lockout_remaining_secs) = handle_unlock_path(state, &path, &secret);
+            Response::CredentialResult {
+                nonce,
+                allowed,
+                lockout_remaining_secs,
+            }
+        }
+        Request::RemoveLockedPath {
+            nonce,
+            path,
+            secret,
+        } => {
+            let (allowed, lockout_remaining_secs) =
+                handle_remove_locked_path(state, &path, &secret);
+            Response::CredentialResult {
+                nonce,
+                allowed,
+                lockout_remaining_secs,
+            }
+        }
+        _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
         },
