@@ -651,7 +651,7 @@ fn handle_lock_path(state: &Arc<Mutex<ServiceState>>, raw_path: &str) -> bool {
         find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id)
     {
         let existing = &mut guard.config.locked_paths[idx];
-        existing.path = norm.clone();
+        existing.path.clone_from(&norm);
         existing.is_dir = is_dir;
         existing.locked = true;
         existing.volume_serial = volume_serial;
