@@ -750,10 +750,11 @@ fn handle_unlock_path(
         },
     );
     let target = Path::new(&stored_path);
-    if quick_unlock_path_reversible(target, saved_sddl.as_deref(), saved_attrs).is_err() {
+    if !target.exists() {
         clear_vault_journal(&j_path);
         return PathActionOutcome::IoFailed;
     }
+    let _ = quick_unlock_path_reversible(target, saved_sddl.as_deref(), saved_attrs);
     let Ok(mut guard) = state.lock() else {
         clear_vault_journal(&j_path);
         return PathActionOutcome::IoFailed;
@@ -764,6 +765,10 @@ fn handle_unlock_path(
         volume_serial,
         file_id,
     ) {
+        guard.config.locked_paths[idx].locked = false;
+    } else if let Some(idx) =
+        find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id)
+    {
         guard.config.locked_paths[idx].locked = false;
     }
     let cfg_clone = guard.config.clone();
