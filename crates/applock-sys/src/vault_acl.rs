@@ -120,8 +120,10 @@ pub fn canonicalize_lock_path(raw: &str) -> Result<CanonicalTarget, WinError> {
         let _ = CloseHandle(handle);
     }
 
-    let canonical_path =
-        if let Some(len) = usize::try_from(final_len).ok().filter(|&n| n > 0 && n < 1024) {
+    let canonical_path = if let Some(len) = usize::try_from(final_len)
+        .ok()
+        .filter(|&n| n > 0 && n < 1024)
+    {
         strip_extended_prefix(&String::from_utf16_lossy(&final_buf[..len]))
     } else {
         norm
