@@ -1216,10 +1216,7 @@ mod tests {
                 secret: b"1111".to_vec(),
             },
         );
-        assert!(matches!(
-            resp,
-            Some(Response::Error { code: 500, .. })
-        ));
+        assert!(matches!(resp, Some(Response::Error { code: 500, .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
