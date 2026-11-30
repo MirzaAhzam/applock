@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.0](https://github.com/MirzaAhzam/applock/compare/v0.3.3...v0.4.0) (2026-11-30)
+
+
+### Features
+
+* **agent:** re-lock background tray windows and mask locked notifications ([#39](https://github.com/MirzaAhzam/applock/issues/39)) ([bc16f5e](https://github.com/MirzaAhzam/applock/commit/bc16f5e802c8cb9ea5a8d37a8627e60c393bb80c))
+* **lockui:** redesign lock popup with dark navy and orange theme ([#36](https://github.com/MirzaAhzam/applock/issues/36)) ([18e0c3a](https://github.com/MirzaAhzam/applock/commit/18e0c3a6de0f566e2bfe1d6f5e8d611298f460bb))
+* **manager:** discover all PC/UWP/system apps, lock UWP packages, and eliminate search lag ([#37](https://github.com/MirzaAhzam/applock/issues/37)) ([c53992f](https://github.com/MirzaAhzam/applock/commit/c53992f935847ecf77828e0cec2f222295611554))
+* **vault:** add folder and file quick lock ([#41](https://github.com/MirzaAhzam/applock/issues/41)) ([7e4a760](https://github.com/MirzaAhzam/applock/commit/7e4a7602ac6ca00fe29d0e8737d246d61fac3140))
+
+
+### Bug Fixes
+
+* **agent:** fix WhatsApp relock, stop message auto-popup, and fix Manager tab glitch ([#40](https://github.com/MirzaAhzam/applock/issues/40)) ([1eb5855](https://github.com/MirzaAhzam/applock/commit/1eb58558bfeffbd3d4b658df1fedfb079d6c7872))
+* **lockui:** enforce fixed DPI-scaled dialog size and monitor centering ([#34](https://github.com/MirzaAhzam/applock/issues/34)) ([f27c3e9](https://github.com/MirzaAhzam/applock/commit/f27c3e914a00c24af4860ec2c7aa8e7e598ed5a9))
+* **manager:** expand ListView height and clean @{ms-resource} UWP names ([#38](https://github.com/MirzaAhzam/applock/issues/38)) ([2157aca](https://github.com/MirzaAhzam/applock/commit/2157acac0549adbf054c41178ca5b28c603d9189))
+* **sys:** allow WRITE_DAC in SDDL_QUICK_LOCK so unlock never fails ([#43](https://github.com/MirzaAhzam/applock/issues/43)) ([ac1feab](https://github.com/MirzaAhzam/applock/commit/ac1feab00c7595d9ebdd4d4c574b3c1564a6ffec))
+* **vault,manager:** intercept folder permission dialogs and fix manager UI ([#42](https://github.com/MirzaAhzam/applock/issues/42)) ([94ac3c4](https://github.com/MirzaAhzam/applock/commit/94ac3c4dd672a78d6bfb585b179913623c001816))
+* **vault:** verify file and folder unlock with the single credential ([#44](https://github.com/MirzaAhzam/applock/issues/44)) ([b4915a7](https://github.com/MirzaAhzam/applock/commit/b4915a780ef11964d11c68d684e2a0ec3b8d7e54))
+
 ## [0.3.3](https://github.com/MirzaAhzam/applock/compare/v0.3.2...v0.3.3) (2026-11-28)
 
 
