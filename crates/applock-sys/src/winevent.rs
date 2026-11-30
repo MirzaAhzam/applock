@@ -12,8 +12,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumChildWindows, GetAncestor, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostQuitMessage,
     TranslateMessage, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE,
-    MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE, MSG, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
 };
 
 use crate::window::{get_window_bounds, WindowBounds};
@@ -87,6 +88,7 @@ where
 
     let event_ranges = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_DIALOGSTART),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
         (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         (EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE),
@@ -186,7 +188,7 @@ unsafe extern "system" fn win_event_proc(
     }
 
     let kind = match event {
-        EVENT_SYSTEM_FOREGROUND => WindowEventKind::Foreground,
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DIALOGSTART => WindowEventKind::Foreground,
         EVENT_OBJECT_SHOW => {
             // Only treat SHOW as an app-open event if it is a visible, non-tool,
             // foreground root window (prevents background message/helper popups).

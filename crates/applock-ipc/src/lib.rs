@@ -270,6 +270,13 @@ pub enum Request {
         /// Plaintext credential bytes (redacted in `Debug`).
         secret: Vec<u8>,
     },
+    /// Emergency action: unlock all currently locked folder/file entries.
+    UnlockAllPaths {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Plaintext credential bytes (redacted in `Debug`).
+        secret: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -365,6 +372,11 @@ impl fmt::Debug for Request {
                 .debug_struct("RemoveLockedPath")
                 .field("nonce", nonce)
                 .field("path", path)
+                .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::UnlockAllPaths { nonce, .. } => f
+                .debug_struct("UnlockAllPaths")
+                .field("nonce", nonce)
                 .field("secret", &"[REDACTED]")
                 .finish(),
         }
@@ -584,6 +596,11 @@ impl Request {
                 write_bytes(out, path.as_bytes())?;
                 write_bytes(out, secret)?;
             }
+            Self::UnlockAllPaths { nonce, secret } => {
+                out.push(18);
+                out.extend_from_slice(nonce);
+                write_bytes(out, secret)?;
+            }
             _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
@@ -689,7 +706,7 @@ impl Request {
                 let target_pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
                 Ok(Self::CancelLock { nonce, target_pid })
             }
-            14..=17 => decode_vault_request(kind, nonce, rest),
+            14..=18 => decode_vault_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -715,6 +732,16 @@ fn decode_vault_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Reques
         }
         16 => decode_path_and_secret(nonce, rest, false),
         17 => decode_path_and_secret(nonce, rest, true),
+        18 => {
+            let (secret_slice, tail) = read_bytes(rest)?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::UnlockAllPaths {
+                nonce,
+                secret: secret_slice.to_vec(),
+            })
+        }
         other => Err(IpcError::UnknownKind(other)),
     }
 }

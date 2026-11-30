@@ -103,6 +103,7 @@ export component ManagerWindow inherits Window {
     in property <string> file-badge-label: "File";
     in property <string> lock-action-label: "Lock";
     in property <string> remove-action-label: "Remove";
+    in property <string> unlock-all-folders-label: "Unlock all";
     in property <string> folder-pin-prompt: "Enter PIN or password to unlock or remove";
     in-out property <string> folder-pin-input: "";
     in-out property <string> folder-status: "";
@@ -127,6 +128,7 @@ export component ManagerWindow inherits Window {
     callback add-file-clicked();
     callback toggle-folder-lock(string, bool, string);
     callback remove-folder-clicked(string, string);
+    callback unlock-all-folders-clicked(string);
 
     title: root.window-title;
     min-width: 680px;
@@ -1261,6 +1263,42 @@ export component ManagerWindow inherits Window {
 
                         Text {
                             text: root.add-file-label;
+                            color: Tokens.text;
+                            font-size: Tokens.font-caption;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 92px;
+                        height: 36px;
+                        background: unlock-all-touch.pressed ? Tokens.border : Tokens.surface;
+                        border-radius: Tokens.radius-control;
+                        border-width: unlock-all-focus.has-focus ? Tokens.focus-ring : 1px;
+                        border-color: unlock-all-focus.has-focus ? Tokens.accent : Tokens.border;
+                        accessible-role: button;
+                        accessible-label: root.unlock-all-folders-label;
+
+                        unlock-all-focus := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " ") {
+                                    root.unlock-all-folders-clicked(root.folder-pin-input);
+                                    accept
+                                }
+                                reject
+                            }
+                        }
+
+                        unlock-all-touch := TouchArea {
+                            clicked => {
+                                root.unlock-all-folders-clicked(root.folder-pin-input);
+                            }
+                        }
+
+                        Text {
+                            text: root.unlock-all-folders-label;
                             color: Tokens.text;
                             font-size: Tokens.font-caption;
                             font-weight: 600;
