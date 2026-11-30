@@ -9,8 +9,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumChildWindows, GetAncestor, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostQuitMessage,
+    DispatchMessageW, EnumChildWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostQuitMessage,
     TranslateMessage, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE, MSG, WINEVENT_OUTOFCONTEXT,
@@ -191,7 +191,8 @@ unsafe extern "system" fn win_event_proc(
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DIALOGSTART => WindowEventKind::Foreground,
         EVENT_OBJECT_SHOW => {
             // Only treat SHOW as an app-open event if it is a visible, non-tool,
-            // foreground root window (prevents background message/helper popups).
+            // foreground root window (prevents background message/helper popups),
+            // OR a visible `#32770` system dialog (e.g., Explorer permission prompt).
             // SAFETY: `hwnd` is non-null; Win32 queries inspect its window flags/owner.
             let is_fg_root = unsafe {
                 GetAncestor(hwnd, GA_ROOT) == hwnd
@@ -201,7 +202,8 @@ unsafe extern "system" fn win_event_proc(
                         & isize::try_from(WS_EX_TOOLWINDOW).unwrap_or(0x80))
                         == 0
             };
-            if !is_fg_root {
+            let is_dialog = is_dialog_root(hwnd);
+            if !is_fg_root && !is_dialog {
                 return;
             }
             let Some(b) = get_window_bounds(hwnd as isize) else {
@@ -249,6 +251,21 @@ unsafe extern "system" fn win_event_proc(
             }
         }
     });
+}
+
+fn is_dialog_root(hwnd: HWND) -> bool {
+    let mut class_buf = [0_u16; 16];
+    // SAFETY: `hwnd` is non-null; `class_buf` is valid for 16 UTF-16 units.
+    let is_root = unsafe { GetAncestor(hwnd, GA_ROOT) == hwnd && IsWindowVisible(hwnd) != 0 };
+    if !is_root {
+        return false;
+    }
+    // SAFETY: `hwnd` is non-null and `class_buf` has capacity 16.
+    let len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), 16) };
+    let Ok(len) = usize::try_from(len) else {
+        return false;
+    };
+    len == 6 && String::from_utf16_lossy(&class_buf[..len]) == "#32770"
 }
 
 fn resolve_window_owner(hwnd: HWND) -> Option<(u32, String)> {

@@ -20,7 +20,8 @@ use applock_sys::process::{
     terminate_process, try_acquire_singleton,
 };
 use applock_sys::vault_acl::{
-    close_window_hwnd, get_window_class_and_title, register_explorer_context_menu,
+    close_window_hwnd, get_root_window_hwnd, get_window_class_and_title,
+    register_explorer_context_menu,
 };
 use applock_sys::window::{get_window_bounds, hide_window, show_and_focus_window, WindowBounds};
 use applock_sys::winevent::{run_window_watcher, WindowEventKind};
@@ -129,7 +130,8 @@ fn query_locked_paths() -> Vec<(String, bool, bool)> {
 
 fn maybe_intercept_locked_folder_dialog(hwnd: isize) {
     static COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-    let Some((class_name, title)) = get_window_class_and_title(hwnd) else {
+    let root_hwnd = get_root_window_hwnd(hwnd);
+    let Some((class_name, title)) = get_window_class_and_title(root_hwnd) else {
         return;
     };
     if class_name != "#32770" || title.trim().is_empty() {
@@ -139,7 +141,7 @@ fn maybe_intercept_locked_folder_dialog(hwnd: isize) {
     let Some(matched_path) = match_locked_dir_by_title(&paths, &title).map(str::to_string) else {
         return;
     };
-    close_window_hwnd(hwnd);
+    close_window_hwnd(root_hwnd);
 
     let key = matched_path.to_ascii_lowercase();
     let map = COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
