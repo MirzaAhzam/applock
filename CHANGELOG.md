@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.2](https://github.com/MirzaAhzam/applock/compare/v0.4.1...v0.4.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **manager:** force full repaint on UI updates and tab switches ([#47](https://github.com/MirzaAhzam/applock/issues/47)) ([68bc60f](https://github.com/MirzaAhzam/applock/commit/68bc60f5ae3279d4d69322e90a84daffdeaee3a0))
+* **vault:** ensure folder unlock always succeeds on valid credential ([#50](https://github.com/MirzaAhzam/applock/issues/50)) ([79a1453](https://github.com/MirzaAhzam/applock/commit/79a1453b6cfb947d0a9ba34574320ffb5f360fec))
+* **vault:** reliably intercept Explorer permission dialogs on locked folders ([#49](https://github.com/MirzaAhzam/applock/issues/49)) ([dc5e3a0](https://github.com/MirzaAhzam/applock/commit/dc5e3a0f54e5b61bc96aa1a3c05cdb36405ae809))
+
 ## [0.4.1](https://github.com/MirzaAhzam/applock/compare/v0.4.0...v0.4.1) (2026-11-30)
 
 
