@@ -59,6 +59,8 @@ pub struct LockStrings {
     pub seconds_suffix: String,
     /// Error shown when the service pipe is unavailable.
     pub service_offline: String,
+    /// Error shown when credential verified but filesystem unlock failed.
+    pub unlock_io_failed: String,
 }
 
 impl LockStrings {
@@ -96,6 +98,10 @@ impl LockStrings {
             lockout_prefix: get("lockout_prefix", "Too many attempts. Try again in"),
             seconds_suffix: get("seconds_suffix", "s."),
             service_offline: get("service_offline", "AppLock service is not running."),
+            unlock_io_failed: get(
+                "unlock_io_failed",
+                "Credential verified, but the item could not be unlocked.",
+            ),
         }
     }
 }

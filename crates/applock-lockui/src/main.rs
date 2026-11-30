@@ -227,6 +227,7 @@ where
 enum VerifyOutcome {
     Allowed,
     Denied { lockout_remaining_secs: u64 },
+    UnlockIoFailed,
     ServiceUnavailable,
 }
 
@@ -253,6 +254,9 @@ fn verify_credential_outcome(req: &Request, expected_nonce: [u8; 16]) -> VerifyO
                 }
             }
         }
+        Some(Response::Error {
+            nonce: resp_nonce, ..
+        }) if resp_nonce == expected_nonce => VerifyOutcome::UnlockIoFailed,
         _ => VerifyOutcome::ServiceUnavailable,
     }
 }
@@ -499,6 +503,11 @@ fn handle_verify_outcome(
             w.set_is_locked_out(false);
             w.set_shake_toggle(!w.get_shake_toggle());
             w.set_error_text(format_attempts_left(remaining, strings_bg).into());
+        }
+        VerifyOutcome::UnlockIoFailed => {
+            w.set_is_locked_out(false);
+            w.set_shake_toggle(!w.get_shake_toggle());
+            w.set_error_text(strings_bg.unlock_io_failed.clone().into());
         }
         VerifyOutcome::ServiceUnavailable => {
             w.set_is_locked_out(false);
