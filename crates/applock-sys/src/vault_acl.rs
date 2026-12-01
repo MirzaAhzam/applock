@@ -1152,17 +1152,21 @@ mod tests {
         };
 
         let user = "applk_ci";
-        let pass = "AppLock!Repro#2026";
+        let pass = "AppLock!Repro#2026_StrongPw1";
         let _guard = TempLocalUserGuard(user);
         let add_out = std::process::Command::new("net")
-            .args(["user", user, pass, "/add"])
+            .args(["user", user, pass, "/add", "/Y"])
             .output();
+        assert!(add_out.is_ok(), "failed to spawn net user");
         let Ok(out) = add_out else {
             return;
         };
-        if !out.status.success() {
-            return;
-        }
+        assert!(
+            out.status.success(),
+            "net user add failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         let pub_dir = Path::new(r"C:\Users\Public\applock_step1_user_test");
         let _ = std::fs::remove_dir_all(pub_dir);
@@ -1183,7 +1187,9 @@ mod tests {
             )
         };
         if logon_ok == 0 || tok.is_null() {
+            let err = unsafe { GetLastError() };
             let _ = std::fs::remove_dir_all(pub_dir);
+            assert!(logon_ok != 0, "LogonUserW failed with Win32 code {err}");
             return;
         }
 
