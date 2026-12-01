@@ -559,7 +559,7 @@ fn classify_vault_error(err: &VaultAclError) -> (u32, &'static str) {
         VaultErrorKind::SharingViolation => "sharing_violation",
         VaultErrorKind::AccessOrOwnerDenied => "access_denied",
         VaultErrorKind::VerificationFailed => "verify_failed",
-        VaultErrorKind::PrivilegeUnavailable | VaultErrorKind::OtherIo => "io_error",
+        VaultErrorKind::IoError => "io_error",
     };
     (err.code, tag)
 }
@@ -692,7 +692,7 @@ fn record_vault_activity(
     target: String,
     result: String,
 ) {
-    if let Ok(mut guard) = state.lock() {
+    if let Ok(guard) = state.lock() {
         guard.activity.append(&ActivityEntry {
             timestamp_unix_secs: now_unix_secs(),
             kind: kind.to_string(),
@@ -1079,7 +1079,7 @@ fn repair_single_entry(lp: &mut LockedPath) -> Result<bool, VaultAclError> {
         }
         return Ok(true);
     }
-    if has_applock_deny_ace(target) || access_check_standard_user(target) == Ok(false) {
+    if has_applock_deny_ace(target) || matches!(access_check_standard_user(target), Ok(false)) {
         let clean = clean_saved_sddl(lp.original_sddl.as_deref());
         quick_unlock_path_verified(
             target,
@@ -2057,7 +2057,7 @@ mod tests {
 
         // Reset lockout directly in test state and verify UnlockPath + RepairLockedPaths with 1111.
         if let Ok(mut guard) = state.lock() {
-            guard.config.lockout = applock_core::config::LockoutState::default();
+            guard.config.lockout = applock_core::lockout::LockoutState::default();
         }
         assert!(matches!(
             send_test_req(
