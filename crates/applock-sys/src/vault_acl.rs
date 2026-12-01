@@ -1312,26 +1312,33 @@ unsafe fn set_handle_dacl(object_wide: &[u16], flags: u32, dacl: *mut ACL) -> Op
 }
 
 unsafe fn write_dacl_to_object(object_wide: &[u16], flags: u32, dacl: *mut ACL) -> u32 {
-    // Try `SetNamedSecurityInfoW` first so NTFS propagates `OICI` inheritance and matches
-    // the parent directory's `SE_DACL_AUTO_INHERITED` state.
+    let protected_flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    if (flags & UNPROTECTED_DACL_SECURITY_INFORMATION) == 0 {
+        // Locking / protected DACL: apply atomically on the object handle first so large trees
+        // and read-only or open children never cause partial mid-walk ACL state.
+        // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
+        if let Some(st) = unsafe { set_handle_dacl(object_wide, flags, dacl) } {
+            if st == ERROR_SUCCESS {
+                return st;
+            }
+        }
+        // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
+        return unsafe { set_named_dacl(object_wide, flags, dacl) };
+    }
+
+    // Unlocking / unprotecting: try `SetNamedSecurityInfoW` first so `SE_DACL_AUTO_INHERITED`
+    // (`D:` vs `D:AI`) matches the parent directory cleanly.
     // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
     let named_st = unsafe { set_named_dacl(object_wide, flags, dacl) };
     if named_st == ERROR_SUCCESS {
         return named_st;
     }
 
-    // Fallback for explicit Deny ACEs: clear the Deny via backup handle without triggering
-    // `SetSecurityInfo`'s unconditional `SE_DACL_AUTO_INHERITED`, then unprotect via
-    // `SetNamedSecurityInfoW` so inheritance bits (`D:` vs `D:AI`) stay exact.
-    let protected_flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-    let first_flags = if (flags & UNPROTECTED_DACL_SECURITY_INFORMATION) != 0 {
-        protected_flags
-    } else {
-        flags
-    };
+    // Fallback: strip Deny ACEs via backup handle without setting `SE_DACL_AUTO_INHERITED`,
+    // then run `SetNamedSecurityInfoW` to restore exact parent-synced inheritance bits.
     // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
-    if let Some(st) = unsafe { set_handle_dacl(object_wide, first_flags, dacl) } {
-        if st == ERROR_SUCCESS && first_flags != flags {
+    if let Some(st) = unsafe { set_handle_dacl(object_wide, protected_flags, dacl) } {
+        if st == ERROR_SUCCESS {
             // SAFETY: Deny ACEs are removed; restore exact unprotected inheritance state.
             let sync_st = unsafe { set_named_dacl(object_wide, flags, dacl) };
             if sync_st == ERROR_SUCCESS {
@@ -1341,9 +1348,6 @@ unsafe fn write_dacl_to_object(object_wide: &[u16], flags: u32, dacl: *mut ACL) 
             if let Some(final_st) = unsafe { set_handle_dacl(object_wide, flags, dacl) } {
                 return final_st;
             }
-        }
-        if st == ERROR_SUCCESS {
-            return st;
         }
     }
     named_st
