@@ -1,13 +1,16 @@
 //! NTFS Quick Lock (ACL deny + Hidden/System attributes), native file/folder pickers,
 //! and Explorer right-click shell verb registration (`FR-VAULT-01`, `FR-VAULT-02`).
 
+use std::fmt;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
-    ERROR_SUCCESS, HLOCAL, HWND, INVALID_HANDLE_VALUE, MAX_PATH,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, HANDLE, HLOCAL, HWND,
+    INVALID_HANDLE_VALUE, LUID, MAX_PATH,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -15,20 +18,29 @@ use windows_sys::Win32::Security::Authorization::{
     SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    AccessCheck, AdjustTokenPrivileges, CreateRestrictedToken, CreateWellKnownSid, DuplicateToken,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, LookupPrivilegeValueW, MapGenericMask,
+    SecurityImpersonation, WinBuiltinAdministratorsSid, ACL, DACL_SECURITY_INFORMATION,
+    DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    GetVolumeInformationW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -46,11 +58,75 @@ use crate::{to_wide_null, WinError};
 /// SDDL string revision (`SDDL_REVISION_1`).
 const SDDL_REVISION_1: u32 = 1;
 
-/// Blocks Read/Write/Execute/Delete for interactive users (`BU`, `AU`) while keeping `SYSTEM` (`SY`)
-/// full control and leaving `WRITE_DAC` undenied so `quick_unlock_path` can always restore the DACL.
-const SDDL_QUICK_LOCK: &str = "D:P(D;OICI;GRGWGXSD;;;BU)(D;OICI;GRGWGXSD;;;AU)(A;OICI;FA;;;SY)";
+/// Blocks interactive local users (`BU`, `IU`) while keeping `SYSTEM` (`SY`) full control
+/// without matching `SYSTEM` via `Authenticated Users` (`AU`).
+const SDDL_QUICK_LOCK_DIR: &str = "D:P(D;OICI;GRGWGXSD;;;BU)(D;OICI;GRGWGXSD;;;IU)(A;OICI;FA;;;SY)";
+const SDDL_QUICK_LOCK_FILE: &str = "D:P(D;;GRGWGXSD;;;BU)(D;;GRGWGXSD;;;IU)(A;;FA;;;SY)";
 /// Restores normal inherited access for `SYSTEM`, `Administrators`, and `Authenticated Users`.
 const SDDL_QUICK_UNLOCK: &str = "D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)";
+
+/// High-level reason why a Quick Lock or Unlock operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultErrorKind {
+    /// Path is a protected Windows, `AppLock`, or system root directory/file.
+    ProtectedSystemPath,
+    /// Target file or folder does not exist.
+    PathNotFound,
+    /// Drive filesystem does not support NTFS DACLs (e.g., FAT32 or exFAT).
+    NonNtfsFilesystem,
+    /// Blocked by Windows Defender Controlled Folder Access or policy.
+    ControlledFolderAccess,
+    /// Another process holds an exclusive handle on an item inside the target.
+    SharingViolation,
+    /// Permission or ownership error prevented modifying or restoring the ACL.
+    AccessOrOwnerDenied,
+    /// Post-lock or post-unlock `AccessCheck` failed; lock changes were rolled back.
+    VerificationFailed,
+    /// Other Windows I/O error.
+    IoError,
+}
+
+/// Typed Quick Lock / Unlock failure carrying both a user-facing category and Win32 code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultAclError {
+    /// Classified failure category.
+    pub kind: VaultErrorKind,
+    /// Raw Win32 error code (or synthesized status code).
+    pub code: u32,
+    /// Short operation context.
+    pub context: &'static str,
+}
+
+impl fmt::Display for VaultAclError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (kind={:?}, code=0x{:08X})",
+            self.context, self.kind, self.code
+        )
+    }
+}
+
+impl std::error::Error for VaultAclError {}
+
+/// Captured original security metadata stored before Quick Lock modifies an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedSecuritySnapshot {
+    /// Canonical filesystem path without `\\?\` prefix.
+    pub canonical_path: String,
+    /// Volume serial number from `GetFileInformationByHandle`.
+    pub volume_serial: u32,
+    /// 64-bit NTFS file index.
+    pub file_id: u64,
+    /// Whether the target is a directory.
+    pub is_dir: bool,
+    /// Original DACL SDDL string (`None` if missing or non-NTFS or previously corrupted).
+    pub original_sddl: Option<String>,
+    /// Original Owner SDDL string (`O:<SID>`), when captured.
+    pub original_owner: Option<String>,
+    /// Original Win32 file attributes.
+    pub original_attrs: u32,
+}
 
 /// Canonicalized file/folder identity including volume serial and NTFS file index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,12 +151,164 @@ fn strip_extended_prefix(raw: &str) -> String {
     }
 }
 
+fn to_win32_path_wide(path: &Path) -> Vec<u16> {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let trimmed = raw.trim();
+    let needs_ext = trimmed.len() >= 240 || trimmed.ends_with('.') || trimmed.ends_with(' ');
+    if !needs_ext || trimmed.starts_with(r"\\?\") {
+        return to_wide_null(trimmed);
+    }
+    if let Some(unc) = trimmed.strip_prefix(r"\\") {
+        to_wide_null(&format!(r"\\?\UNC\{unc}"))
+    } else if trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':' {
+        to_wide_null(&format!(r"\\?\{trimmed}"))
+    } else {
+        to_wide_null(trimmed)
+    }
+}
+
+/// Enables `SeBackupPrivilege`, `SeRestorePrivilege`, `SeTakeOwnershipPrivilege`, and
+/// `SeSecurityPrivilege` on the current process token so `applock-service` can inspect and
+/// restore locked items even when user DACLs or missing `SYSTEM` ACEs would otherwise block it.
+pub fn enable_vault_privileges() {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` is closed before returning.
+    let opened = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &raw mut token,
+        )
+    };
+    if opened == 0 || token.is_null() {
+        return;
+    }
+    let priv_names = [
+        "SeBackupPrivilege",
+        "SeRestorePrivilege",
+        "SeTakeOwnershipPrivilege",
+        "SeSecurityPrivilege",
+    ];
+    for name in priv_names {
+        let name_w = to_wide_null(name);
+        let mut luid: LUID = unsafe { zeroed() };
+        // SAFETY: `name_w` is null-terminated and `luid` is initialized stack storage.
+        if unsafe { LookupPrivilegeValueW(ptr::null(), name_w.as_ptr(), &raw mut luid) } != 0 {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // SAFETY: `token` is opened with `TOKEN_ADJUST_PRIVILEGES`; `tp` holds 1 entry.
+            unsafe {
+                let _ = AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &raw const tp,
+                    u32::try_from(size_of::<TOKEN_PRIVILEGES>()).unwrap_or(0),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+            }
+        }
+    }
+    // SAFETY: `token` is a valid handle owned by this function.
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+}
+
+/// Checks whether `path` exists using service backup privileges and `\\?\` long-path support.
+#[must_use]
+pub fn path_exists_privileged(path: &Path) -> bool {
+    enable_vault_privileges();
+    let path_w = to_win32_path_wide(path);
+    // SAFETY: `path_w` is null-terminated; `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`
+    // opens files, dirs, and junctions without requiring data read/write access.
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+        // SAFETY: `handle` is valid.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return true;
+    }
+    // SAFETY: `path_w` is null-terminated.
+    unsafe { GetFileAttributesW(path_w.as_ptr()) != INVALID_FILE_ATTRIBUTES }
+}
+
+/// Returns `true` if `sddl` contains an `AppLock` explicit Deny ACE (`BU`, `AU`, or `IU`).
+#[must_use]
+pub fn is_applock_deny_sddl(sddl: &str) -> bool {
+    let upper = sddl.to_ascii_uppercase();
+    upper.contains("(D;")
+        && (upper.contains(";;;BU)") || upper.contains(";;;AU)") || upper.contains(";;;IU)"))
+}
+
+/// Returns `true` if `path` currently carries an `AppLock` Deny ACE on disk.
+#[must_use]
+pub fn has_applock_deny_ace(path: &Path) -> bool {
+    enable_vault_privileges();
+    capture_sddl_and_attrs(path).is_ok_and(|(sddl, _)| is_applock_deny_sddl(&sddl))
+}
+
+fn volume_root_for_path(path: &Path) -> Option<String> {
+    let clean = strip_extended_prefix(&path.to_string_lossy().replace('/', "\\"));
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return Some(format!("{}:\\", char::from(bytes[0])));
+    }
+    None
+}
+
+/// Returns `false` if `path` lives on a filesystem known not to support NTFS DACLs (e.g. FAT32/exFAT).
+#[must_use]
+pub fn is_supported_vault_filesystem(path: &Path) -> bool {
+    let Some(root) = volume_root_for_path(path) else {
+        return true;
+    };
+    let root_w = to_wide_null(&root);
+    let mut fs_buf = [0_u16; 32];
+    // SAFETY: `root_w` is null-terminated; `fs_buf` receives up to 32 UTF-16 units.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root_w.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            fs_buf.as_mut_ptr(),
+            32,
+        )
+    };
+    if ok == 0 {
+        return true;
+    }
+    let end = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+    let fs_name = String::from_utf16_lossy(&fs_buf[..end]).to_ascii_uppercase();
+    fs_name.is_empty() || fs_name == "NTFS" || fs_name == "REFS"
+}
+
 /// Resolves `raw` to its canonical final path, volume serial, and file ID.
 /// Works even when Read/Write/Execute permissions are denied on the target.
 ///
 /// # Errors
 /// Returns `WinError` if the path cannot be opened for attribute query.
 pub fn canonicalize_lock_path(raw: &str) -> Result<CanonicalTarget, WinError> {
+    enable_vault_privileges();
     let norm = normalize_target_path(raw);
     if norm.is_empty() {
         return Err(WinError {
@@ -88,7 +316,7 @@ pub fn canonicalize_lock_path(raw: &str) -> Result<CanonicalTarget, WinError> {
             context: "empty target path",
         });
     }
-    let path_w = to_wide_null(&norm);
+    let path_w = to_win32_path_wide(Path::new(&norm));
     // SAFETY: `path_w` is null-terminated; `FILE_READ_ATTRIBUTES` + `FILE_FLAG_BACKUP_SEMANTICS`
     // opens files and directories without requiring Read/Write data access.
     let handle = unsafe {
@@ -163,7 +391,10 @@ fn is_blocked_exact_or_child(lower: &str, prefix: &str) -> bool {
 pub fn is_safe_lockable_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     let trimmed = strip_extended_prefix(raw.trim().trim_matches('"'));
-    let lower = trimmed.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let lower = trimmed
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
     if lower.is_empty() || lower.len() <= 2 || lower.ends_with(':') {
         return false;
     }
@@ -183,11 +414,25 @@ pub fn is_safe_lockable_path(path: &Path) -> bool {
             return false;
         }
     }
+    for var in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(val) = std::env::var(var) {
+            let v_lower = val.trim().trim_end_matches('\\').to_ascii_lowercase();
+            if !v_lower.is_empty() && is_blocked_exact_or_child(&lower, &v_lower) {
+                return false;
+            }
+        }
+    }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        let applock_pd = format!(
+            r"{}\applock",
+            pd.trim().trim_end_matches('\\').to_ascii_lowercase()
+        );
+        if is_blocked_exact_or_child(&lower, &applock_pd) {
+            return false;
+        }
+    }
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        let prof_lower = profile
-            .trim()
-            .trim_end_matches(['\\', '/'])
-            .to_ascii_lowercase();
+        let prof_lower = profile.trim().trim_end_matches('\\').to_ascii_lowercase();
         if !prof_lower.is_empty() && lower == prof_lower {
             return false;
         }
@@ -196,7 +441,7 @@ pub fn is_safe_lockable_path(path: &Path) -> bool {
         if let Some(dir) = exe.parent() {
             let exe_dir = dir
                 .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
+                .trim_end_matches('\\')
                 .to_ascii_lowercase();
             if !exe_dir.is_empty() && is_blocked_exact_or_child(&lower, &exe_dir) {
                 return false;
@@ -235,63 +480,22 @@ pub fn normalize_target_path(raw: &str) -> String {
     }
 }
 
-/// Captures the current DACL SDDL string and Win32 file attributes of `path`.
-///
-/// # Errors
-/// Returns `WinError` if `GetNamedSecurityInfoW` or SDDL conversion fails.
-pub fn capture_sddl_and_attrs(path: &Path) -> Result<(String, u32), WinError> {
-    let path_str = path.to_string_lossy();
-    let path_w = to_wide_null(&path_str);
-    // SAFETY: `path_w` is null-terminated.
-    let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
-    if attrs == INVALID_FILE_ATTRIBUTES {
-        return Err(WinError {
-            // SAFETY: `GetLastError` has no preconditions.
-            code: unsafe { GetLastError() },
-            context: "GetFileAttributesW",
-        });
-    }
-
-    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `path_w` is null-terminated; `sd` is freed via `LocalFree` below.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            path_w.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &raw mut sd,
-        )
-    };
-    if status != ERROR_SUCCESS || sd.is_null() {
-        if status == ERROR_INVALID_FUNCTION || status == ERROR_NOT_SUPPORTED {
-            return Ok((String::new(), attrs));
-        }
-        return Err(WinError {
-            code: status,
-            context: "GetNamedSecurityInfoW",
-        });
-    }
-
+fn sddl_string_from_sd(
+    sd: PSECURITY_DESCRIPTOR,
+    sec_info: u32,
+) -> Result<String, WinError> {
     let mut sddl_ptr: *mut u16 = ptr::null_mut();
     let mut sddl_len: u32 = 0;
-    // SAFETY: `sd` is valid from `GetNamedSecurityInfoW`; both `sd` and `sddl_ptr` are freed via `LocalFree`.
+    // SAFETY: `sd` is valid; `sddl_ptr` is freed via `LocalFree` below.
     let conv_ok = unsafe {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             sd,
             SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
+            sec_info,
             &raw mut sddl_ptr,
             &raw mut sddl_len,
         )
     };
-    // SAFETY: `sd` was allocated by `GetNamedSecurityInfoW`.
-    unsafe {
-        let _ = LocalFree(sd as HLOCAL);
-    }
     if conv_ok == 0 || sddl_ptr.is_null() {
         return Err(WinError {
             // SAFETY: `GetLastError` has no preconditions.
@@ -309,39 +513,371 @@ pub fn capture_sddl_and_attrs(path: &Path) -> Result<(String, u32), WinError> {
         let _ = LocalFree(sddl_ptr as HLOCAL);
         s
     };
+    Ok(sddl)
+}
+
+/// Captures `(dacl_sddl, owner_sddl, attrs)` for `path` using service privileges.
+///
+/// # Errors
+/// Returns `WinError` if attributes or security descriptor queries fail.
+pub fn capture_security_and_attrs(path: &Path) -> Result<(String, Option<String>, u32), WinError> {
+    enable_vault_privileges();
+    let path_w = to_win32_path_wide(path);
+    // SAFETY: `path_w` is null-terminated.
+    let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Err(WinError {
+            // SAFETY: `GetLastError` has no preconditions.
+            code: unsafe { GetLastError() },
+            context: "GetFileAttributesW",
+        });
+    }
+
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `path_w` is null-terminated; `sd` is freed via `LocalFree` below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS || sd.is_null() {
+        if status == ERROR_INVALID_FUNCTION || status == ERROR_NOT_SUPPORTED {
+            return Ok((String::new(), None, attrs));
+        }
+        return Err(WinError {
+            code: status,
+            context: "GetNamedSecurityInfoW",
+        });
+    }
+
+    let dacl_res = sddl_string_from_sd(sd, DACL_SECURITY_INFORMATION);
+    let owner_sddl = sddl_string_from_sd(sd, OWNER_SECURITY_INFORMATION)
+        .ok()
+        .filter(|s| s.starts_with("O:"));
+    // SAFETY: `sd` was allocated by `GetNamedSecurityInfoW`.
+    unsafe {
+        let _ = LocalFree(sd as HLOCAL);
+    }
+    let sddl = dacl_res?;
+    Ok((sddl, owner_sddl, attrs))
+}
+
+/// Captures the current DACL SDDL string and Win32 file attributes of `path`.
+///
+/// # Errors
+/// Returns `WinError` if `GetNamedSecurityInfoW` or SDDL conversion fails.
+pub fn capture_sddl_and_attrs(path: &Path) -> Result<(String, u32), WinError> {
+    let (sddl, _, attrs) = capture_security_and_attrs(path)?;
     Ok((sddl, attrs))
 }
 
-/// Applies reversible NTFS Quick Lock (`SYSTEM`-only + explicit deny + Hidden/System),
-/// returning the original `(sddl, attrs)` for exact restoration on unlock.
+fn classify_win_error(err: &WinError, path: &Path) -> VaultAclError {
+    let kind = match err.code {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => VaultErrorKind::PathNotFound,
+        ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED => VaultErrorKind::NonNtfsFilesystem,
+        ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION => VaultErrorKind::SharingViolation,
+        ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD => {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            let cfa_candidate = [r"\desktop", r"\documents", r"\pictures", r"\videos"]
+                .iter()
+                .any(|seg| lower.contains(seg));
+            if cfa_candidate && err.context == "SetNamedSecurityInfoW" {
+                VaultErrorKind::ControlledFolderAccess
+            } else {
+                VaultErrorKind::AccessOrOwnerDenied
+            }
+        }
+        _ => VaultErrorKind::IoError,
+    };
+    VaultAclError {
+        kind,
+        code: err.code,
+        context: err.context,
+    }
+}
+
+/// Checks whether a restricted standard interactive user token can read/traverse `path`.
 ///
 /// # Errors
-/// Returns `WinError` if the path is unsafe/missing or if Win32 ACL/attribute APIs fail.
-pub fn quick_lock_path_reversible(path: &Path) -> Result<(String, u32), WinError> {
-    if !is_safe_lockable_path(path) {
+/// Returns `WinError` if security descriptor or token checks fail.
+pub fn access_check_standard_user(path: &Path) -> Result<bool, WinError> {
+    enable_vault_privileges();
+    let token = create_restricted_standard_token()?;
+    let res = access_check_with_token(path, token);
+    // SAFETY: `token` is a valid handle returned by `create_restricted_standard_token`.
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    res
+}
+
+fn access_check_with_token(path: &Path, token: HANDLE) -> Result<bool, WinError> {
+    let path_w = to_win32_path_wide(path);
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `path_w` is null-terminated; `sd` is freed via `LocalFree` below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS || sd.is_null() {
         return Err(WinError {
-            code: 5,
-            context: "unsafe lock target path",
+            code: status,
+            context: "GetNamedSecurityInfoW(AccessCheck)",
         });
     }
-    let (orig_sddl, orig_attrs) = capture_sddl_and_attrs(path)?;
-    let path_str = path.to_string_lossy();
-    let path_w = to_wide_null(&path_str);
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    let mut desired: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    // SAFETY: `mapping` is initialized on the stack.
+    unsafe { MapGenericMask(&raw mut desired, &raw const mapping) };
+    let mut priv_set: PRIVILEGE_SET = unsafe { zeroed() };
+    let mut priv_len = u32::try_from(size_of::<PRIVILEGE_SET>()).unwrap_or(0);
+    let mut granted: u32 = 0;
+    let mut access_status: i32 = 0;
+    // SAFETY: `sd` and `token` are valid; `priv_set` matches `priv_len`.
+    let ok = unsafe {
+        AccessCheck(
+            sd,
+            token,
+            desired,
+            &raw const mapping,
+            &raw mut priv_set,
+            &raw mut priv_len,
+            &raw mut granted,
+            &raw mut access_status,
+        )
+    };
+    // SAFETY: `GetLastError` has no preconditions; `sd` was allocated by `GetNamedSecurityInfoW`.
+    let err = unsafe { GetLastError() };
+    unsafe {
+        let _ = LocalFree(sd as HLOCAL);
+    }
+    if ok == 0 {
+        return Err(WinError {
+            code: err,
+            context: "AccessCheck",
+        });
+    }
+    Ok(access_status != 0)
+}
+
+fn create_restricted_standard_token() -> Result<HANDLE, WinError> {
+    let mut proc_tok: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `proc_tok` is closed below.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE,
+            &raw mut proc_tok,
+        )
+    } == 0
+    {
+        return Err(WinError {
+            // SAFETY: `GetLastError` has no preconditions.
+            code: unsafe { GetLastError() },
+            context: "OpenProcessToken",
+        });
+    }
+    let mut admin_sid = vec![0_u8; 68];
+    let mut sid_len: u32 = 68;
+    // SAFETY: `admin_sid` is 68 bytes (`SECURITY_MAX_SID_SIZE`).
+    let sid_ok = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            ptr::null_mut(),
+            admin_sid.as_mut_ptr().cast(),
+            &raw mut sid_len,
+        )
+    };
+    if sid_ok == 0 {
+        // SAFETY: `proc_tok` is valid.
+        unsafe {
+            let _ = CloseHandle(proc_tok);
+        }
+        return Err(WinError {
+            // SAFETY: `GetLastError` has no preconditions.
+            code: unsafe { GetLastError() },
+            context: "CreateWellKnownSid",
+        });
+    }
+    let disable = SID_AND_ATTRIBUTES {
+        Sid: admin_sid.as_mut_ptr().cast(),
+        Attributes: 0,
+    };
+    let mut restricted: HANDLE = ptr::null_mut();
+    // SAFETY: `proc_tok` and `disable` are valid.
+    let r_ok = unsafe {
+        CreateRestrictedToken(
+            proc_tok,
+            DISABLE_MAX_PRIVILEGE,
+            1,
+            &raw const disable,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            &raw mut restricted,
+        )
+    };
+    // SAFETY: `proc_tok` is valid.
+    unsafe {
+        let _ = CloseHandle(proc_tok);
+    }
+    if r_ok == 0 {
+        return Err(WinError {
+            // SAFETY: `GetLastError` has no preconditions.
+            code: unsafe { GetLastError() },
+            context: "CreateRestrictedToken",
+        });
+    }
+    let mut imp_tok: HANDLE = ptr::null_mut();
+    // SAFETY: `restricted` is valid; `imp_tok` is an impersonation token for `AccessCheck`.
+    let d_ok = unsafe { DuplicateToken(restricted, SecurityImpersonation, &raw mut imp_tok) };
+    // SAFETY: `restricted` is valid.
+    unsafe {
+        let _ = CloseHandle(restricted);
+    }
+    if d_ok == 0 {
+        return Err(WinError {
+            // SAFETY: `GetLastError` has no preconditions.
+            code: unsafe { GetLastError() },
+            context: "DuplicateToken",
+        });
+    }
+    Ok(imp_tok)
+}
+
+fn restore_owner_sddl(object_wide: &[u16], owner_sddl: &str) {
+    if !owner_sddl.starts_with("O:") {
+        return;
+    }
+    let sddl_w = to_wide_null(owner_sddl);
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `sddl_w` is null-terminated; `sd` is freed via `LocalFree`.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut sd,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return;
+    }
+    let mut owner_sid: *mut std::ffi::c_void = ptr::null_mut();
+    let mut defaulted: i32 = 0;
+    // SAFETY: `sd` is valid from `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+    let got_owner =
+        unsafe { GetSecurityDescriptorOwner(sd, &raw mut owner_sid, &raw mut defaulted) };
+    if got_owner != 0 && !owner_sid.is_null() {
+        // SAFETY: `object_wide` is null-terminated and `owner_sid` points inside `sd`.
+        unsafe {
+            let _ = SetNamedSecurityInfoW(
+                object_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+        }
+    }
+    // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+    unsafe {
+        let _ = LocalFree(sd as HLOCAL);
+    }
+}
+
+/// Applies Quick Lock atomically with verification and automatic rollback on any failure.
+///
+/// # Errors
+/// Returns `VaultAclError` if safety guardrails, privileges, NTFS check, ACL update, or
+/// post-lock verification fails (any partial ACL change is rolled back).
+pub fn quick_lock_path_verified(path: &Path) -> Result<LockedSecuritySnapshot, VaultAclError> {
+    enable_vault_privileges();
+    if !is_safe_lockable_path(path) {
+        return Err(VaultAclError {
+            kind: VaultErrorKind::ProtectedSystemPath,
+            code: ERROR_ACCESS_DENIED,
+            context: "is_safe_lockable_path",
+        });
+    }
+    if !path_exists_privileged(path) {
+        return Err(VaultAclError {
+            kind: VaultErrorKind::PathNotFound,
+            code: ERROR_PATH_NOT_FOUND,
+            context: "path_exists_privileged",
+        });
+    }
+    let canon = canonicalize_lock_path(&path.to_string_lossy())
+        .map_err(|e| classify_win_error(&e, path))?;
+    let canon_path = Path::new(&canon.canonical_path);
+    if !is_safe_lockable_path(canon_path) {
+        return Err(VaultAclError {
+            kind: VaultErrorKind::ProtectedSystemPath,
+            code: ERROR_ACCESS_DENIED,
+            context: "is_safe_lockable_path(canonical)",
+        });
+    }
+    if !is_supported_vault_filesystem(canon_path) {
+        return Err(VaultAclError {
+            kind: VaultErrorKind::NonNtfsFilesystem,
+            code: ERROR_NOT_SUPPORTED,
+            context: "is_supported_vault_filesystem",
+        });
+    }
+
+    let (orig_sddl, orig_owner, orig_attrs) =
+        capture_security_and_attrs(canon_path).map_err(|e| classify_win_error(&e, canon_path))?;
+    let clean_sddl = if orig_sddl.trim().is_empty() || is_applock_deny_sddl(&orig_sddl) {
+        None
+    } else {
+        Some(orig_sddl.clone())
+    };
+    let path_w = to_win32_path_wide(canon_path);
 
     if (orig_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
         // SAFETY: `path_w` is null-terminated; clear READONLY temporarily so ACL update succeeds.
-        let _ =
-            unsafe { SetFileAttributesW(path_w.as_ptr(), orig_attrs & !FILE_ATTRIBUTE_READONLY) };
+        let _ = unsafe {
+            SetFileAttributesW(path_w.as_ptr(), orig_attrs & !FILE_ATTRIBUTE_READONLY)
+        };
     }
 
-    if !orig_sddl.is_empty() {
-        if let Err(err) = apply_sddl_to_file_object(&path_w, SDDL_QUICK_LOCK, true) {
-            if err.code != ERROR_INVALID_FUNCTION && err.code != ERROR_NOT_SUPPORTED {
-                // SAFETY: Roll back attributes on failure.
-                let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), orig_attrs) };
-                return Err(err);
-            }
-        }
+    let lock_sddl = if canon.is_dir {
+        SDDL_QUICK_LOCK_DIR
+    } else {
+        SDDL_QUICK_LOCK_FILE
+    };
+    if let Err(err) = apply_sddl_to_file_object(&path_w, lock_sddl, true) {
+        let _ = apply_sddl_to_file_object(
+            &path_w,
+            clean_sddl.as_deref().unwrap_or(SDDL_QUICK_UNLOCK),
+            clean_sddl.as_deref().is_some_and(|s| s.starts_with("D:P")),
+        );
+        // SAFETY: `path_w` is null-terminated; roll back attributes.
+        let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), orig_attrs) };
+        return Err(classify_win_error(&err, canon_path));
     }
 
     // SAFETY: `path_w` is null-terminated; apply HIDDEN+SYSTEM flags.
@@ -351,46 +887,115 @@ pub fn quick_lock_path_reversible(path: &Path) -> Result<(String, u32), WinError
             orig_attrs | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
         )
     };
-    Ok((orig_sddl, orig_attrs))
-}
 
-/// Restores the original DACL and file attributes captured by `quick_lock_path_reversible`.
-///
-/// # Errors
-/// Returns `WinError` if Win32 ACL or attribute restoration fails.
-pub fn quick_unlock_path_reversible(
-    path: &Path,
-    saved_sddl: Option<&str>,
-    saved_attrs: Option<u32>,
-) -> Result<(), WinError> {
-    let path_str = path.to_string_lossy();
-    let path_w = to_wide_null(&path_str);
-
-    // SAFETY: `path_w` is null-terminated.
-    let cur_attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
-    if cur_attrs != INVALID_FILE_ATTRIBUTES && (cur_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
-        // SAFETY: `path_w` is null-terminated.
-        let _ =
-            unsafe { SetFileAttributesW(path_w.as_ptr(), cur_attrs & !FILE_ATTRIBUTE_READONLY) };
+    let service_can_see = path_exists_privileged(canon_path);
+    let std_denied = matches!(access_check_standard_user(canon_path), Ok(false));
+    if !service_can_see || !std_denied {
+        let _ = quick_unlock_path_reversible(canon_path, clean_sddl.as_deref(), Some(orig_attrs));
+        return Err(VaultAclError {
+            kind: VaultErrorKind::VerificationFailed,
+            code: ERROR_ACCESS_DENIED,
+            context: "post_lock_verification",
+        });
     }
 
-    let mut acl_restored = false;
-    if let Some(sddl) = saved_sddl.filter(|s| !s.trim().is_empty()) {
+    Ok(LockedSecuritySnapshot {
+        canonical_path: canon.canonical_path,
+        volume_serial: canon.volume_serial,
+        file_id: canon.file_id,
+        is_dir: canon.is_dir,
+        original_sddl: clean_sddl,
+        original_owner: orig_owner,
+        original_attrs: orig_attrs,
+    })
+}
+
+/// Restores the original DACL, owner, and attributes, verifying via `AccessCheck` that
+/// standard user access is genuinely restored.
+///
+/// # Errors
+/// Returns `VaultAclError` if the path is missing or access restoration fails verification.
+pub fn quick_unlock_path_verified(
+    path: &Path,
+    saved_sddl: Option<&str>,
+    saved_owner: Option<&str>,
+    saved_attrs: Option<u32>,
+) -> Result<(), VaultAclError> {
+    enable_vault_privileges();
+    if !path_exists_privileged(path) {
+        return Err(VaultAclError {
+            kind: VaultErrorKind::PathNotFound,
+            code: ERROR_PATH_NOT_FOUND,
+            context: "path_exists_privileged",
+        });
+    }
+    let path_w = to_win32_path_wide(path);
+    // SAFETY: `path_w` is null-terminated.
+    let cur_attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
+    if cur_attrs != INVALID_FILE_ATTRIBUTES
+        && (cur_attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+            != 0
+    {
+        let stripped =
+            cur_attrs & !(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        let tmp = if stripped == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            stripped
+        };
+        // SAFETY: `path_w` is null-terminated.
+        let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), tmp) };
+    }
+
+    if let Some(owner) = saved_owner {
+        restore_owner_sddl(&path_w, owner);
+    }
+
+    let safe_sddl = saved_sddl
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_applock_deny_sddl(s));
+
+    let mut last_acl_err: Option<WinError> = None;
+    let mut restored_ok = false;
+    if let Some(sddl) = safe_sddl {
         let protected = sddl.starts_with("D:P");
-        if apply_sddl_to_file_object(&path_w, sddl, protected).is_ok() {
-            acl_restored = true;
+        match apply_sddl_to_file_object(&path_w, sddl, protected) {
+            Ok(()) => {
+                if matches!(access_check_standard_user(path), Ok(true)) {
+                    restored_ok = true;
+                }
+            }
+            Err(e) => last_acl_err = Some(e),
         }
     }
 
-    if !acl_restored {
-        let _ = apply_sddl_to_file_object(&path_w, SDDL_QUICK_UNLOCK, false);
+    if !restored_ok {
+        match apply_sddl_to_file_object(&path_w, SDDL_QUICK_UNLOCK, false) {
+            Ok(()) => {
+                if matches!(access_check_standard_user(path), Ok(true)) {
+                    restored_ok = true;
+                }
+            }
+            Err(e) => last_acl_err = Some(e),
+        }
+    }
+
+    if !restored_ok && is_supported_vault_filesystem(path) {
+        if let Some(err) = last_acl_err {
+            return Err(classify_win_error(&err, path));
+        }
+        return Err(VaultAclError {
+            kind: VaultErrorKind::VerificationFailed,
+            code: ERROR_ACCESS_DENIED,
+            context: "post_unlock_access_check",
+        });
     }
 
     if let Some(orig) = saved_attrs {
         let final_attrs = if orig == 0 {
             FILE_ATTRIBUTE_NORMAL
         } else {
-            orig & !FILE_ATTRIBUTE_READONLY
+            orig
         };
         // SAFETY: `path_w` is null-terminated.
         let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), final_attrs) };
@@ -406,6 +1011,34 @@ pub fn quick_unlock_path_reversible(
         let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), final_attrs) };
     }
     Ok(())
+}
+
+/// Applies reversible NTFS Quick Lock (`SYSTEM`-only + explicit deny + Hidden/System),
+/// returning the original `(sddl, attrs)` for exact restoration on unlock.
+///
+/// # Errors
+/// Returns `WinError` if the path is unsafe/missing or if Win32 ACL/attribute APIs fail.
+pub fn quick_lock_path_reversible(path: &Path) -> Result<(String, u32), WinError> {
+    let snap = quick_lock_path_verified(path).map_err(|e| WinError {
+        code: e.code,
+        context: e.context,
+    })?;
+    Ok((snap.original_sddl.unwrap_or_default(), snap.original_attrs))
+}
+
+/// Restores the original DACL and file attributes captured by `quick_lock_path_reversible`.
+///
+/// # Errors
+/// Returns `WinError` if Win32 ACL or attribute restoration fails.
+pub fn quick_unlock_path_reversible(
+    path: &Path,
+    saved_sddl: Option<&str>,
+    saved_attrs: Option<u32>,
+) -> Result<(), WinError> {
+    quick_unlock_path_verified(path, saved_sddl, None, saved_attrs).map_err(|e| WinError {
+        code: e.code,
+        context: e.context,
+    })
 }
 
 /// Applies NTFS Quick Lock (`SYSTEM`-only DACL + Hidden/System attributes) to `path`.
@@ -820,166 +1453,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    fn access_check_path(
-        path: &Path,
-        token: windows_sys::Win32::Foundation::HANDLE,
-    ) -> Result<bool, WinError> {
-        use windows_sys::Win32::Security::{
-            AccessCheck, MapGenericMask, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
-            OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
-        };
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        };
-
-        let path_w = to_wide_null(&path.to_string_lossy());
-        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: `path_w` is null-terminated; `sd` is freed with `LocalFree`.
-        let status = unsafe {
-            GetNamedSecurityInfoW(
-                path_w.as_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &raw mut sd,
-            )
-        };
-        if status != ERROR_SUCCESS || sd.is_null() {
-            return Err(WinError {
-                code: status,
-                context: "GetNamedSecurityInfoW(AccessCheck)",
-            });
-        }
-        let mapping = GENERIC_MAPPING {
-            GenericRead: FILE_GENERIC_READ,
-            GenericWrite: FILE_GENERIC_WRITE,
-            GenericExecute: FILE_GENERIC_EXECUTE,
-            GenericAll: FILE_ALL_ACCESS,
-        };
-        let mut desired: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-        // SAFETY: `mapping` is initialized.
-        unsafe { MapGenericMask(&raw mut desired, &raw const mapping) };
-        let mut priv_set: PRIVILEGE_SET = unsafe { zeroed() };
-        let mut priv_len = u32::try_from(size_of::<PRIVILEGE_SET>()).unwrap_or(0);
-        let mut granted: u32 = 0;
-        let mut access_status: i32 = 0;
-        // SAFETY: `sd` and `token` are valid handles/descriptors; `priv_set` matches `priv_len`.
-        let ok = unsafe {
-            AccessCheck(
-                sd,
-                token,
-                desired,
-                &raw const mapping,
-                &raw mut priv_set,
-                &raw mut priv_len,
-                &raw mut granted,
-                &raw mut access_status,
-            )
-        };
-        let err = unsafe { GetLastError() };
-        unsafe {
-            let _ = LocalFree(sd as HLOCAL);
-        }
-        if ok == 0 {
-            return Err(WinError {
-                code: err,
-                context: "AccessCheck",
-            });
-        }
-        Ok(access_status != 0)
-    }
-
-    fn make_restricted_standard_token() -> Result<windows_sys::Win32::Foundation::HANDLE, WinError>
-    {
-        use windows_sys::Win32::Foundation::HANDLE;
-        use windows_sys::Win32::Security::{
-            CreateRestrictedToken, CreateWellKnownSid, DuplicateToken, SecurityImpersonation,
-            WinBuiltinAdministratorsSid, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES,
-            TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
-        };
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-        let mut proc_tok: HANDLE = ptr::null_mut();
-        // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `proc_tok` is closed below.
-        if unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE,
-                &raw mut proc_tok,
-            )
-        } == 0
-        {
-            return Err(WinError {
-                code: unsafe { GetLastError() },
-                context: "OpenProcessToken",
-            });
-        }
-        let mut admin_sid = vec![0_u8; 68];
-        let mut sid_len: u32 = 68;
-        // SAFETY: `admin_sid` is 68 bytes (`SECURITY_MAX_SID_SIZE`).
-        let sid_ok = unsafe {
-            CreateWellKnownSid(
-                WinBuiltinAdministratorsSid,
-                ptr::null_mut(),
-                admin_sid.as_mut_ptr().cast(),
-                &raw mut sid_len,
-            )
-        };
-        if sid_ok == 0 {
-            unsafe {
-                let _ = CloseHandle(proc_tok);
-            }
-            return Err(WinError {
-                code: unsafe { GetLastError() },
-                context: "CreateWellKnownSid",
-            });
-        }
-        let disable = SID_AND_ATTRIBUTES {
-            Sid: admin_sid.as_mut_ptr().cast(),
-            Attributes: 0,
-        };
-        let mut restricted: HANDLE = ptr::null_mut();
-        // SAFETY: `proc_tok` and `disable` are valid.
-        let r_ok = unsafe {
-            CreateRestrictedToken(
-                proc_tok,
-                DISABLE_MAX_PRIVILEGE,
-                1,
-                &raw const disable,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                &raw mut restricted,
-            )
-        };
-        unsafe {
-            let _ = CloseHandle(proc_tok);
-        }
-        if r_ok == 0 {
-            return Err(WinError {
-                code: unsafe { GetLastError() },
-                context: "CreateRestrictedToken",
-            });
-        }
-        let mut imp_tok: HANDLE = ptr::null_mut();
-        // SAFETY: `restricted` is a valid primary token; `imp_tok` is an impersonation token for `AccessCheck`.
-        let d_ok = unsafe { DuplicateToken(restricted, SecurityImpersonation, &raw mut imp_tok) };
-        unsafe {
-            let _ = CloseHandle(restricted);
-        }
-        if d_ok == 0 {
-            return Err(WinError {
-                code: unsafe { GetLastError() },
-                context: "DuplicateToken",
-            });
-        }
-        Ok(imp_tok)
-    }
-
     fn build_step1_scenarios(base: &Path) -> (Vec<(&'static str, std::path::PathBuf)>, Vec<u16>) {
         use std::path::PathBuf;
         let simple = base.join("simple");
@@ -1050,28 +1523,33 @@ mod tests {
     #[test]
     fn step1_reproduce_vault_lock_unlock_scenarios() {
         let base = std::env::temp_dir().join("applock_step1_repro");
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(format!(r"\\?\{}", base.to_string_lossy()));
         assert!(std::fs::create_dir_all(&base).is_ok());
         let mut failures: Vec<String> = Vec::new();
-        let Ok(std_tok) = make_restricted_standard_token() else {
-            return;
-        };
         let (cases, git_w) = build_step1_scenarios(&base);
 
         for (label, p) in &cases {
             let before_sddl = capture_sddl_and_attrs(p).map(|(s, _)| s);
-            match quick_lock_path_reversible(p) {
-                Ok((saved_sddl, saved_attrs)) => {
-                    let locked_access = access_check_path(p, std_tok);
+            match quick_lock_path_verified(p) {
+                Ok(snap) => {
+                    let locked_access = access_check_standard_user(p);
                     let lock_sddl = capture_sddl_and_attrs(p).map(|(s, _)| s);
                     if matches!(locked_access, Ok(true)) {
                         failures.push(format!(
                             "{label}: locked AccessCheck still allowed restricted user! sddl={lock_sddl:?}"
                         ));
                     }
-                    match quick_unlock_path_reversible(p, Some(&saved_sddl), Some(saved_attrs)) {
+                    if !path_exists_privileged(p) {
+                        failures.push(format!("{label}: service lost existence check while locked"));
+                    }
+                    match quick_unlock_path_verified(
+                        p,
+                        snap.original_sddl.as_deref(),
+                        snap.original_owner.as_deref(),
+                        Some(snap.original_attrs),
+                    ) {
                         Ok(()) => {
-                            let unlocked_access = access_check_path(p, std_tok);
+                            let unlocked_access = access_check_standard_user(p);
                             let after_sddl = capture_sddl_and_attrs(p).map(|(s, _)| s);
                             if !matches!(unlocked_access, Ok(true)) {
                                 failures.push(format!(
@@ -1097,9 +1575,14 @@ mod tests {
             .write(true)
             .open(&open_file_path)
             .ok();
-        match quick_lock_path_reversible(&open_dir) {
-            Ok((sddl, attrs)) => {
-                if let Err(e) = quick_unlock_path_reversible(&open_dir, Some(&sddl), Some(attrs)) {
+        match quick_lock_path_verified(&open_dir) {
+            Ok(snap) => {
+                if let Err(e) = quick_unlock_path_verified(
+                    &open_dir,
+                    snap.original_sddl.as_deref(),
+                    snap.original_owner.as_deref(),
+                    Some(snap.original_attrs),
+                ) {
                     failures.push(format!("open_file_dir unlock err: {e}"));
                 }
             }
@@ -1109,29 +1592,63 @@ mod tests {
 
         let legacy_dir = base.join("legacy_stuck_dir");
         assert!(std::fs::create_dir_all(&legacy_dir).is_ok());
-        let legacy_w = to_wide_null(&legacy_dir.to_string_lossy());
+        let legacy_w = to_win32_path_wide(&legacy_dir);
         let legacy_sddl = "D:P(D;OICI;FA;;;BU)(D;OICI;FA;;;AU)(A;OICI;FA;;;SY)";
         let _ = apply_sddl_to_file_object(&legacy_w, legacy_sddl, true);
-        let legacy_unlock_res = quick_unlock_path_reversible(&legacy_dir, None, None);
-        let legacy_access = access_check_path(&legacy_dir, std_tok);
+        let legacy_unlock_res = quick_unlock_path_verified(&legacy_dir, None, None, None);
+        let legacy_access = access_check_standard_user(&legacy_dir);
         let legacy_after_sddl = capture_sddl_and_attrs(&legacy_dir);
         if !matches!(legacy_access, Ok(true)) {
             failures.push(format!(
-                "legacy_stuck_dir: STILL DENIED after quick_unlock_path_reversible! unlock_res={legacy_unlock_res:?} access={legacy_access:?} after={legacy_after_sddl:?}"
+                "legacy_stuck_dir: STILL DENIED after quick_unlock_path_verified! unlock_res={legacy_unlock_res:?} access={legacy_access:?} after={legacy_after_sddl:?}"
             ));
         }
 
         unsafe {
-            let _ = CloseHandle(std_tok);
             let cur = GetFileAttributesW(git_w.as_ptr());
             let _ = SetFileAttributesW(git_w.as_ptr(), cur & !FILE_ATTRIBUTE_READONLY);
         }
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(format!(r"\\?\{}", base.to_string_lossy()));
         assert!(
             failures.is_empty(),
             "STEP 1 REPRO DIAGNOSTICS:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn never_captures_deny_sddl_as_original_and_rejects_broken_states() {
+        assert!(is_applock_deny_sddl(SDDL_QUICK_LOCK_DIR));
+        assert!(is_applock_deny_sddl(SDDL_QUICK_LOCK_FILE));
+        assert!(is_applock_deny_sddl(
+            "D:P(D;OICI;FA;;;BU)(D;OICI;FA;;;AU)(A;OICI;FA;;;SY)"
+        ));
+        assert!(!is_applock_deny_sddl(SDDL_QUICK_UNLOCK));
+
+        let base = std::env::temp_dir().join("applock_relock_stuck_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let stuck = base.join("StuckFolder");
+        assert!(std::fs::create_dir_all(&stuck).is_ok());
+        let stuck_w = to_win32_path_wide(&stuck);
+        let _ = apply_sddl_to_file_object(&stuck_w, SDDL_QUICK_LOCK_DIR, true);
+        assert!(has_applock_deny_ace(&stuck));
+
+        // Locking an already-stuck folder must NOT store Deny SDDL as original_sddl
+        if let Ok(snap) = quick_lock_path_verified(&stuck) {
+            assert!(snap.original_sddl.is_none());
+            assert!(
+                quick_unlock_path_verified(
+                    &stuck,
+                    snap.original_sddl.as_deref(),
+                    snap.original_owner.as_deref(),
+                    Some(snap.original_attrs)
+                )
+                .is_ok()
+            );
+            assert!(matches!(access_check_standard_user(&stuck), Ok(true)));
+            assert!(!has_applock_deny_ace(&stuck));
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     struct TempLocalUserGuard(&'static str);

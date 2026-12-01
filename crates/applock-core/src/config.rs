@@ -17,7 +17,8 @@ use crate::CoreError;
 const CONFIG_MAGIC: &[u8; 4] = b"APCF";
 const CONFIG_VERSION_V1: u16 = 1;
 const CONFIG_VERSION_V2: u16 = 2;
-const CONFIG_VERSION: u16 = 3;
+const CONFIG_VERSION_V3: u16 = 3;
+const CONFIG_VERSION: u16 = 4;
 const MAX_TAMPER_LOG_BYTES: u64 = 256 * 1024;
 
 /// Persistent folder/file Quick Lock entry.
@@ -35,6 +36,8 @@ pub struct LockedPath {
     pub file_id: u64,
     /// Captured original DACL SDDL string before locking (for exact restoration).
     pub original_sddl: Option<String>,
+    /// Captured original Owner SDDL string (`O:<SID>`) before locking.
+    pub original_owner: Option<String>,
     /// Captured original Win32 file attributes before locking.
     pub original_attrs: Option<u32>,
 }
@@ -122,6 +125,7 @@ impl AppConfig {
             out.extend_from_slice(&lp.volume_serial.to_le_bytes());
             out.extend_from_slice(&lp.file_id.to_le_bytes());
             write_opt_str(&mut out, lp.original_sddl.as_deref())?;
+            write_opt_str(&mut out, lp.original_owner.as_deref())?;
             match lp.original_attrs {
                 Some(attrs) => {
                     out.push(1);
@@ -142,7 +146,7 @@ impl AppConfig {
             return Err(CoreError::CorruptConfig);
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != CONFIG_VERSION_V1 && version != CONFIG_VERSION {
+        if !(CONFIG_VERSION_V1..=CONFIG_VERSION).contains(&version) {
             return Err(CoreError::CorruptConfig);
         }
         let mut cur = &bytes[6..];
@@ -244,37 +248,43 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
             _ => return Err(CoreError::CorruptConfig),
         };
         *cur = &cur[2..];
-        let (volume_serial, file_id, original_sddl, original_attrs) = if version >= CONFIG_VERSION {
-            if cur.len() < 12 {
-                return Err(CoreError::CorruptConfig);
-            }
-            let vol = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
-            let fid = u64::from_le_bytes([
-                cur[4], cur[5], cur[6], cur[7], cur[8], cur[9], cur[10], cur[11],
-            ]);
-            *cur = &cur[12..];
-            let sddl = read_opt_str(cur)?;
-            if cur.is_empty() {
-                return Err(CoreError::CorruptConfig);
-            }
-            let tag = cur[0];
-            *cur = &cur[1..];
-            let attrs = match tag {
-                0 => None,
-                1 => {
-                    if cur.len() < 4 {
-                        return Err(CoreError::CorruptConfig);
-                    }
-                    let a = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
-                    *cur = &cur[4..];
-                    Some(a)
+        let (volume_serial, file_id, original_sddl, original_owner, original_attrs) =
+            if version >= CONFIG_VERSION_V3 {
+                if cur.len() < 12 {
+                    return Err(CoreError::CorruptConfig);
                 }
-                _ => return Err(CoreError::CorruptConfig),
+                let vol = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+                let fid = u64::from_le_bytes([
+                    cur[4], cur[5], cur[6], cur[7], cur[8], cur[9], cur[10], cur[11],
+                ]);
+                *cur = &cur[12..];
+                let sddl = read_opt_str(cur)?;
+                let owner = if version >= CONFIG_VERSION {
+                    read_opt_str(cur)?
+                } else {
+                    None
+                };
+                if cur.is_empty() {
+                    return Err(CoreError::CorruptConfig);
+                }
+                let tag = cur[0];
+                *cur = &cur[1..];
+                let attrs = match tag {
+                    0 => None,
+                    1 => {
+                        if cur.len() < 4 {
+                            return Err(CoreError::CorruptConfig);
+                        }
+                        let a = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+                        *cur = &cur[4..];
+                        Some(a)
+                    }
+                    _ => return Err(CoreError::CorruptConfig),
+                };
+                (vol, fid, sddl, owner, attrs)
+            } else {
+                (0, 0, None, None, None)
             };
-            (vol, fid, sddl, attrs)
-        } else {
-            (0, 0, None, None)
-        };
         locked_paths.push(LockedPath {
             path,
             is_dir,
@@ -282,6 +292,7 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
             volume_serial,
             file_id,
             original_sddl,
+            original_owner,
             original_attrs,
         });
     }
@@ -421,16 +432,41 @@ pub fn save_atomic(path: &Path, cfg: &AppConfig) -> Result<(), CoreError> {
 ///
 /// # Errors
 /// Returns `CoreError::CorruptConfig` if configuration is tampered/missing on an installed system.
+fn load_single_with_version(path: &Path) -> Result<(AppConfig, u16), CoreError> {
+    let sealed = fs::read(path)?;
+    let plain = dpapi_unprotect_machine(&sealed)?;
+    let raw_ver = if plain.len() >= 6 {
+        u16::from_le_bytes([plain[4], plain[5]])
+    } else {
+        0
+    };
+    let cfg = AppConfig::decode(&plain)?;
+    Ok((cfg, raw_ver))
+}
+
+fn backup_legacy_version_if_needed(path: &Path, raw_version: u16) {
+    if raw_version > 0 && raw_version < CONFIG_VERSION {
+        let legacy_bak = path.with_extension(format!("bin.v{raw_version}.bak"));
+        if !legacy_bak.exists() {
+            if let Ok(bytes) = fs::read(path) {
+                let _ = write_synced(&legacy_bak, &bytes);
+            }
+        }
+    }
+}
+
 pub fn load_with_marker(
     path: &Path,
     install_marker_present: bool,
 ) -> Result<ConfigLoadOutcome, CoreError> {
-    if let Ok(cfg) = load_single(path) {
+    if let Ok((cfg, raw_ver)) = load_single_with_version(path) {
+        backup_legacy_version_if_needed(path, raw_ver);
         return Ok(ConfigLoadOutcome::Loaded(cfg));
     }
 
     let bak_path = path.with_extension("bin.bak");
-    if let Ok(cfg) = load_single(&bak_path) {
+    if let Ok((cfg, raw_ver)) = load_single_with_version(&bak_path) {
+        backup_legacy_version_if_needed(&bak_path, raw_ver);
         if let Ok(sealed) = fs::read(&bak_path) {
             let tmp_path = path.with_extension("bin.tmp");
             if write_synced(&tmp_path, &sealed).is_ok() {
@@ -565,6 +601,7 @@ mod tests {
                 volume_serial: 0x1234_5678,
                 file_id: 42,
                 original_sddl: Some("D:AI(A;OICI;FA;;;SY)".to_string()),
+                original_owner: Some("O:BA".to_string()),
                 original_attrs: Some(0x10),
             }],
         };
@@ -659,6 +696,64 @@ mod tests {
         append_tamper_event(&log_path, 12345, "Primary config tampered; restored backup");
         let content = fs::read_to_string(&log_path)?;
         assert!(content.contains("[12345] TAMPER: Primary config tampered; restored backup"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v2_and_v3_configs_migrate_cleanly_to_v4_with_backup() -> Result<(), CoreError> {
+        let dir = std::env::temp_dir().join(format!("applock_migrate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        // Build a synthetic v3 payload: magic + v3 + no pw + no pin + 0 lockout + 0 apps + 1 path
+        let mut v3 = Vec::new();
+        v3.extend_from_slice(CONFIG_MAGIC);
+        v3.extend_from_slice(&3_u16.to_le_bytes());
+        v3.push(0); // password_hash None
+        v3.push(0); // pin_hash None
+        v3.extend_from_slice(&0_u32.to_le_bytes()); // failed_count
+        v3.push(0); // locked_until None
+        v3.extend_from_slice(&0_u32.to_le_bytes()); // app_count
+        v3.extend_from_slice(&1_u32.to_le_bytes()); // path_count
+        write_str(&mut v3, r"C:\Users\Test\LegacyDir")?;
+        v3.push(1); // is_dir = true
+        v3.push(1); // locked = true
+        v3.extend_from_slice(&77_u32.to_le_bytes()); // volume_serial
+        v3.extend_from_slice(&88_u64.to_le_bytes()); // file_id
+        write_opt_str(&mut v3, Some("D:AI(A;OICI;FA;;;SY)"))?;
+        v3.push(1); // attrs Some
+        v3.extend_from_slice(&0x10_u32.to_le_bytes());
+
+        let cfg_path = dir.join("config.bin");
+        let sealed_v3 = dpapi_protect_machine(&v3)?;
+        write_synced(&cfg_path, &sealed_v3)?;
+
+        let outcome = load_with_marker(&cfg_path, true)?;
+        let ConfigLoadOutcome::Loaded(migrated) = outcome else {
+            return Err(CoreError::CorruptConfig);
+        };
+        assert_eq!(migrated.version, CONFIG_VERSION);
+        assert_eq!(migrated.locked_paths.len(), 1);
+        assert_eq!(migrated.locked_paths[0].volume_serial, 77);
+        assert_eq!(migrated.locked_paths[0].file_id, 88);
+        assert_eq!(migrated.locked_paths[0].original_owner, None);
+        assert!(dir.join("config.bin.v3.bak").exists());
+
+        // Also build a synthetic v2 payload and confirm decoding succeeds.
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(CONFIG_MAGIC);
+        v2.extend_from_slice(&2_u16.to_le_bytes());
+        v2.extend_from_slice(&v3[6..19]); // auth + lockout + app_count
+        v2.extend_from_slice(&1_u32.to_le_bytes()); // path_count
+        write_str(&mut v2, r"C:\Users\Test\V2Dir")?;
+        v2.push(1); // is_dir
+        v2.push(1); // locked
+        let decoded_v2 = AppConfig::decode(&v2)?;
+        assert_eq!(decoded_v2.locked_paths.len(), 1);
+        assert_eq!(decoded_v2.locked_paths[0].path, r"C:\Users\Test\V2Dir");
+        assert_eq!(decoded_v2.locked_paths[0].original_sddl, None);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

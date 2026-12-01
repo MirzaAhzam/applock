@@ -100,7 +100,7 @@ impl LockStrings {
             service_offline: get("service_offline", "AppLock service is not running."),
             unlock_io_failed: get(
                 "unlock_io_failed",
-                "Credential verified, but the item could not be unlocked.",
+                "Credential verified, but the item could not be unlocked. Open AppLock Manager and use Repair locked folders.",
             ),
         }
     }
@@ -199,6 +199,28 @@ pub struct ManagerStrings {
     pub folder_pin_prompt: String,
     /// Emergency unlock-all button label.
     pub unlock_all_folders: String,
+    /// Repair locked folders button label.
+    pub repair_folders: String,
+    /// Confirmation shown after repairing folder ACLs.
+    pub repair_ok: String,
+    /// Error shown for protected system paths.
+    pub err_protected_system: String,
+    /// Error shown when a path cannot be found.
+    pub err_not_found: String,
+    /// Error shown for non-NTFS volumes.
+    pub err_non_ntfs: String,
+    /// Error shown when Controlled Folder Access blocks modification.
+    pub err_controlled_folder: String,
+    /// Error shown when open files block locking.
+    pub err_sharing_violation: String,
+    /// Error shown when DACL/ownership denies access.
+    pub err_access_denied: String,
+    /// Error shown when post-change verification fails.
+    pub err_verify_failed: String,
+    /// Generic vault I/O error message.
+    pub err_io: String,
+    /// Error shown when the service pipe is unavailable.
+    pub err_service_offline: String,
     /// Warning shown for OneDrive-synced items.
     pub onedrive_warning: String,
 }
@@ -273,7 +295,7 @@ impl ManagerStrings {
             tab_folders: get("mgr_tab_folders", "Folders"),
             folders_note: get(
                 "mgr_folders_note",
-                "Hides the item and blocks normal access. It does not encrypt it.",
+                "Quick Lock is for convenience; it hides the item and blocks normal access. It does not encrypt it, and a Windows Administrator can bypass it.",
             ),
             add_folder: get("mgr_add_folder", "Add folder"),
             add_file: get("mgr_add_file", "Add file"),
@@ -287,6 +309,38 @@ impl ManagerStrings {
                 "Enter PIN or password to unlock or remove",
             ),
             unlock_all_folders: get("mgr_unlock_all_folders", "Unlock all"),
+            repair_folders: get("mgr_repair_folders", "Repair locked folders"),
+            repair_ok: get("mgr_repair_ok", "Folder permissions checked and repaired."),
+            err_protected_system: get(
+                "mgr_err_protected_system",
+                "Cannot lock a Windows or AppLock system folder.",
+            ),
+            err_not_found: get(
+                "mgr_err_not_found",
+                "The folder or file path could not be found.",
+            ),
+            err_non_ntfs: get("mgr_err_non_ntfs", "Folder locking requires an NTFS drive."),
+            err_controlled_folder: get(
+                "mgr_err_controlled_folder",
+                "Blocked by Windows Controlled Folder Access. Allow AppLockService in Windows Security.",
+            ),
+            err_sharing_violation: get(
+                "mgr_err_sharing_violation",
+                "Close open files inside this folder and try again.",
+            ),
+            err_access_denied: get(
+                "mgr_err_access_denied",
+                "Access denied while changing folder permissions. Check ownership or run Repair.",
+            ),
+            err_verify_failed: get(
+                "mgr_err_verify_failed",
+                "Permission change could not be verified. Run Repair locked folders.",
+            ),
+            err_io: get("mgr_err_io", "Could not change folder permissions."),
+            err_service_offline: get(
+                "mgr_err_service_offline",
+                "AppLock service is not running. Start AppLockService as Administrator and retry.",
+            ),
             onedrive_warning: get(
                 "mgr_onedrive_warning",
                 "OneDrive sync may report an error while a synced item is locked.",

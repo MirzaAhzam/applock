@@ -104,6 +104,7 @@ export component ManagerWindow inherits Window {
     in property <string> lock-action-label: "Lock";
     in property <string> remove-action-label: "Remove";
     in property <string> unlock-all-folders-label: "Unlock all";
+    in property <string> repair-folders-label: "Repair locked folders";
     in property <string> folder-pin-prompt: "Enter PIN or password to unlock or remove";
     in-out property <string> folder-pin-input: "";
     in-out property <string> folder-status: "";
@@ -132,6 +133,7 @@ export component ManagerWindow inherits Window {
     callback toggle-folder-lock(string, bool, string);
     callback remove-folder-clicked(string, string);
     callback unlock-all-folders-clicked(string);
+    callback repair-folders-clicked(string);
     callback tab-changed();
 
     title: root.window-title;
@@ -1276,10 +1278,51 @@ export component ManagerWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
+                }
+
+                HorizontalLayout {
+                    spacing: Tokens.space-sm;
 
                     Rectangle {
-                        width: 92px;
-                        height: 36px;
+                        width: 170px;
+                        height: 34px;
+                        background: repair-folders-touch.pressed ? Tokens.border : Tokens.surface;
+                        border-radius: Tokens.radius-control;
+                        border-width: repair-folders-focus.has-focus ? Tokens.focus-ring : 1px;
+                        border-color: repair-folders-focus.has-focus ? Tokens.accent : Tokens.border;
+                        accessible-role: button;
+                        accessible-label: root.repair-folders-label;
+
+                        repair-folders-focus := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " ") {
+                                    root.repair-folders-clicked(root.folder-pin-input);
+                                    accept
+                                }
+                                reject
+                            }
+                        }
+
+                        repair-folders-touch := TouchArea {
+                            clicked => {
+                                root.repair-folders-clicked(root.folder-pin-input);
+                            }
+                        }
+
+                        Text {
+                            text: root.repair-folders-label;
+                            color: Tokens.text;
+                            font-size: Tokens.font-caption;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 112px;
+                        height: 34px;
                         background: unlock-all-touch.pressed ? Tokens.border : Tokens.surface;
                         border-radius: Tokens.radius-control;
                         border-width: unlock-all-focus.has-focus ? Tokens.focus-ring : 1px;
@@ -1312,12 +1355,17 @@ export component ManagerWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
                 }
 
                 if root.folder-status != "": Text {
                     text: root.folder-status;
                     color: root.folder-is-error ? Tokens.danger : Tokens.accent;
                     font-size: Tokens.font-caption;
+                    wrap: word-wrap;
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
 
