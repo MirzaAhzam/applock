@@ -1275,11 +1275,9 @@ pub fn quick_unlock_path(path: &Path) -> Result<(), WinError> {
     quick_unlock_path_reversible(path, None, None)
 }
 
-unsafe fn write_dacl_to_object(object_wide: &[u16], flags: u32, dacl: *mut ACL) -> u32 {
-    // Try `SetNamedSecurityInfoW` first so NTFS propagates `OICI` inheritance and syncs
-    // `SE_DACL_AUTO_INHERITED` flags cleanly with the parent directory.
+unsafe fn set_named_dacl(object_wide: &[u16], flags: u32, dacl: *mut ACL) -> u32 {
     // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
-    let named_st = unsafe {
+    unsafe {
         SetNamedSecurityInfoW(
             object_wide.as_ptr(),
             SE_FILE_OBJECT,
@@ -1289,40 +1287,59 @@ unsafe fn write_dacl_to_object(object_wide: &[u16], flags: u32, dacl: *mut ACL) 
             dacl,
             ptr::null_mut(),
         )
+    }
+}
+
+unsafe fn set_handle_dacl(object_wide: &[u16], flags: u32, dacl: *mut ACL) -> Option<u32> {
+    let h = open_backup_handle(object_wide, WRITE_DAC_ACCESS)?;
+    // SAFETY: caller guarantees `dacl` points to a valid ACL; `h` is closed below.
+    let st = unsafe {
+        SetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            flags,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
     };
+    // SAFETY: `h` is valid.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    Some(st)
+}
+
+unsafe fn write_dacl_to_object(object_wide: &[u16], flags: u32, dacl: *mut ACL) -> u32 {
+    // Try `SetNamedSecurityInfoW` first so NTFS propagates `OICI` inheritance and matches
+    // the parent directory's `SE_DACL_AUTO_INHERITED` state.
+    // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
+    let named_st = unsafe { set_named_dacl(object_wide, flags, dacl) };
     if named_st == ERROR_SUCCESS {
         return named_st;
     }
 
-    if let Some(h) = open_backup_handle(object_wide, WRITE_DAC_ACCESS) {
-        // SAFETY: caller guarantees `dacl` points to a valid ACL; `h` is closed below.
-        let st = unsafe {
-            SetSecurityInfo(
-                h,
-                SE_FILE_OBJECT,
-                flags,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        };
-        // SAFETY: `h` is valid.
-        unsafe {
-            let _ = CloseHandle(h);
-        }
-        if st == ERROR_SUCCESS && (flags & UNPROTECTED_DACL_SECURITY_INFORMATION) != 0 {
-            // SAFETY: Deny ACEs are removed; refresh parent-synced inheritance flags/children.
-            unsafe {
-                let _ = SetNamedSecurityInfoW(
-                    object_wide.as_ptr(),
-                    SE_FILE_OBJECT,
-                    flags,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    dacl,
-                    ptr::null_mut(),
-                );
+    // Fallback for explicit Deny ACEs: clear the Deny via backup handle without triggering
+    // `SetSecurityInfo`'s unconditional `SE_DACL_AUTO_INHERITED`, then unprotect via
+    // `SetNamedSecurityInfoW` so inheritance bits (`D:` vs `D:AI`) stay exact.
+    let protected_flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    let first_flags = if (flags & UNPROTECTED_DACL_SECURITY_INFORMATION) != 0 {
+        protected_flags
+    } else {
+        flags
+    };
+    // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
+    if let Some(st) = unsafe { set_handle_dacl(object_wide, first_flags, dacl) } {
+        if st == ERROR_SUCCESS && first_flags != flags {
+            // SAFETY: Deny ACEs are removed; restore exact unprotected inheritance state.
+            let sync_st = unsafe { set_named_dacl(object_wide, flags, dacl) };
+            if sync_st == ERROR_SUCCESS {
+                return sync_st;
+            }
+            // SAFETY: custom ACL excludes caller; finish unprotecting via backup handle.
+            if let Some(final_st) = unsafe { set_handle_dacl(object_wide, flags, dacl) } {
+                return final_st;
             }
         }
         if st == ERROR_SUCCESS {
