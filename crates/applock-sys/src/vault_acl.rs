@@ -1093,6 +1093,7 @@ mod tests {
         let open_file_path = open_dir.join("active.lock");
         let open_handle = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(true)
             .write(true)
             .open(&open_file_path)
             .ok();
