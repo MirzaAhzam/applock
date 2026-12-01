@@ -58,12 +58,13 @@ use crate::{to_wide_null, WinError};
 /// SDDL string revision (`SDDL_REVISION_1`).
 const SDDL_REVISION_1: u32 = 1;
 
-/// Blocks users (`AU`, `BU`, `IU`) while keeping `SYSTEM` (`SY`) full control and preserving
-/// `WRITE_DAC` / `WRITE_OWNER` so the privileged service handle can always restore permissions.
+/// Blocks interactive/local users (`WD`, `AU`, `BU`, `IU`) while keeping `SYSTEM` (`SY`) full
+/// control; service handles use backup/restore privileges (`FILE_FLAG_BACKUP_SEMANTICS`) to read
+/// and restore permissions regardless of explicit Deny ACEs.
 const SDDL_QUICK_LOCK_DIR: &str =
-    "D:P(D;OICI;GRGWGXSD;;;AU)(D;OICI;GRGWGXSD;;;BU)(D;OICI;GRGWGXSD;;;IU)(A;OICI;FA;;;SY)";
+    "D:P(D;OICI;FA;;;WD)(D;OICI;FA;;;AU)(D;OICI;FA;;;BU)(D;OICI;FA;;;IU)(A;OICI;FA;;;SY)";
 const SDDL_QUICK_LOCK_FILE: &str =
-    "D:P(D;;GRGWGXSD;;;AU)(D;;GRGWGXSD;;;BU)(D;;GRGWGXSD;;;IU)(A;;FA;;;SY)";
+    "D:P(D;;FA;;;WD)(D;;FA;;;AU)(D;;FA;;;BU)(D;;FA;;;IU)(A;;FA;;;SY)";
 const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
 const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
 const WRITE_OWNER_ACCESS: u32 = 0x0008_0000;
@@ -254,12 +255,15 @@ pub fn path_exists_privileged(path: &Path) -> bool {
     unsafe { GetFileAttributesW(path_w.as_ptr()) != INVALID_FILE_ATTRIBUTES }
 }
 
-/// Returns `true` if `sddl` contains an `AppLock` explicit Deny ACE (`BU`, `AU`, or `IU`).
+/// Returns `true` if `sddl` contains an `AppLock` explicit Deny ACE (`WD`, `BU`, `AU`, or `IU`).
 #[must_use]
 pub fn is_applock_deny_sddl(sddl: &str) -> bool {
     let upper = sddl.to_ascii_uppercase();
     upper.contains("(D;")
-        && (upper.contains(";;;BU)") || upper.contains(";;;AU)") || upper.contains(";;;IU)"))
+        && (upper.contains(";;;WD)")
+            || upper.contains(";;;BU)")
+            || upper.contains(";;;AU)")
+            || upper.contains(";;;IU)"))
 }
 
 /// Returns `true` if `path` currently carries an `AppLock` Deny ACE on disk.
@@ -534,7 +538,16 @@ fn sddl_string_from_sd(sd: PSECURITY_DESCRIPTOR, sec_info: u32) -> Result<String
     Ok(sddl)
 }
 
-fn open_backup_handle(path_w: &[u16], desired_access: u32) -> Option<HANDLE> {
+fn open_backup_handle_opts(
+    path_w: &[u16],
+    desired_access: u32,
+    follow_reparse: bool,
+) -> Option<HANDLE> {
+    let flags = if follow_reparse {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
     // SAFETY: `path_w` is null-terminated; `FILE_FLAG_BACKUP_SEMANTICS` leverages enabled
     // backup/restore privileges to inspect or modify DACLs regardless of user Deny ACEs.
     let h = unsafe {
@@ -544,7 +557,7 @@ fn open_backup_handle(path_w: &[u16], desired_access: u32) -> Option<HANDLE> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             ptr::null_mut(),
         )
     };
@@ -555,12 +568,17 @@ fn open_backup_handle(path_w: &[u16], desired_access: u32) -> Option<HANDLE> {
     }
 }
 
+fn open_backup_handle(path_w: &[u16], desired_access: u32) -> Option<HANDLE> {
+    open_backup_handle_opts(path_w, desired_access, false)
+}
+
 fn read_security_descriptor(
     path_w: &[u16],
     sec_info: u32,
+    follow_reparse: bool,
 ) -> Result<PSECURITY_DESCRIPTOR, WinError> {
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    if let Some(h) = open_backup_handle(path_w, READ_CONTROL_ACCESS) {
+    if let Some(h) = open_backup_handle_opts(path_w, READ_CONTROL_ACCESS, follow_reparse) {
         // SAFETY: `h` is a valid handle opened with `READ_CONTROL` and closed immediately below.
         let status = unsafe {
             GetSecurityInfo(
@@ -624,6 +642,7 @@ pub fn capture_security_and_attrs(path: &Path) -> Result<(String, Option<String>
     let sd = match read_security_descriptor(
         &path_w,
         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        false,
     ) {
         Ok(sd) => sd,
         Err(e) if e.code == ERROR_INVALID_FUNCTION || e.code == ERROR_NOT_SUPPORTED => {
@@ -698,6 +717,7 @@ fn access_check_with_token(path: &Path, token: HANDLE) -> Result<bool, WinError>
     let sd = read_security_descriptor(
         &path_w,
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        true,
     )?;
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
