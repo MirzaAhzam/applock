@@ -244,7 +244,9 @@ impl VaultPrivilegeGuard {
         let depth = VAULT_PRIV_DEPTH.with(Cell::get);
         VAULT_PRIV_DEPTH.with(|c| c.set(depth.saturating_add(1)));
         if depth > 0 {
-            return Self { owns_impersonation: false };
+            return Self {
+                owns_impersonation: false,
+            };
         }
         let mut proc_tok: HANDLE = ptr::null_mut();
         // SAFETY: `GetCurrentProcess` is valid; `proc_tok` is closed before returning.
@@ -256,7 +258,9 @@ impl VaultPrivilegeGuard {
             )
         };
         if opened == 0 || proc_tok.is_null() {
-            return Self { owns_impersonation: false };
+            return Self {
+                owns_impersonation: false,
+            };
         }
         let mut dup_tok: HANDLE = ptr::null_mut();
         // SAFETY: `proc_tok` is valid; creates an independent duplicated primary token.
@@ -278,7 +282,9 @@ impl VaultPrivilegeGuard {
             let _ = CloseHandle(proc_tok);
         }
         if r_ok == 0 || dup_tok.is_null() {
-            return Self { owns_impersonation: false };
+            return Self {
+                owns_impersonation: false,
+            };
         }
         enable_privileges_on_token(dup_tok);
         let mut imp_tok: HANDLE = ptr::null_mut();
@@ -289,7 +295,9 @@ impl VaultPrivilegeGuard {
             let _ = CloseHandle(dup_tok);
         }
         if d_ok == 0 || imp_tok.is_null() {
-            return Self { owns_impersonation: false };
+            return Self {
+                owns_impersonation: false,
+            };
         }
         // SAFETY: `imp_tok` is a valid impersonation token.
         let imp_ok = unsafe { ImpersonateLoggedOnUser(imp_tok) };
@@ -297,7 +305,9 @@ impl VaultPrivilegeGuard {
         unsafe {
             let _ = CloseHandle(imp_tok);
         }
-        Self { owns_impersonation: imp_ok != 0 }
+        Self {
+            owns_impersonation: imp_ok != 0,
+        }
     }
 }
 
