@@ -1506,7 +1506,7 @@ mod tests {
             Err(IpcError::MalformedPayload)
         );
         let mut bad_bool = enc_status;
-        if let Some(flag) = bad_bool.get_mut(18) {
+        if let Some(flag) = bad_bool.get_mut(HEADER_LEN) {
             *flag = 2;
         }
         assert_eq!(Response::decode(&bad_bool), Err(IpcError::MalformedPayload));
