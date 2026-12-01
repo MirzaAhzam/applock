@@ -1243,17 +1243,7 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
         },
         Ok(Request::ListAppModes { nonce }) => list_app_modes_response(state, nonce),
         Ok(Request::ListActivityLog { nonce, limit }) => {
-            let entries = state
-                .lock()
-                .map(|g| {
-                    g.activity
-                        .read_recent(usize::from(limit))
-                        .into_iter()
-                        .map(|e| (e.timestamp_unix_secs, e.kind, e.target, e.result))
-                        .collect()
-                })
-                .unwrap_or_default();
-            Response::ActivityLogEntries { nonce, entries }
+            list_activity_log_response(state, nonce, limit)
         }
         Ok(Request::ClearActivityLog { nonce }) => {
             let ok = state.lock().is_ok_and(|g| g.activity.clear().is_ok());
@@ -1285,6 +1275,24 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             code: 400,
         },
     }
+}
+
+fn list_activity_log_response(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    limit: u16,
+) -> Response {
+    let entries = state
+        .lock()
+        .map(|g| {
+            g.activity
+                .read_recent(usize::from(limit))
+                .into_iter()
+                .map(|e| (e.timestamp_unix_secs, e.kind, e.target, e.result))
+                .collect()
+        })
+        .unwrap_or_default();
+    Response::ActivityLogEntries { nonce, entries }
 }
 
 fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Response {

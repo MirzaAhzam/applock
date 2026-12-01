@@ -107,7 +107,7 @@ impl LockStrings {
 }
 
 /// Externalized UI strings for the Manager window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ManagerStrings {
     /// Window title.
     pub title: String,
@@ -236,7 +236,7 @@ impl ManagerStrings {
         let map = parse_simple_toml(raw);
         let get =
             |k: &str, fallback: &str| map.get(k).cloned().unwrap_or_else(|| fallback.to_string());
-        Self {
+        let mut s = Self {
             title: get("mgr_title", "AppLock Manager"),
             unlock_prompt: get(
                 "mgr_unlock_prompt",
@@ -292,60 +292,68 @@ impl ManagerStrings {
                 "mgr_limits_disk",
                 "Reading files directly from the drive if BitLocker is turned off.",
             ),
-            tab_folders: get("mgr_tab_folders", "Folders"),
-            folders_note: get(
-                "mgr_folders_note",
-                "Quick Lock is for convenience; it hides the item and blocks normal access. It does not encrypt it, and a Windows Administrator can bypass it.",
-            ),
-            add_folder: get("mgr_add_folder", "Add folder"),
-            add_file: get("mgr_add_file", "Add file"),
-            empty_folders: get("mgr_empty_folders", "No folders or files locked yet."),
-            folder_badge: get("mgr_folder_badge", "Folder"),
-            file_badge: get("mgr_file_badge", "File"),
-            lock_action: get("mgr_lock_action", "Lock"),
-            remove_action: get("mgr_remove_action", "Remove"),
-            folder_pin_prompt: get(
-                "mgr_folder_pin_prompt",
-                "Enter PIN or password to unlock or remove",
-            ),
-            unlock_all_folders: get("mgr_unlock_all_folders", "Unlock all"),
-            repair_folders: get("mgr_repair_folders", "Repair locked folders"),
-            repair_ok: get("mgr_repair_ok", "Folder permissions checked and repaired."),
-            err_protected_system: get(
-                "mgr_err_protected_system",
-                "Cannot lock a Windows or AppLock system folder.",
-            ),
-            err_not_found: get(
-                "mgr_err_not_found",
-                "The folder or file path could not be found.",
-            ),
-            err_non_ntfs: get("mgr_err_non_ntfs", "Folder locking requires an NTFS drive."),
-            err_controlled_folder: get(
-                "mgr_err_controlled_folder",
-                "Blocked by Windows Controlled Folder Access. Allow AppLockService in Windows Security.",
-            ),
-            err_sharing_violation: get(
-                "mgr_err_sharing_violation",
-                "Close open files inside this folder and try again.",
-            ),
-            err_access_denied: get(
-                "mgr_err_access_denied",
-                "Access denied while changing folder permissions. Check ownership or run Repair.",
-            ),
-            err_verify_failed: get(
-                "mgr_err_verify_failed",
-                "Permission change could not be verified. Run Repair locked folders.",
-            ),
-            err_io: get("mgr_err_io", "Could not change folder permissions."),
-            err_service_offline: get(
-                "mgr_err_service_offline",
-                "AppLock service is not running. Start AppLockService as Administrator and retry.",
-            ),
-            onedrive_warning: get(
-                "mgr_onedrive_warning",
-                "OneDrive sync may report an error while a synced item is locked.",
-            ),
-        }
+            ..Self::default()
+        };
+        s.load_folder_strings(&map);
+        s
+    }
+
+    fn load_folder_strings(&mut self, map: &HashMap<String, String>) {
+        let get =
+            |k: &str, fallback: &str| map.get(k).cloned().unwrap_or_else(|| fallback.to_string());
+        self.tab_folders = get("mgr_tab_folders", "Folders");
+        self.folders_note = get(
+            "mgr_folders_note",
+            "Quick Lock is for convenience; it hides the item and blocks normal access. It does not encrypt it, and a Windows Administrator can bypass it.",
+        );
+        self.add_folder = get("mgr_add_folder", "Add folder");
+        self.add_file = get("mgr_add_file", "Add file");
+        self.empty_folders = get("mgr_empty_folders", "No folders or files locked yet.");
+        self.folder_badge = get("mgr_folder_badge", "Folder");
+        self.file_badge = get("mgr_file_badge", "File");
+        self.lock_action = get("mgr_lock_action", "Lock");
+        self.remove_action = get("mgr_remove_action", "Remove");
+        self.folder_pin_prompt = get(
+            "mgr_folder_pin_prompt",
+            "Enter PIN or password to unlock or remove",
+        );
+        self.unlock_all_folders = get("mgr_unlock_all_folders", "Unlock all");
+        self.repair_folders = get("mgr_repair_folders", "Repair locked folders");
+        self.repair_ok = get("mgr_repair_ok", "Folder permissions checked and repaired.");
+        self.err_protected_system = get(
+            "mgr_err_protected_system",
+            "Cannot lock a Windows or AppLock system folder.",
+        );
+        self.err_not_found = get(
+            "mgr_err_not_found",
+            "The folder or file path could not be found.",
+        );
+        self.err_non_ntfs = get("mgr_err_non_ntfs", "Folder locking requires an NTFS drive.");
+        self.err_controlled_folder = get(
+            "mgr_err_controlled_folder",
+            "Blocked by Windows Controlled Folder Access. Allow AppLockService in Windows Security.",
+        );
+        self.err_sharing_violation = get(
+            "mgr_err_sharing_violation",
+            "Close open files inside this folder and try again.",
+        );
+        self.err_access_denied = get(
+            "mgr_err_access_denied",
+            "Access denied while changing folder permissions. Check ownership or run Repair.",
+        );
+        self.err_verify_failed = get(
+            "mgr_err_verify_failed",
+            "Permission change could not be verified. Run Repair locked folders.",
+        );
+        self.err_io = get("mgr_err_io", "Could not change folder permissions.");
+        self.err_service_offline = get(
+            "mgr_err_service_offline",
+            "AppLock service is not running. Start AppLockService as Administrator and retry.",
+        );
+        self.onedrive_warning = get(
+            "mgr_onedrive_warning",
+            "OneDrive sync may report an error while a synced item is locked.",
+        );
     }
 }
 

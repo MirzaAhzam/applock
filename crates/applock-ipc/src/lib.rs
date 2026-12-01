@@ -367,43 +367,50 @@ impl fmt::Debug for Request {
                 .field("nonce", nonce)
                 .field("target_pid", target_pid)
                 .finish(),
-            Self::ListLockedPaths { nonce } => f
-                .debug_struct("ListLockedPaths")
-                .field("nonce", nonce)
-                .finish(),
-            Self::LockPath { nonce, path } => f
-                .debug_struct("LockPath")
-                .field("nonce", nonce)
-                .field("path", path)
-                .finish(),
-            Self::UnlockPath { nonce, path, .. } => f
-                .debug_struct("UnlockPath")
-                .field("nonce", nonce)
-                .field("path", path)
-                .field("secret", &"[REDACTED]")
-                .finish(),
-            Self::RemoveLockedPath { nonce, path, .. } => f
-                .debug_struct("RemoveLockedPath")
-                .field("nonce", nonce)
-                .field("path", path)
-                .field("secret", &"[REDACTED]")
-                .finish(),
-            Self::UnlockAllPaths { nonce, .. } => f
-                .debug_struct("UnlockAllPaths")
-                .field("nonce", nonce)
-                .field("secret", &"[REDACTED]")
-                .finish(),
-            Self::LockPathDetailed { nonce, path } => f
-                .debug_struct("LockPathDetailed")
-                .field("nonce", nonce)
-                .field("path", path)
-                .finish(),
-            Self::RepairLockedPaths { nonce, .. } => f
-                .debug_struct("RepairLockedPaths")
-                .field("nonce", nonce)
-                .field("secret", &"[REDACTED]")
-                .finish(),
+            other => fmt_vault_request(other, f),
         }
+    }
+}
+
+fn fmt_vault_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match req {
+        Request::ListLockedPaths { nonce } => f
+            .debug_struct("ListLockedPaths")
+            .field("nonce", nonce)
+            .finish(),
+        Request::LockPath { nonce, path } => f
+            .debug_struct("LockPath")
+            .field("nonce", nonce)
+            .field("path", path)
+            .finish(),
+        Request::UnlockPath { nonce, path, .. } => f
+            .debug_struct("UnlockPath")
+            .field("nonce", nonce)
+            .field("path", path)
+            .field("secret", &"[REDACTED]")
+            .finish(),
+        Request::RemoveLockedPath { nonce, path, .. } => f
+            .debug_struct("RemoveLockedPath")
+            .field("nonce", nonce)
+            .field("path", path)
+            .field("secret", &"[REDACTED]")
+            .finish(),
+        Request::UnlockAllPaths { nonce, .. } => f
+            .debug_struct("UnlockAllPaths")
+            .field("nonce", nonce)
+            .field("secret", &"[REDACTED]")
+            .finish(),
+        Request::LockPathDetailed { nonce, path } => f
+            .debug_struct("LockPathDetailed")
+            .field("nonce", nonce)
+            .field("path", path)
+            .finish(),
+        Request::RepairLockedPaths { nonce, .. } => f
+            .debug_struct("RepairLockedPaths")
+            .field("nonce", nonce)
+            .field("secret", &"[REDACTED]")
+            .finish(),
+        _ => Ok(()),
     }
 }
 
@@ -698,18 +705,7 @@ impl Request {
                 Ok(Self::ListLockedApps { nonce })
             }
             5 => decode_set_app_locked(nonce, rest),
-            6 => {
-                let (curr, tail) = read_bytes(rest)?;
-                let (new_s, end) = read_bytes(tail)?;
-                if !end.is_empty() {
-                    return Err(IpcError::TrailingBytes);
-                }
-                Ok(Self::ChangePin {
-                    nonce,
-                    current_secret: curr.to_vec(),
-                    new_secret: new_s.to_vec(),
-                })
-            }
+            6 => decode_change_pin(nonce, rest),
             7 => decode_set_app_mode(nonce, rest),
             8 => {
                 if !rest.is_empty() {
@@ -753,7 +749,7 @@ impl Request {
                 let target_pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
                 Ok(Self::CancelLock { nonce, target_pid })
             }
-            14..=18 => decode_vault_request(kind, nonce, rest),
+            14..=20 => decode_vault_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -878,13 +874,28 @@ impl Response {
                 out.extend_from_slice(nonce);
                 out.push(u8::from(*configured));
             }
+            Self::Ack { nonce, ok } => {
+                out.push(105);
+                out.extend_from_slice(nonce);
+                out.push(u8::from(*ok));
+            }
+            other => other.encode_extra_response(&mut out)?,
+        }
+        if out.len() > MAX_MESSAGE_BYTES {
+            return Err(IpcError::InvalidLength);
+        }
+        Ok(out)
+    }
+
+    fn encode_extra_response(&self, out: &mut Vec<u8>) -> Result<(), IpcError> {
+        match self {
             Self::LockedPaths { nonce, paths } => {
                 out.push(110);
                 out.extend_from_slice(nonce);
                 let count = u16::try_from(paths.len()).map_err(|_| IpcError::InvalidLength)?;
                 out.extend_from_slice(&count.to_le_bytes());
                 for (path, is_dir, locked) in paths {
-                    write_bytes(&mut out, path.as_bytes())?;
+                    write_bytes(out, path.as_bytes())?;
                     out.push(u8::from(*is_dir));
                     out.push(u8::from(*locked));
                 }
@@ -893,12 +904,7 @@ impl Response {
                 out.push(109);
                 out.extend_from_slice(nonce);
                 out.extend_from_slice(&pid.to_le_bytes());
-                write_bytes(&mut out, app_id.as_bytes())?;
-            }
-            Self::Ack { nonce, ok } => {
-                out.push(105);
-                out.extend_from_slice(nonce);
-                out.push(u8::from(*ok));
+                write_bytes(out, app_id.as_bytes())?;
             }
             Self::VaultStatus {
                 nonce,
@@ -912,18 +918,16 @@ impl Response {
                 out.push(u8::from(*ok));
                 out.extend_from_slice(&win32_code.to_le_bytes());
                 out.extend_from_slice(&repaired_count.to_le_bytes());
-                write_bytes(&mut out, reason_tag.as_bytes())?;
+                write_bytes(out, reason_tag.as_bytes())?;
             }
             Self::Error { nonce, code } => {
                 out.push(255);
                 out.extend_from_slice(nonce);
                 out.extend_from_slice(&code.to_le_bytes());
             }
+            _ => return Err(IpcError::MalformedPayload),
         }
-        if out.len() > MAX_MESSAGE_BYTES {
-            return Err(IpcError::InvalidLength);
-        }
-        Ok(out)
+        Ok(())
     }
 
     /// Decodes a `Response` from raw bytes with strict validation.
@@ -1014,6 +1018,19 @@ impl Response {
             other => Err(IpcError::UnknownKind(other)),
         }
     }
+}
+
+fn decode_change_pin(nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
+    let (curr, tail) = read_bytes(rest)?;
+    let (new_s, end) = read_bytes(tail)?;
+    if !end.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    Ok(Request::ChangePin {
+        nonce,
+        current_secret: curr.to_vec(),
+        new_secret: new_s.to_vec(),
+    })
 }
 
 fn decode_vault_status(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
