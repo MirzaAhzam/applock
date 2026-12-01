@@ -300,13 +300,13 @@ impl VaultPrivilegeGuard {
             };
         }
         // SAFETY: `imp_tok` is a valid impersonation token.
-        let imp_ok = unsafe { ImpersonateLoggedOnUser(imp_tok) };
+        let bound_ok = unsafe { ImpersonateLoggedOnUser(imp_tok) };
         // SAFETY: `imp_tok` is closed cleanly after binding to the current thread.
         unsafe {
             let _ = CloseHandle(imp_tok);
         }
         Self {
-            owns_impersonation: imp_ok != 0,
+            owns_impersonation: bound_ok != 0,
         }
     }
 }
@@ -1152,9 +1152,10 @@ pub fn quick_unlock_path_verified(
             context: "path_exists_privileged",
         });
     }
-    let resolved_path = canonicalize_lock_path(&path.to_string_lossy())
-        .map(|c| std::path::PathBuf::from(c.canonical_path))
-        .unwrap_or_else(|_| path.to_path_buf());
+    let resolved_path = canonicalize_lock_path(&path.to_string_lossy()).map_or_else(
+        |_| path.to_path_buf(),
+        |c| std::path::PathBuf::from(c.canonical_path),
+    );
     let path_w = to_win32_path_wide(&resolved_path);
     // SAFETY: `path_w` is null-terminated.
     let cur_attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
