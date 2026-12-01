@@ -14,8 +14,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-    SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, GetSecurityInfo,
+    SetNamedSecurityInfoW, SetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     AccessCheck, AdjustTokenPrivileges, CreateRestrictedToken, CreateWellKnownSid, DuplicateToken,
@@ -58,10 +58,15 @@ use crate::{to_wide_null, WinError};
 /// SDDL string revision (`SDDL_REVISION_1`).
 const SDDL_REVISION_1: u32 = 1;
 
-/// Blocks interactive local users (`BU`, `IU`) while keeping `SYSTEM` (`SY`) full control
-/// without matching `SYSTEM` via `Authenticated Users` (`AU`).
-const SDDL_QUICK_LOCK_DIR: &str = "D:P(D;OICI;GRGWGXSD;;;BU)(D;OICI;GRGWGXSD;;;IU)(A;OICI;FA;;;SY)";
-const SDDL_QUICK_LOCK_FILE: &str = "D:P(D;;GRGWGXSD;;;BU)(D;;GRGWGXSD;;;IU)(A;;FA;;;SY)";
+/// Blocks users (`AU`, `BU`, `IU`) while keeping `SYSTEM` (`SY`) full control and preserving
+/// `WRITE_DAC` / `WRITE_OWNER` so the privileged service handle can always restore permissions.
+const SDDL_QUICK_LOCK_DIR: &str =
+    "D:P(D;OICI;GRGWGXSD;;;AU)(D;OICI;GRGWGXSD;;;BU)(D;OICI;GRGWGXSD;;;IU)(A;OICI;FA;;;SY)";
+const SDDL_QUICK_LOCK_FILE: &str =
+    "D:P(D;;GRGWGXSD;;;AU)(D;;GRGWGXSD;;;BU)(D;;GRGWGXSD;;;IU)(A;;FA;;;SY)";
+const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
+const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
+const WRITE_OWNER_ACCESS: u32 = 0x0008_0000;
 /// Restores normal inherited access for `SYSTEM`, `Administrators`, and `Authenticated Users`.
 const SDDL_QUICK_UNLOCK: &str = "D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)";
 
@@ -316,10 +321,11 @@ pub fn canonicalize_lock_path(raw: &str) -> Result<CanonicalTarget, WinError> {
             context: "empty target path",
         });
     }
+    enable_vault_privileges();
     let path_w = to_win32_path_wide(Path::new(&norm));
     // SAFETY: `path_w` is null-terminated; `FILE_READ_ATTRIBUTES` + `FILE_FLAG_BACKUP_SEMANTICS`
     // opens files and directories without requiring Read/Write data access.
-    let handle = unsafe {
+    let mut handle = unsafe {
         CreateFileW(
             path_w.as_ptr(),
             FILE_READ_ATTRIBUTES,
@@ -330,6 +336,21 @@ pub fn canonicalize_lock_path(raw: &str) -> Result<CanonicalTarget, WinError> {
             ptr::null_mut(),
         )
     };
+    if handle == INVALID_HANDLE_VALUE {
+        // Fallback: desired access 0 queries metadata even when FILE_READ_ATTRIBUTES is denied.
+        // SAFETY: `path_w` is null-terminated; zero access triggers handle-only open.
+        handle = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                ptr::null_mut(),
+            )
+        };
+    }
     if handle == INVALID_HANDLE_VALUE {
         return Err(WinError {
             // SAFETY: `GetLastError` has no preconditions.
@@ -513,6 +534,76 @@ fn sddl_string_from_sd(sd: PSECURITY_DESCRIPTOR, sec_info: u32) -> Result<String
     Ok(sddl)
 }
 
+fn open_backup_handle(path_w: &[u16], desired_access: u32) -> Option<HANDLE> {
+    // SAFETY: `path_w` is null-terminated; `FILE_FLAG_BACKUP_SEMANTICS` leverages enabled
+    // backup/restore privileges to inspect or modify DACLs regardless of user Deny ACEs.
+    let h = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            desired_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if h != INVALID_HANDLE_VALUE && !h.is_null() {
+        Some(h)
+    } else {
+        None
+    }
+}
+
+fn read_security_descriptor(
+    path_w: &[u16],
+    sec_info: u32,
+) -> Result<PSECURITY_DESCRIPTOR, WinError> {
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    if let Some(h) = open_backup_handle(path_w, READ_CONTROL_ACCESS) {
+        // SAFETY: `h` is a valid handle opened with `READ_CONTROL` and closed immediately below.
+        let status = unsafe {
+            GetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                sec_info,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        };
+        // SAFETY: `h` is valid.
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if status == ERROR_SUCCESS && !sd.is_null() {
+            return Ok(sd);
+        }
+    }
+    // SAFETY: `path_w` is null-terminated; `sd` is freed by the caller via `LocalFree`.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            sec_info,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS || sd.is_null() {
+        return Err(WinError {
+            code: status,
+            context: "GetNamedSecurityInfoW",
+        });
+    }
+    Ok(sd)
+}
+
 /// Captures `(dacl_sddl, owner_sddl, attrs)` for `path` using service privileges.
 ///
 /// # Errors
@@ -530,35 +621,22 @@ pub fn capture_security_and_attrs(path: &Path) -> Result<(String, Option<String>
         });
     }
 
-    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `path_w` is null-terminated; `sd` is freed via `LocalFree` below.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            path_w.as_ptr(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &raw mut sd,
-        )
-    };
-    if status != ERROR_SUCCESS || sd.is_null() {
-        if status == ERROR_INVALID_FUNCTION || status == ERROR_NOT_SUPPORTED {
+    let sd = match read_security_descriptor(
+        &path_w,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+    ) {
+        Ok(sd) => sd,
+        Err(e) if e.code == ERROR_INVALID_FUNCTION || e.code == ERROR_NOT_SUPPORTED => {
             return Ok((String::new(), None, attrs));
         }
-        return Err(WinError {
-            code: status,
-            context: "GetNamedSecurityInfoW",
-        });
-    }
+        Err(e) => return Err(e),
+    };
 
     let dacl_res = sddl_string_from_sd(sd, DACL_SECURITY_INFORMATION);
     let owner_sddl = sddl_string_from_sd(sd, OWNER_SECURITY_INFORMATION)
         .ok()
         .filter(|s| s.starts_with("O:"));
-    // SAFETY: `sd` was allocated by `GetNamedSecurityInfoW`.
+    // SAFETY: `sd` was allocated by `GetSecurityInfo` or `GetNamedSecurityInfoW`.
     unsafe {
         let _ = LocalFree(sd as HLOCAL);
     }
@@ -617,26 +695,10 @@ pub fn access_check_standard_user(path: &Path) -> Result<bool, WinError> {
 
 fn access_check_with_token(path: &Path, token: HANDLE) -> Result<bool, WinError> {
     let path_w = to_win32_path_wide(path);
-    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `path_w` is null-terminated; `sd` is freed via `LocalFree` below.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            path_w.as_ptr(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &raw mut sd,
-        )
-    };
-    if status != ERROR_SUCCESS || sd.is_null() {
-        return Err(WinError {
-            code: status,
-            context: "GetNamedSecurityInfoW(AccessCheck)",
-        });
-    }
+    let sd = read_security_descriptor(
+        &path_w,
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+    )?;
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
         GenericWrite: FILE_GENERIC_WRITE,
@@ -787,6 +849,31 @@ fn restore_owner_sddl(object_wide: &[u16], owner_sddl: &str) {
     let got_owner =
         unsafe { GetSecurityDescriptorOwner(sd, &raw mut owner_sid, &raw mut defaulted) };
     if got_owner != 0 && !owner_sid.is_null() {
+        if let Some(h) = open_backup_handle(object_wide, WRITE_OWNER_ACCESS) {
+            // SAFETY: `h` is open with `WRITE_OWNER` and `owner_sid` points inside `sd`.
+            let status = unsafe {
+                SetSecurityInfo(
+                    h,
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    owner_sid,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            // SAFETY: `h` is valid.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            if status == ERROR_SUCCESS {
+                // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+                unsafe {
+                    let _ = LocalFree(sd as HLOCAL);
+                }
+                return;
+            }
+        }
         // SAFETY: `object_wide` is null-terminated and `owner_sid` points inside `sd`.
         unsafe {
             let _ = SetNamedSecurityInfoW(
@@ -943,10 +1030,6 @@ pub fn quick_unlock_path_verified(
         let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), tmp) };
     }
 
-    if let Some(owner) = saved_owner {
-        restore_owner_sddl(&path_w, owner);
-    }
-
     let safe_sddl = saved_sddl
         .map(str::trim)
         .filter(|s| !s.is_empty() && !is_applock_deny_sddl(s));
@@ -974,6 +1057,10 @@ pub fn quick_unlock_path_verified(
             }
             Err(e) => last_acl_err = Some(e),
         }
+    }
+
+    if let Some(owner) = saved_owner {
+        restore_owner_sddl(&path_w, owner);
     }
 
     if !restored_ok && is_supported_vault_filesystem(path) {
@@ -1053,6 +1140,42 @@ pub fn quick_unlock_path(path: &Path) -> Result<(), WinError> {
     quick_unlock_path_reversible(path, None, None)
 }
 
+unsafe fn write_dacl_to_object(object_wide: &[u16], flags: u32, dacl: *mut ACL) -> u32 {
+    if let Some(h) = open_backup_handle(object_wide, WRITE_DAC_ACCESS) {
+        // SAFETY: caller guarantees `dacl` points to a valid ACL; `h` is closed below.
+        let st = unsafe {
+            SetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                flags,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        // SAFETY: `h` is valid.
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if st == ERROR_SUCCESS {
+            return st;
+        }
+    }
+    // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
+    unsafe {
+        SetNamedSecurityInfoW(
+            object_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            flags,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    }
+}
+
 fn apply_sddl_to_file_object(
     object_wide: &[u16],
     sddl: &str,
@@ -1106,18 +1229,8 @@ fn apply_sddl_to_file_object(
         } else {
             UNPROTECTED_DACL_SECURITY_INFORMATION
         };
-    // SAFETY: `object_wide` is null-terminated and `dacl` points inside `sd`.
-    let set_status = unsafe {
-        SetNamedSecurityInfoW(
-            object_wide.as_ptr(),
-            SE_FILE_OBJECT,
-            flags,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            dacl,
-            ptr::null_mut(),
-        )
-    };
+    // SAFETY: `object_wide` is null-terminated and `dacl` points inside live `sd`.
+    let set_status = unsafe { write_dacl_to_object(object_wide, flags, dacl) };
     // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
     unsafe {
         let _ = LocalFree(sd as HLOCAL);
