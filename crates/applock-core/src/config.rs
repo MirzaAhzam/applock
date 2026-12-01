@@ -745,7 +745,7 @@ mod tests {
         let mut v2 = Vec::new();
         v2.extend_from_slice(CONFIG_MAGIC);
         v2.extend_from_slice(&2_u16.to_le_bytes());
-        v2.extend_from_slice(&v3[6..19]); // auth + lockout + app_count
+        v2.extend_from_slice(&v3[6..17]); // auth + lockout + app_count
         v2.extend_from_slice(&1_u32.to_le_bytes()); // path_count
         write_str(&mut v2, r"C:\Users\Test\V2Dir")?;
         v2.push(1); // is_dir
