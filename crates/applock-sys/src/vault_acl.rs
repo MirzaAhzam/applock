@@ -820,7 +820,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    fn access_check_path(path: &Path, token: windows_sys::Win32::Foundation::HANDLE) -> Result<bool, WinError> {
+    fn access_check_path(
+        path: &Path,
+        token: windows_sys::Win32::Foundation::HANDLE,
+    ) -> Result<bool, WinError> {
         use windows_sys::Win32::Security::{
             AccessCheck, MapGenericMask, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
             OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
@@ -889,7 +892,8 @@ mod tests {
         Ok(access_status != 0)
     }
 
-    fn make_restricted_standard_token() -> Result<windows_sys::Win32::Foundation::HANDLE, WinError> {
+    fn make_restricted_standard_token() -> Result<windows_sys::Win32::Foundation::HANDLE, WinError>
+    {
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Security::{
             CreateRestrictedToken, CreateWellKnownSid, DuplicateToken, SecurityImpersonation,
