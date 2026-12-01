@@ -1,6 +1,7 @@
 //! NTFS Quick Lock (ACL deny + Hidden/System attributes), native file/folder pickers,
 //! and Explorer right-click shell verb registration (`FR-VAULT-01`, `FR-VAULT-02`).
 
+use std::cell::Cell;
 use std::fmt;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
@@ -19,13 +20,13 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     AccessCheck, AdjustTokenPrivileges, CreateRestrictedToken, CreateWellKnownSid, DuplicateToken,
-    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, LookupPrivilegeValueW, MapGenericMask,
-    SecurityImpersonation, WinBuiltinAdministratorsSid, ACL, DACL_SECURITY_INFORMATION,
-    DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ImpersonateLoggedOnUser,
+    LookupPrivilegeValueW, MapGenericMask, RevertToSelf, SecurityImpersonation,
+    WinBuiltinAdministratorsSid, ACL, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
+    PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED,
+    SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
@@ -173,22 +174,7 @@ fn to_win32_path_wide(path: &Path) -> Vec<u16> {
     }
 }
 
-/// Enables `SeBackupPrivilege`, `SeRestorePrivilege`, `SeTakeOwnershipPrivilege`, and
-/// `SeSecurityPrivilege` on the current process token so `applock-service` can inspect and
-/// restore locked items even when user DACLs or missing `SYSTEM` ACEs would otherwise block it.
-pub fn enable_vault_privileges() {
-    let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` is closed before returning.
-    let opened = unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &raw mut token,
-        )
-    };
-    if opened == 0 || token.is_null() {
-        return;
-    }
+fn enable_privileges_on_token(token: HANDLE) {
     let priv_names = [
         "SeBackupPrivilege",
         "SeRestorePrivilege",
@@ -207,7 +193,7 @@ pub fn enable_vault_privileges() {
                     Attributes: SE_PRIVILEGE_ENABLED,
                 }],
             };
-            // SAFETY: `token` is opened with `TOKEN_ADJUST_PRIVILEGES`; `tp` holds 1 entry.
+            // SAFETY: `token` allows privilege adjustment; `tp` holds 1 entry.
             unsafe {
                 let _ = AdjustTokenPrivileges(
                     token,
@@ -220,16 +206,118 @@ pub fn enable_vault_privileges() {
             }
         }
     }
+}
+
+/// Enables `SeBackupPrivilege`, `SeRestorePrivilege`, `SeTakeOwnershipPrivilege`, and
+/// `SeSecurityPrivilege` on the current process token so `applock-service` can inspect and
+/// restore locked items even when user DACLs or missing `SYSTEM` ACEs would otherwise block it.
+pub fn enable_vault_privileges() {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` is closed before returning.
+    let opened = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &raw mut token,
+        )
+    };
+    if opened == 0 || token.is_null() {
+        return;
+    }
+    enable_privileges_on_token(token);
     // SAFETY: `token` is a valid handle owned by this function.
     unsafe {
         let _ = CloseHandle(token);
     }
 }
 
+thread_local! {
+    static VAULT_PRIV_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct VaultPrivilegeGuard {
+    owns_impersonation: bool,
+}
+
+impl VaultPrivilegeGuard {
+    fn acquire() -> Self {
+        let depth = VAULT_PRIV_DEPTH.with(Cell::get);
+        VAULT_PRIV_DEPTH.with(|c| c.set(depth.saturating_add(1)));
+        if depth > 0 {
+            return Self { owns_impersonation: false };
+        }
+        let mut proc_tok: HANDLE = ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` is valid; `proc_tok` is closed before returning.
+        let opened = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &raw mut proc_tok,
+            )
+        };
+        if opened == 0 || proc_tok.is_null() {
+            return Self { owns_impersonation: false };
+        }
+        let mut dup_tok: HANDLE = ptr::null_mut();
+        // SAFETY: `proc_tok` is valid; creates an independent duplicated primary token.
+        let r_ok = unsafe {
+            CreateRestrictedToken(
+                proc_tok,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                &raw mut dup_tok,
+            )
+        };
+        // SAFETY: `proc_tok` is valid.
+        unsafe {
+            let _ = CloseHandle(proc_tok);
+        }
+        if r_ok == 0 || dup_tok.is_null() {
+            return Self { owns_impersonation: false };
+        }
+        enable_privileges_on_token(dup_tok);
+        let mut imp_tok: HANDLE = ptr::null_mut();
+        // SAFETY: `dup_tok` is a valid primary token; produces a thread impersonation token.
+        let d_ok = unsafe { DuplicateToken(dup_tok, SecurityImpersonation, &raw mut imp_tok) };
+        // SAFETY: `dup_tok` is valid.
+        unsafe {
+            let _ = CloseHandle(dup_tok);
+        }
+        if d_ok == 0 || imp_tok.is_null() {
+            return Self { owns_impersonation: false };
+        }
+        // SAFETY: `imp_tok` is a valid impersonation token.
+        let imp_ok = unsafe { ImpersonateLoggedOnUser(imp_tok) };
+        // SAFETY: `imp_tok` is closed cleanly after binding to the current thread.
+        unsafe {
+            let _ = CloseHandle(imp_tok);
+        }
+        Self { owns_impersonation: imp_ok != 0 }
+    }
+}
+
+impl Drop for VaultPrivilegeGuard {
+    fn drop(&mut self) {
+        let depth = VAULT_PRIV_DEPTH.with(Cell::get);
+        VAULT_PRIV_DEPTH.with(|c| c.set(depth.saturating_sub(1)));
+        if self.owns_impersonation {
+            // SAFETY: Ends thread-scoped privilege impersonation started at outer `acquire`.
+            unsafe {
+                let _ = RevertToSelf();
+            }
+        }
+    }
+}
+
 /// Checks whether `path` exists using service backup privileges and `\\?\` long-path support.
 #[must_use]
 pub fn path_exists_privileged(path: &Path) -> bool {
-    enable_vault_privileges();
+    let _priv_guard = VaultPrivilegeGuard::acquire();
     let path_w = to_win32_path_wide(path);
     // SAFETY: `path_w` is null-terminated; `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`
     // opens files, dirs, and junctions without requiring data read/write access.
@@ -269,7 +357,7 @@ pub fn is_applock_deny_sddl(sddl: &str) -> bool {
 /// Returns `true` if `path` currently carries an `AppLock` Deny ACE on disk.
 #[must_use]
 pub fn has_applock_deny_ace(path: &Path) -> bool {
-    enable_vault_privileges();
+    let _priv_guard = VaultPrivilegeGuard::acquire();
     capture_sddl_and_attrs(path).is_ok_and(|(sddl, _)| is_applock_deny_sddl(&sddl))
 }
 
@@ -325,7 +413,7 @@ pub fn canonicalize_lock_path(raw: &str) -> Result<CanonicalTarget, WinError> {
             context: "empty target path",
         });
     }
-    enable_vault_privileges();
+    let _priv_guard = VaultPrivilegeGuard::acquire();
     let path_w = to_win32_path_wide(Path::new(&norm));
     // SAFETY: `path_w` is null-terminated; `FILE_READ_ATTRIBUTES` + `FILE_FLAG_BACKUP_SEMANTICS`
     // opens files and directories without requiring Read/Write data access.
@@ -627,7 +715,7 @@ fn read_security_descriptor(
 /// # Errors
 /// Returns `WinError` if attributes or security descriptor queries fail.
 pub fn capture_security_and_attrs(path: &Path) -> Result<(String, Option<String>, u32), WinError> {
-    enable_vault_privileges();
+    let _priv_guard = VaultPrivilegeGuard::acquire();
     let path_w = to_win32_path_wide(path);
     // SAFETY: `path_w` is null-terminated.
     let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
@@ -702,7 +790,7 @@ fn classify_win_error(err: &WinError, path: &Path) -> VaultAclError {
 /// # Errors
 /// Returns `WinError` if security descriptor or token checks fail.
 pub fn access_check_standard_user(path: &Path) -> Result<bool, WinError> {
-    enable_vault_privileges();
+    let _priv_guard = VaultPrivilegeGuard::acquire();
     let token = create_restricted_standard_token()?;
     let res = access_check_with_token(path, token);
     // SAFETY: `token` is a valid handle returned by `create_restricted_standard_token`.
@@ -919,7 +1007,7 @@ fn restore_owner_sddl(object_wide: &[u16], owner_sddl: &str) {
 /// Returns `VaultAclError` if safety guardrails, privileges, NTFS check, ACL update, or
 /// post-lock verification fails (any partial ACL change is rolled back).
 pub fn quick_lock_path_verified(path: &Path) -> Result<LockedSecuritySnapshot, VaultAclError> {
-    enable_vault_privileges();
+    let _priv_guard = VaultPrivilegeGuard::acquire();
     if !is_safe_lockable_path(path) {
         return Err(VaultAclError {
             kind: VaultErrorKind::ProtectedSystemPath,
@@ -1013,6 +1101,28 @@ pub fn quick_lock_path_verified(path: &Path) -> Result<LockedSecuritySnapshot, V
     })
 }
 
+fn restore_attrs_after_unlock(path_w: &[u16], cur_attrs: u32, saved_attrs: Option<u32>) {
+    if let Some(orig) = saved_attrs {
+        let final_attrs = if orig == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            orig
+        };
+        // SAFETY: `path_w` is null-terminated.
+        let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), final_attrs) };
+    } else if cur_attrs != INVALID_FILE_ATTRIBUTES {
+        let cleaned =
+            cur_attrs & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY);
+        let final_attrs = if cleaned == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleaned
+        };
+        // SAFETY: `path_w` is null-terminated.
+        let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), final_attrs) };
+    }
+}
+
 /// Restores the original DACL, owner, and attributes, verifying via `AccessCheck` that
 /// standard user access is genuinely restored.
 ///
@@ -1024,7 +1134,7 @@ pub fn quick_unlock_path_verified(
     saved_owner: Option<&str>,
     saved_attrs: Option<u32>,
 ) -> Result<(), VaultAclError> {
-    enable_vault_privileges();
+    let _priv_guard = VaultPrivilegeGuard::acquire();
     if !path_exists_privileged(path) {
         return Err(VaultAclError {
             kind: VaultErrorKind::PathNotFound,
@@ -1032,7 +1142,10 @@ pub fn quick_unlock_path_verified(
             context: "path_exists_privileged",
         });
     }
-    let path_w = to_win32_path_wide(path);
+    let resolved_path = canonicalize_lock_path(&path.to_string_lossy())
+        .map(|c| std::path::PathBuf::from(c.canonical_path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let path_w = to_win32_path_wide(&resolved_path);
     // SAFETY: `path_w` is null-terminated.
     let cur_attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
     if cur_attrs != INVALID_FILE_ATTRIBUTES
@@ -1060,7 +1173,7 @@ pub fn quick_unlock_path_verified(
         let protected = sddl.starts_with("D:P");
         match apply_sddl_to_file_object(&path_w, sddl, protected) {
             Ok(()) => {
-                if matches!(access_check_standard_user(path), Ok(true)) {
+                if matches!(access_check_standard_user(&resolved_path), Ok(true)) {
                     restored_ok = true;
                 }
             }
@@ -1071,7 +1184,7 @@ pub fn quick_unlock_path_verified(
     if !restored_ok {
         match apply_sddl_to_file_object(&path_w, SDDL_QUICK_UNLOCK, false) {
             Ok(()) => {
-                if matches!(access_check_standard_user(path), Ok(true)) {
+                if matches!(access_check_standard_user(&resolved_path), Ok(true)) {
                     restored_ok = true;
                 }
             }
@@ -1083,7 +1196,7 @@ pub fn quick_unlock_path_verified(
         restore_owner_sddl(&path_w, owner);
     }
 
-    if !restored_ok && is_supported_vault_filesystem(path) {
+    if !restored_ok && is_supported_vault_filesystem(&resolved_path) {
         if let Some(err) = last_acl_err {
             return Err(classify_win_error(&err, path));
         }
@@ -1094,25 +1207,7 @@ pub fn quick_unlock_path_verified(
         });
     }
 
-    if let Some(orig) = saved_attrs {
-        let final_attrs = if orig == 0 {
-            FILE_ATTRIBUTE_NORMAL
-        } else {
-            orig
-        };
-        // SAFETY: `path_w` is null-terminated.
-        let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), final_attrs) };
-    } else if cur_attrs != INVALID_FILE_ATTRIBUTES {
-        let cleaned =
-            cur_attrs & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY);
-        let final_attrs = if cleaned == 0 {
-            FILE_ATTRIBUTE_NORMAL
-        } else {
-            cleaned
-        };
-        // SAFETY: `path_w` is null-terminated.
-        let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), final_attrs) };
-    }
+    restore_attrs_after_unlock(&path_w, cur_attrs, saved_attrs);
     Ok(())
 }
 
@@ -1793,8 +1888,7 @@ mod tests {
     fn step1_reproduce_with_real_local_standard_user() {
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Security::{
-            ImpersonateLoggedOnUser, LogonUserW, RevertToSelf, LOGON32_LOGON_INTERACTIVE,
-            LOGON32_PROVIDER_DEFAULT,
+            LogonUserW, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT,
         };
 
         let user = "applk_ci";

@@ -634,7 +634,6 @@ fn reconcile_pending_journal(guard: &mut ServiceState, j_path: &Path) -> bool {
 }
 
 fn reconcile_vault_on_startup(state: &Arc<Mutex<ServiceState>>) {
-    enable_vault_privileges();
     let Ok(mut guard) = state.lock() else {
         return;
     };
@@ -747,7 +746,6 @@ fn handle_lock_path_detailed(
     state: &Arc<Mutex<ServiceState>>,
     raw_path: &str,
 ) -> (bool, u32, &'static str) {
-    enable_vault_privileges();
     let norm = normalize_target_path(raw_path);
     let target = Path::new(&norm);
     let j_path = state
@@ -858,7 +856,6 @@ fn handle_unlock_path(
     if !allowed {
         return PathActionOutcome::AuthFailed(lockout_secs);
     }
-    enable_vault_privileges();
     let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
     let (j_path, saved_sddl, saved_owner, saved_attrs, stored_path) = {
         let Ok(guard) = state.lock() else {
@@ -942,7 +939,6 @@ fn handle_remove_locked_path(
     if !allowed {
         return PathActionOutcome::AuthFailed(lockout_secs);
     }
-    enable_vault_privileges();
     let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
     let (saved_sddl, saved_owner, saved_attrs, stored_path, entry_locked) = {
         let Ok(guard) = state.lock() else {
@@ -1005,7 +1001,6 @@ fn handle_unlock_all_paths(state: &Arc<Mutex<ServiceState>>, secret: &[u8]) -> P
     if !allowed {
         return PathActionOutcome::AuthFailed(lockout_secs);
     }
-    enable_vault_privileges();
     let Ok(mut guard) = state.lock() else {
         return PathActionOutcome::IoFailed;
     };
@@ -1105,7 +1100,6 @@ fn handle_repair_locked_paths(
             lockout_remaining_secs,
         };
     }
-    enable_vault_privileges();
     let Ok(mut guard) = state.lock() else {
         return Response::VaultStatus {
             nonce,
@@ -1352,6 +1346,7 @@ fn run_service(args: &[String]) -> ExitCode {
         tamper_locked,
         pending_pids: HashMap::new(),
     }));
+    enable_vault_privileges();
     reconcile_vault_on_startup(&state);
 
     spawn_pipe_server(Arc::clone(&state));
