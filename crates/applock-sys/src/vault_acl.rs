@@ -820,6 +820,408 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    fn access_check_path(path: &Path, token: windows_sys::Win32::Foundation::HANDLE) -> Result<bool, WinError> {
+        use windows_sys::Win32::Security::{
+            AccessCheck, MapGenericMask, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        };
+
+        let path_w = to_wide_null(&path.to_string_lossy());
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `path_w` is null-terminated; `sd` is freed with `LocalFree`.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        };
+        if status != ERROR_SUCCESS || sd.is_null() {
+            return Err(WinError {
+                code: status,
+                context: "GetNamedSecurityInfoW(AccessCheck)",
+            });
+        }
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ,
+            GenericWrite: FILE_GENERIC_WRITE,
+            GenericExecute: FILE_GENERIC_EXECUTE,
+            GenericAll: FILE_ALL_ACCESS,
+        };
+        let mut desired: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        // SAFETY: `mapping` is initialized.
+        unsafe { MapGenericMask(&raw mut desired, &raw const mapping) };
+        let mut priv_set: PRIVILEGE_SET = unsafe { zeroed() };
+        let mut priv_len = u32::try_from(size_of::<PRIVILEGE_SET>()).unwrap_or(0);
+        let mut granted: u32 = 0;
+        let mut access_status: i32 = 0;
+        // SAFETY: `sd` and `token` are valid handles/descriptors; `priv_set` matches `priv_len`.
+        let ok = unsafe {
+            AccessCheck(
+                sd,
+                token,
+                desired,
+                &raw const mapping,
+                &raw mut priv_set,
+                &raw mut priv_len,
+                &raw mut granted,
+                &raw mut access_status,
+            )
+        };
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = LocalFree(sd as HLOCAL);
+        }
+        if ok == 0 {
+            return Err(WinError {
+                code: err,
+                context: "AccessCheck",
+            });
+        }
+        Ok(access_status != 0)
+    }
+
+    fn make_restricted_standard_token() -> Result<windows_sys::Win32::Foundation::HANDLE, WinError> {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Security::{
+            CreateRestrictedToken, CreateWellKnownSid, DuplicateToken, SecurityImpersonation,
+            WinBuiltinAdministratorsSid, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES,
+            TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut proc_tok: HANDLE = ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `proc_tok` is closed below.
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE,
+                &raw mut proc_tok,
+            )
+        } == 0
+        {
+            return Err(WinError {
+                code: unsafe { GetLastError() },
+                context: "OpenProcessToken",
+            });
+        }
+        let mut admin_sid = vec![0_u8; 68];
+        let mut sid_len: u32 = 68;
+        // SAFETY: `admin_sid` is 68 bytes (`SECURITY_MAX_SID_SIZE`).
+        let sid_ok = unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                ptr::null_mut(),
+                admin_sid.as_mut_ptr().cast(),
+                &raw mut sid_len,
+            )
+        };
+        if sid_ok == 0 {
+            unsafe {
+                let _ = CloseHandle(proc_tok);
+            }
+            return Err(WinError {
+                code: unsafe { GetLastError() },
+                context: "CreateWellKnownSid",
+            });
+        }
+        let disable = SID_AND_ATTRIBUTES {
+            Sid: admin_sid.as_mut_ptr().cast(),
+            Attributes: 0,
+        };
+        let mut restricted: HANDLE = ptr::null_mut();
+        // SAFETY: `proc_tok` and `disable` are valid.
+        let r_ok = unsafe {
+            CreateRestrictedToken(
+                proc_tok,
+                DISABLE_MAX_PRIVILEGE,
+                1,
+                &raw const disable,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                &raw mut restricted,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(proc_tok);
+        }
+        if r_ok == 0 {
+            return Err(WinError {
+                code: unsafe { GetLastError() },
+                context: "CreateRestrictedToken",
+            });
+        }
+        let mut imp_tok: HANDLE = ptr::null_mut();
+        // SAFETY: `restricted` is a valid primary token; `imp_tok` is an impersonation token for `AccessCheck`.
+        let d_ok = unsafe { DuplicateToken(restricted, SecurityImpersonation, &raw mut imp_tok) };
+        unsafe {
+            let _ = CloseHandle(restricted);
+        }
+        if d_ok == 0 {
+            return Err(WinError {
+                code: unsafe { GetLastError() },
+                context: "DuplicateToken",
+            });
+        }
+        Ok(imp_tok)
+    }
+
+    fn build_step1_scenarios(base: &Path) -> (Vec<(&'static str, std::path::PathBuf)>, Vec<u16>) {
+        use std::path::PathBuf;
+        let simple = base.join("simple");
+        let urdu = base.join("خفیہ فولڈر 1");
+        let spaces = base.join("My Coding Project v1.0");
+        let onedrive = base.join("OneDrive").join("Desktop").join("test1");
+        let git_repo = base.join("git_repo");
+        let large_dir = base.join("large_dir");
+
+        for d in [&simple, &urdu, &spaces, &onedrive] {
+            assert!(std::fs::create_dir_all(d.join("sub")).is_ok());
+            assert!(std::fs::write(d.join("sub").join("data.txt"), b"hello").is_ok());
+        }
+        let git_obj = git_repo.join(".git").join("objects").join("aa");
+        assert!(std::fs::create_dir_all(&git_obj).is_ok());
+        let git_obj_file = git_obj.join("0123456789abcdef");
+        assert!(std::fs::write(&git_obj_file, b"gitobj").is_ok());
+        let git_w = to_wide_null(&git_obj_file.to_string_lossy());
+        unsafe {
+            let cur = GetFileAttributesW(git_w.as_ptr());
+            let _ = SetFileAttributesW(git_w.as_ptr(), cur | FILE_ATTRIBUTE_READONLY);
+        }
+
+        for i in 0..30_u32 {
+            let sub = large_dir.join(format!("pkg_{i}"));
+            assert!(std::fs::create_dir_all(&sub).is_ok());
+            for j in 0..50_u32 {
+                let _ = std::fs::write(sub.join(format!("f_{j}.txt")), b"x");
+            }
+        }
+
+        let deep_seg = "very_long_segment_name_for_path_limit_testing_0123456789";
+        let long_path = base
+            .join(deep_seg)
+            .join(deep_seg)
+            .join(deep_seg)
+            .join(deep_seg)
+            .join("target_leaf");
+        let long_ext = format!(r"\\?\{}", long_path.to_string_lossy());
+        let _ = std::fs::create_dir_all(&long_ext);
+
+        let junc_target = base.join("junc_real_target");
+        let junc_link = base.join("junc_link");
+        assert!(std::fs::create_dir_all(&junc_target).is_ok());
+        let _ = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junc_link.to_string_lossy(),
+                &junc_target.to_string_lossy(),
+            ])
+            .status();
+
+        let cases: Vec<(&'static str, PathBuf)> = vec![
+            ("simple", simple),
+            ("urdu", urdu),
+            ("spaces", spaces),
+            ("onedrive", onedrive),
+            ("git_repo", git_repo),
+            ("large_dir", large_dir),
+            ("long_path", long_path),
+            ("junction", junc_link),
+        ];
+        (cases, git_w)
+    }
+
+    #[test]
+    fn step1_reproduce_vault_lock_unlock_scenarios() {
+        let base = std::env::temp_dir().join("applock_step1_repro");
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(std::fs::create_dir_all(&base).is_ok());
+        let mut failures: Vec<String> = Vec::new();
+        let Ok(std_tok) = make_restricted_standard_token() else {
+            return;
+        };
+        let (cases, git_w) = build_step1_scenarios(&base);
+
+        for (label, p) in &cases {
+            let before_sddl = capture_sddl_and_attrs(p).map(|(s, _)| s);
+            match quick_lock_path_reversible(p) {
+                Ok((saved_sddl, saved_attrs)) => {
+                    let locked_access = access_check_path(p, std_tok);
+                    let lock_sddl = capture_sddl_and_attrs(p).map(|(s, _)| s);
+                    if matches!(locked_access, Ok(true)) {
+                        failures.push(format!(
+                            "{label}: locked AccessCheck still allowed restricted user! sddl={lock_sddl:?}"
+                        ));
+                    }
+                    match quick_unlock_path_reversible(p, Some(&saved_sddl), Some(saved_attrs)) {
+                        Ok(()) => {
+                            let unlocked_access = access_check_path(p, std_tok);
+                            let after_sddl = capture_sddl_and_attrs(p).map(|(s, _)| s);
+                            if !matches!(unlocked_access, Ok(true)) {
+                                failures.push(format!(
+                                    "{label}: AccessCheck DENIED after unlock! res={unlocked_access:?} before={before_sddl:?} after={after_sddl:?}"
+                                ));
+                            }
+                        }
+                        Err(e) => failures.push(format!("{label}: unlock error: {e}")),
+                    }
+                }
+                Err(e) => failures.push(format!(
+                    "{label}: lock error: {e} (before_sddl={before_sddl:?})"
+                )),
+            }
+        }
+
+        let open_dir = base.join("open_file_dir");
+        assert!(std::fs::create_dir_all(&open_dir).is_ok());
+        let open_file_path = open_dir.join("active.lock");
+        let open_handle = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&open_file_path)
+            .ok();
+        match quick_lock_path_reversible(&open_dir) {
+            Ok((sddl, attrs)) => {
+                if let Err(e) = quick_unlock_path_reversible(&open_dir, Some(&sddl), Some(attrs)) {
+                    failures.push(format!("open_file_dir unlock err: {e}"));
+                }
+            }
+            Err(e) => failures.push(format!("open_file_dir lock err: {e}")),
+        }
+        drop(open_handle);
+
+        let legacy_dir = base.join("legacy_stuck_dir");
+        assert!(std::fs::create_dir_all(&legacy_dir).is_ok());
+        let legacy_w = to_wide_null(&legacy_dir.to_string_lossy());
+        let legacy_sddl = "D:P(D;OICI;FA;;;BU)(D;OICI;FA;;;AU)(A;OICI;FA;;;SY)";
+        let _ = apply_sddl_to_file_object(&legacy_w, legacy_sddl, true);
+        let legacy_unlock_res = quick_unlock_path_reversible(&legacy_dir, None, None);
+        let legacy_access = access_check_path(&legacy_dir, std_tok);
+        let legacy_after_sddl = capture_sddl_and_attrs(&legacy_dir);
+        if !matches!(legacy_access, Ok(true)) {
+            failures.push(format!(
+                "legacy_stuck_dir: STILL DENIED after quick_unlock_path_reversible! unlock_res={legacy_unlock_res:?} access={legacy_access:?} after={legacy_after_sddl:?}"
+            ));
+        }
+
+        unsafe {
+            let _ = CloseHandle(std_tok);
+            let cur = GetFileAttributesW(git_w.as_ptr());
+            let _ = SetFileAttributesW(git_w.as_ptr(), cur & !FILE_ATTRIBUTE_READONLY);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            failures.is_empty(),
+            "STEP 1 REPRO DIAGNOSTICS:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    struct TempLocalUserGuard(&'static str);
+    impl Drop for TempLocalUserGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("net")
+                .args(["user", self.0, "/delete"])
+                .status();
+        }
+    }
+
+    #[test]
+    fn step1_reproduce_with_real_local_standard_user() {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Security::{
+            ImpersonateLoggedOnUser, LogonUserW, RevertToSelf, LOGON32_LOGON_INTERACTIVE,
+            LOGON32_PROVIDER_DEFAULT,
+        };
+
+        let user = "applk_ci";
+        let pass = "AppLock!Repro#2026";
+        let _guard = TempLocalUserGuard(user);
+        let add_out = std::process::Command::new("net")
+            .args(["user", user, pass, "/add"])
+            .output();
+        let Ok(out) = add_out else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+
+        let pub_dir = Path::new(r"C:\Users\Public\applock_step1_user_test");
+        let _ = std::fs::remove_dir_all(pub_dir);
+        assert!(std::fs::create_dir_all(pub_dir.join("sub")).is_ok());
+        assert!(std::fs::write(pub_dir.join("sub").join("file.txt"), b"ok").is_ok());
+
+        let u_w = to_wide_null(user);
+        let p_w = to_wide_null(pass);
+        let mut tok: HANDLE = ptr::null_mut();
+        let logon_ok = unsafe {
+            LogonUserW(
+                u_w.as_ptr(),
+                ptr::null(),
+                p_w.as_ptr(),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &raw mut tok,
+            )
+        };
+        if logon_ok == 0 || tok.is_null() {
+            let _ = std::fs::remove_dir_all(pub_dir);
+            return;
+        }
+
+        let before_sddl = capture_sddl_and_attrs(pub_dir).map(|(s, _)| s);
+        let lock_res = quick_lock_path_reversible(pub_dir);
+        let mut msg = Vec::new();
+        if let Ok((saved_sddl, saved_attrs)) = lock_res {
+            unsafe {
+                let _ = ImpersonateLoggedOnUser(tok);
+            }
+            let read_while_locked = std::fs::read_dir(pub_dir);
+            unsafe {
+                let _ = RevertToSelf();
+            }
+            if read_while_locked.is_ok() {
+                msg.push("real user could read locked dir".to_string());
+            }
+            let unlock_res =
+                quick_unlock_path_reversible(pub_dir, Some(&saved_sddl), Some(saved_attrs));
+            unsafe {
+                let _ = ImpersonateLoggedOnUser(tok);
+            }
+            let read_after_unlock = std::fs::read_dir(pub_dir);
+            let sub_after_unlock = std::fs::read(pub_dir.join("sub").join("file.txt"));
+            unsafe {
+                let _ = RevertToSelf();
+            }
+            let after_sddl = capture_sddl_and_attrs(pub_dir).map(|(s, _)| s);
+            if read_after_unlock.is_err() || sub_after_unlock.is_err() {
+                msg.push(format!(
+                    "real local user DENIED after unlock! unlock_res={unlock_res:?} read={read_after_unlock:?} sub={sub_after_unlock:?} before={before_sddl:?} after={after_sddl:?}"
+                ));
+            }
+        } else {
+            msg.push(format!("lock_res failed: {lock_res:?}"));
+        }
+        unsafe {
+            let _ = CloseHandle(tok);
+        }
+        let _ = std::fs::remove_dir_all(pub_dir);
+        assert!(msg.is_empty(), "REAL USER REPRO:\n{}", msg.join("\n"));
+    }
+
     #[test]
     fn normalize_target_path_strips_quotes_and_trailing_slashes() {
         assert_eq!(

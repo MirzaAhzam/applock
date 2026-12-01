@@ -1507,4 +1507,158 @@ mod tests {
         assert!(std::fs::read_dir(&d2).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn app_lock_unlock_and_grace_mode_ipc_flow() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let nonce = [11_u8; 16];
+
+        assert!(matches!(
+            send_test_req(&state, &Request::HasCredential { nonce }),
+            Some(Response::CredentialStatus {
+                configured: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetAppLocked {
+                    nonce,
+                    app_id: "notepad.exe".to_string(),
+                    locked: true,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::IsAppLocked {
+                    nonce,
+                    app_id: "notepad.exe".to_string(),
+                }
+            ),
+            Some(Response::AppLocked { locked: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetAppMode {
+                    nonce,
+                    app_id: "notepad.exe".to_string(),
+                    grace_seconds: 300,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(&state, &Request::ListAppModes { nonce }),
+            Some(Response::AppModes { apps, .. }) if apps == vec![("notepad.exe".to_string(), 300)]
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::VerifyCredential {
+                    nonce,
+                    target_pid: 0,
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetAppLocked {
+                    nonce,
+                    app_id: "notepad.exe".to_string(),
+                    locked: false,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::IsAppLocked {
+                    nonce,
+                    app_id: "notepad.exe".to_string(),
+                }
+            ),
+            Some(Response::AppLocked { locked: false, .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_initial_credential_and_lockout_persist_across_reload() {
+        let mut nonce = [0_u8; 16];
+        let _ = applock_sys::crypto::fill_random(&mut nonce);
+        let dir = std::env::temp_dir().join(format!("applock_svc_init_{:02x?}", &nonce[..4]));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let cfg_path = dir.join("config.bin");
+        let state = Arc::new(Mutex::new(ServiceState {
+            config: AppConfig::default(),
+            config_path: cfg_path.clone(),
+            rules: RuleEngine::from_apps(&[]),
+            pending_pids: HashMap::new(),
+            activity: ActivityLog::new(dir.join("activity.log")),
+            tamper_locked: false,
+        }));
+        assert!(matches!(
+            send_test_req(&state, &Request::HasCredential { nonce }),
+            Some(Response::CredentialStatus {
+                configured: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetupInitialCredential {
+                    nonce,
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(&state, &Request::HasCredential { nonce }),
+            Some(Response::CredentialStatus {
+                configured: true,
+                ..
+            })
+        ));
+        // Second initial setup must fail closed once configured.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetupInitialCredential {
+                    nonce,
+                    secret: b"9999".to_vec(),
+                }
+            ),
+            Some(Response::Ack { ok: false, .. })
+        ));
+        for _ in 0..3 {
+            let _ = send_test_req(
+                &state,
+                &Request::VerifyCredential {
+                    nonce,
+                    target_pid: 0,
+                    secret: b"wrong".to_vec(),
+                },
+            );
+        }
+        if let Ok(loaded) = load_with_marker(&cfg_path, false) {
+            if let ConfigLoadOutcome::Loaded(cfg) = loaded {
+                assert_eq!(cfg.lockout.failed_count, 3);
+                assert!(cfg.lockout.locked_until_unix_secs.is_some());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
