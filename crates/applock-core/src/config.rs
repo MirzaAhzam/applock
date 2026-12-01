@@ -424,14 +424,6 @@ pub fn save_atomic(path: &Path, cfg: &AppConfig) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Loads `AppConfig` using `install_marker_present` to distinguish fresh installs from tampering.
-///
-/// If primary `config.bin` is corrupt/missing and `.bak` is valid, restores `.bak` over `config.bin`
-/// and returns `ConfigLoadOutcome::RecoveredFromBackup`. If `install_marker_present` is `true`
-/// and both files are missing or corrupt, returns `Err(CoreError::CorruptConfig)` (fail closed).
-///
-/// # Errors
-/// Returns `CoreError::CorruptConfig` if configuration is tampered/missing on an installed system.
 fn load_single_with_version(path: &Path) -> Result<(AppConfig, u16), CoreError> {
     let sealed = fs::read(path)?;
     let plain = dpapi_unprotect_machine(&sealed)?;
@@ -455,6 +447,14 @@ fn backup_legacy_version_if_needed(path: &Path, raw_version: u16) {
     }
 }
 
+/// Loads `AppConfig` using `install_marker_present` to distinguish fresh installs from tampering.
+///
+/// If primary `config.bin` is corrupt/missing and `.bak` is valid, restores `.bak` over `config.bin`
+/// and returns `ConfigLoadOutcome::RecoveredFromBackup`. If `install_marker_present` is `true`
+/// and both files are missing or corrupt, returns `Err(CoreError::CorruptConfig)` (fail closed).
+///
+/// # Errors
+/// Returns `CoreError::CorruptConfig` if configuration is tampered/missing on an installed system.
 pub fn load_with_marker(
     path: &Path,
     install_marker_present: bool,
