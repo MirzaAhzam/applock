@@ -250,13 +250,23 @@ impl VaultPrivilegeGuard {
         }
         let mut proc_tok: HANDLE = ptr::null_mut();
         // SAFETY: `GetCurrentProcess` is valid; `proc_tok` is closed before returning.
-        let opened = unsafe {
+        let mut opened = unsafe {
             OpenProcessToken(
                 GetCurrentProcess(),
-                TOKEN_DUPLICATE | TOKEN_QUERY,
+                TOKEN_DUPLICATE | TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
                 &raw mut proc_tok,
             )
         };
+        if opened == 0 || proc_tok.is_null() {
+            // SAFETY: `GetCurrentProcess` is valid; fallback opens without `TOKEN_ADJUST_PRIVILEGES`.
+            opened = unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    &raw mut proc_tok,
+                )
+            };
+        }
         if opened == 0 || proc_tok.is_null() {
             return Self {
                 owns_impersonation: false,
@@ -415,7 +425,7 @@ pub fn is_supported_vault_filesystem(path: &Path) -> bool {
 /// # Errors
 /// Returns `WinError` if the path cannot be opened for attribute query.
 pub fn canonicalize_lock_path(raw: &str) -> Result<CanonicalTarget, WinError> {
-    enable_vault_privileges();
+    let _priv_guard = VaultPrivilegeGuard::acquire();
     let norm = normalize_target_path(raw);
     if norm.is_empty() {
         return Err(WinError {
@@ -423,7 +433,6 @@ pub fn canonicalize_lock_path(raw: &str) -> Result<CanonicalTarget, WinError> {
             context: "empty target path",
         });
     }
-    let _priv_guard = VaultPrivilegeGuard::acquire();
     let path_w = to_win32_path_wide(Path::new(&norm));
     // SAFETY: `path_w` is null-terminated; `FILE_READ_ATTRIBUTES` + `FILE_FLAG_BACKUP_SEMANTICS`
     // opens files and directories without requiring Read/Write data access.
