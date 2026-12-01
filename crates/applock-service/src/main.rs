@@ -1536,12 +1536,12 @@ mod tests {
         assert!(matches!(
             send_test_req(
                 &state,
-                &Request::IsAppLocked {
+                &Request::QueryAppLocked {
                     nonce,
                     app_id: "notepad.exe".to_string(),
                 }
             ),
-            Some(Response::AppLocked { locked: true, .. })
+            Some(Response::AppLockStatus { locked: true, .. })
         ));
         assert!(matches!(
             send_test_req(
@@ -1583,12 +1583,12 @@ mod tests {
         assert!(matches!(
             send_test_req(
                 &state,
-                &Request::IsAppLocked {
+                &Request::QueryAppLocked {
                     nonce,
                     app_id: "notepad.exe".to_string(),
                 }
             ),
-            Some(Response::AppLocked { locked: false, .. })
+            Some(Response::AppLockStatus { locked: false, .. })
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
