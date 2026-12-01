@@ -1276,6 +1276,24 @@ pub fn quick_unlock_path(path: &Path) -> Result<(), WinError> {
 }
 
 unsafe fn write_dacl_to_object(object_wide: &[u16], flags: u32, dacl: *mut ACL) -> u32 {
+    // Try `SetNamedSecurityInfoW` first so NTFS propagates `OICI` inheritance and syncs
+    // `SE_DACL_AUTO_INHERITED` flags cleanly with the parent directory.
+    // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
+    let named_st = unsafe {
+        SetNamedSecurityInfoW(
+            object_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            flags,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if named_st == ERROR_SUCCESS {
+        return named_st;
+    }
+
     if let Some(h) = open_backup_handle(object_wide, WRITE_DAC_ACCESS) {
         // SAFETY: caller guarantees `dacl` points to a valid ACL; `h` is closed below.
         let st = unsafe {
@@ -1293,22 +1311,25 @@ unsafe fn write_dacl_to_object(object_wide: &[u16], flags: u32, dacl: *mut ACL) 
         unsafe {
             let _ = CloseHandle(h);
         }
+        if st == ERROR_SUCCESS && (flags & UNPROTECTED_DACL_SECURITY_INFORMATION) != 0 {
+            // SAFETY: Deny ACEs are removed; refresh parent-synced inheritance flags/children.
+            unsafe {
+                let _ = SetNamedSecurityInfoW(
+                    object_wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    flags,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    dacl,
+                    ptr::null_mut(),
+                );
+            }
+        }
         if st == ERROR_SUCCESS {
             return st;
         }
     }
-    // SAFETY: caller guarantees `object_wide` is null-terminated and `dacl` is valid.
-    unsafe {
-        SetNamedSecurityInfoW(
-            object_wide.as_ptr(),
-            SE_FILE_OBJECT,
-            flags,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            dacl,
-            ptr::null_mut(),
-        )
-    }
+    named_st
 }
 
 fn apply_sddl_to_file_object(
