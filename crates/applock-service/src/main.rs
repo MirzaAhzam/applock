@@ -1653,11 +1653,9 @@ mod tests {
                 },
             );
         }
-        if let Ok(loaded) = load_with_marker(&cfg_path, false) {
-            if let ConfigLoadOutcome::Loaded(cfg) = loaded {
-                assert_eq!(cfg.lockout.failed_count, 3);
-                assert!(cfg.lockout.locked_until_unix_secs.is_some());
-            }
+        if let Ok(ConfigLoadOutcome::Loaded(cfg)) = load_with_marker(&cfg_path, false) {
+            assert_eq!(cfg.lockout.failed_count, 3);
+            assert!(cfg.lockout.locked_until_unix_secs.is_some());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
