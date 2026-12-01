@@ -973,9 +973,10 @@ fn submit_folder_pin_action(
                     nonce: r_nonce,
                     allowed: false,
                     lockout_remaining_secs,
-                }) if r_nonce == nonce => {
-                    (false, format_credential_fail(&lock_s, lockout_remaining_secs))
-                }
+                }) if r_nonce == nonce => (
+                    false,
+                    format_credential_fail(&lock_s, lockout_remaining_secs),
+                ),
                 _ => (false, lock_s.service_offline),
             }
         } else {
@@ -1042,9 +1043,10 @@ fn unlock_all_folders_action(weak: &slint::Weak<ManagerWindow>, lang: Language, 
                     nonce: r_nonce,
                     allowed: false,
                     lockout_remaining_secs,
-                }) if r_nonce == nonce => {
-                    (false, format_credential_fail(&lock_s, lockout_remaining_secs))
-                }
+                }) if r_nonce == nonce => (
+                    false,
+                    format_credential_fail(&lock_s, lockout_remaining_secs),
+                ),
                 _ => (false, lock_s.service_offline),
             }
         } else {
@@ -1159,9 +1161,10 @@ fn repair_folders_action(weak: &slint::Weak<ManagerWindow>, lang: Language, pin:
                     nonce: r_nonce,
                     allowed: false,
                     lockout_remaining_secs,
-                }) if r_nonce == nonce => {
-                    (false, format_credential_fail(&lock_s, lockout_remaining_secs))
-                }
+                }) if r_nonce == nonce => (
+                    false,
+                    format_credential_fail(&lock_s, lockout_remaining_secs),
+                ),
                 _ => (false, mgr_s.err_service_offline),
             }
         } else {

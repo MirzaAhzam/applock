@@ -480,10 +480,7 @@ pub fn normalize_target_path(raw: &str) -> String {
     }
 }
 
-fn sddl_string_from_sd(
-    sd: PSECURITY_DESCRIPTOR,
-    sec_info: u32,
-) -> Result<String, WinError> {
+fn sddl_string_from_sd(sd: PSECURITY_DESCRIPTOR, sec_info: u32) -> Result<String, WinError> {
     let mut sddl_ptr: *mut u16 = ptr::null_mut();
     let mut sddl_len: u32 = 0;
     // SAFETY: `sd` is valid; `sddl_ptr` is freed via `LocalFree` below.
@@ -859,9 +856,8 @@ pub fn quick_lock_path_verified(path: &Path) -> Result<LockedSecuritySnapshot, V
 
     if (orig_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
         // SAFETY: `path_w` is null-terminated; clear READONLY temporarily so ACL update succeeds.
-        let _ = unsafe {
-            SetFileAttributesW(path_w.as_ptr(), orig_attrs & !FILE_ATTRIBUTE_READONLY)
-        };
+        let _ =
+            unsafe { SetFileAttributesW(path_w.as_ptr(), orig_attrs & !FILE_ATTRIBUTE_READONLY) };
     }
 
     let lock_sddl = if canon.is_dir {
@@ -1540,7 +1536,9 @@ mod tests {
                         ));
                     }
                     if !path_exists_privileged(p) {
-                        failures.push(format!("{label}: service lost existence check while locked"));
+                        failures.push(format!(
+                            "{label}: service lost existence check while locked"
+                        ));
                     }
                     match quick_unlock_path_verified(
                         p,
@@ -1636,15 +1634,13 @@ mod tests {
         // Locking an already-stuck folder must NOT store Deny SDDL as original_sddl
         if let Ok(snap) = quick_lock_path_verified(&stuck) {
             assert!(snap.original_sddl.is_none());
-            assert!(
-                quick_unlock_path_verified(
-                    &stuck,
-                    snap.original_sddl.as_deref(),
-                    snap.original_owner.as_deref(),
-                    Some(snap.original_attrs)
-                )
-                .is_ok()
-            );
+            assert!(quick_unlock_path_verified(
+                &stuck,
+                snap.original_sddl.as_deref(),
+                snap.original_owner.as_deref(),
+                Some(snap.original_attrs)
+            )
+            .is_ok());
             assert!(matches!(access_check_standard_user(&stuck), Ok(true)));
             assert!(!has_applock_deny_ace(&stuck));
         }

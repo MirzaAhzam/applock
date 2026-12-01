@@ -27,14 +27,14 @@ use applock_sys::scm::{run_as_windows_service, ScmOutcome};
 use applock_sys::security::{
     clear_install_marker, has_install_marker, set_install_marker, verify_and_repair_dir_acl,
 };
+#[cfg(test)]
+use applock_sys::vault_acl::quick_lock_path_reversible;
 use applock_sys::vault_acl::{
     access_check_standard_user, canonicalize_lock_path, capture_sddl_and_attrs,
     enable_vault_privileges, has_applock_deny_ace, is_applock_deny_sddl, normalize_target_path,
     path_exists_privileged, quick_lock_path_verified, quick_unlock_path_verified, VaultAclError,
     VaultErrorKind,
 };
-#[cfg(test)]
-use applock_sys::vault_acl::quick_lock_path_reversible;
 
 struct ServiceState {
     config_path: PathBuf,
@@ -707,12 +707,9 @@ fn upsert_locked_path_entry(
     snap: &applock_sys::vault_acl::LockedSecuritySnapshot,
     clean_sddl: &Option<String>,
 ) {
-    if let Some(idx) = find_locked_path_index(
-        list,
-        &snap.canonical_path,
-        snap.volume_serial,
-        snap.file_id,
-    ) {
+    if let Some(idx) =
+        find_locked_path_index(list, &snap.canonical_path, snap.volume_serial, snap.file_id)
+    {
         let existing = &mut list[idx];
         existing.path.clone_from(&snap.canonical_path);
         existing.is_dir = snap.is_dir;
@@ -891,8 +888,7 @@ fn handle_unlock_path(
         return PathActionOutcome::IoFailed;
     }
     let clean = clean_saved_sddl(saved_sddl.as_deref());
-    if let Err(err) =
-        quick_unlock_path_verified(target, clean, saved_owner.as_deref(), saved_attrs)
+    if let Err(err) = quick_unlock_path_verified(target, clean, saved_owner.as_deref(), saved_attrs)
     {
         clear_vault_journal(&j_path);
         let (code, tag) = classify_vault_error(&err);
@@ -1085,7 +1081,12 @@ fn repair_single_entry(lp: &mut LockedPath) -> Result<bool, VaultAclError> {
     }
     if has_applock_deny_ace(target) || access_check_standard_user(target) == Ok(false) {
         let clean = clean_saved_sddl(lp.original_sddl.as_deref());
-        quick_unlock_path_verified(target, clean, lp.original_owner.as_deref(), lp.original_attrs)?;
+        quick_unlock_path_verified(
+            target,
+            clean,
+            lp.original_owner.as_deref(),
+            lp.original_attrs,
+        )?;
         return Ok(true);
     }
     Ok(touched)
