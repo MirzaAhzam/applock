@@ -705,7 +705,7 @@ fn record_vault_activity(
 fn upsert_locked_path_entry(
     list: &mut Vec<LockedPath>,
     snap: &applock_sys::vault_acl::LockedSecuritySnapshot,
-    clean_sddl: &Option<String>,
+    clean_sddl: Option<&str>,
 ) {
     if let Some(idx) =
         find_locked_path_index(list, &snap.canonical_path, snap.volume_serial, snap.file_id)
@@ -721,7 +721,7 @@ fn upsert_locked_path_entry(
             .as_deref()
             .is_none_or(is_applock_deny_sddl)
         {
-            existing.original_sddl.clone_from(clean_sddl);
+            existing.original_sddl = clean_sddl.map(str::to_string);
         }
         if existing.original_owner.is_none() {
             existing.original_owner.clone_from(&snap.original_owner);
@@ -736,7 +736,7 @@ fn upsert_locked_path_entry(
             locked: true,
             volume_serial: snap.volume_serial,
             file_id: snap.file_id,
-            original_sddl: clean_sddl.clone(),
+            original_sddl: clean_sddl.map(str::to_string),
             original_owner: snap.original_owner.clone(),
             original_attrs: Some(snap.original_attrs),
         });
@@ -793,7 +793,7 @@ fn handle_lock_path_detailed(
         }
         return (false, 0, "io_error");
     };
-    upsert_locked_path_entry(&mut guard.config.locked_paths, &snap, &clean_sddl);
+    upsert_locked_path_entry(&mut guard.config.locked_paths, &snap, clean_sddl.as_deref());
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     if save_atomic(&path_clone, &cfg_clone).is_err() {
@@ -1120,9 +1120,8 @@ fn handle_repair_locked_paths(
     for lp in &mut guard.config.locked_paths {
         match repair_single_entry(lp) {
             Ok(true) => repaired_count = repaired_count.saturating_add(1),
-            Ok(false) => {}
             Err(err) if first_err.is_none() => first_err = Some(err),
-            Err(_) => {}
+            Ok(false) | Err(_) => {}
         }
     }
     let cfg_clone = guard.config.clone();
