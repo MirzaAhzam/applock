@@ -22,11 +22,12 @@ use windows_sys::Win32::Security::{
     AccessCheck, AdjustTokenPrivileges, CreateRestrictedToken, CreateWellKnownSid, DuplicateToken,
     GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ImpersonateLoggedOnUser,
     LookupPrivilegeValueW, MapGenericMask, RevertToSelf, SecurityImpersonation,
-    WinBuiltinAdministratorsSid, ACL, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
-    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
-    PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED,
-    SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    SetKernelObjectSecurity, WinBuiltinAdministratorsSid, ACL, DACL_SECURITY_INFORMATION,
+    DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
@@ -1353,6 +1354,26 @@ unsafe fn write_dacl_to_object(object_wide: &[u16], flags: u32, dacl: *mut ACL) 
     named_st
 }
 
+unsafe fn set_handle_security_descriptor(
+    object_wide: &[u16],
+    sd: PSECURITY_DESCRIPTOR,
+) -> Option<u32> {
+    let h = open_backup_handle(object_wide, WRITE_DAC_ACCESS)?;
+    // SAFETY: `h` has `WRITE_DAC_ACCESS` and `sd` is a valid security descriptor with DACL.
+    let ok = unsafe { SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd) };
+    let status = if ok == 0 {
+        // SAFETY: `GetLastError` has no preconditions.
+        unsafe { GetLastError() }
+    } else {
+        ERROR_SUCCESS
+    };
+    // SAFETY: `h` is valid.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    Some(status)
+}
+
 fn apply_sddl_to_file_object(
     object_wide: &[u16],
     sddl: &str,
@@ -1400,14 +1421,26 @@ fn apply_sddl_to_file_object(
         });
     }
 
-    let flags = DACL_SECURITY_INFORMATION
-        | if protected {
-            PROTECTED_DACL_SECURITY_INFORMATION
-        } else {
-            UNPROTECTED_DACL_SECURITY_INFORMATION
-        };
-    // SAFETY: `object_wide` is null-terminated and `dacl` points inside live `sd`.
-    let set_status = unsafe { write_dacl_to_object(object_wide, flags, dacl) };
+    let preserves_non_ai = !sddl.starts_with("D:AI") && !sddl.starts_with("D:PAI");
+    let kernel_status = if preserves_non_ai {
+        // SAFETY: `object_wide` is null-terminated and `sd` is a valid security descriptor.
+        unsafe { set_handle_security_descriptor(object_wide, sd) }
+    } else {
+        None
+    };
+
+    let set_status = if matches!(kernel_status, Some(ERROR_SUCCESS)) {
+        ERROR_SUCCESS
+    } else {
+        let flags = DACL_SECURITY_INFORMATION
+            | if protected {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+        // SAFETY: `object_wide` is null-terminated and `dacl` points inside live `sd`.
+        unsafe { write_dacl_to_object(object_wide, flags, dacl) }
+    };
     // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
     unsafe {
         let _ = LocalFree(sd as HLOCAL);
