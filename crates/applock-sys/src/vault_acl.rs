@@ -47,8 +47,8 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE,
-    BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    SHBrowseForFolderW, SHChangeNotify, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE,
+    BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_PATHW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetWindowTextW, PostMessageW, ShowWindow, GA_ROOT, SW_HIDE,
@@ -1021,12 +1021,57 @@ fn restore_owner_sddl(object_wide: &[u16], owner_sddl: &str) {
     }
 }
 
+fn notify_explorer_path(path: &Path) {
+    let item_w = to_wide_null(&strip_extended_prefix(&path.to_string_lossy()));
+    // SAFETY: `item_w` is null-terminated UTF-16 passed as `SHCNF_PATHW`.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW | SHCNF_FLUSH,
+            item_w.as_ptr().cast(),
+            ptr::null(),
+        );
+    }
+    if let Some(parent) = path.parent() {
+        let parent_w = to_wide_null(&strip_extended_prefix(&parent.to_string_lossy()));
+        // SAFETY: `parent_w` is null-terminated UTF-16 passed as `SHCNF_PATHW`.
+        unsafe {
+            SHChangeNotify(
+                SHCNE_UPDATEDIR,
+                SHCNF_PATHW | SHCNF_FLUSH,
+                parent_w.as_ptr().cast(),
+                ptr::null(),
+            );
+        }
+    }
+}
+
+fn apply_post_lock_attrs(canon_path: &Path, path_w: &[u16], orig_attrs: u32, hide_item: bool) {
+    if hide_item {
+        // SAFETY: `path_w` is null-terminated; apply HIDDEN+SYSTEM flags for Hidden mode.
+        let _ = unsafe {
+            SetFileAttributesW(
+                path_w.as_ptr(),
+                orig_attrs | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+            )
+        };
+        notify_explorer_path(canon_path);
+    } else if (orig_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+        // SAFETY: `path_w` is null-terminated; restore original READONLY flag without hiding.
+        let _ = unsafe { SetFileAttributesW(path_w.as_ptr(), orig_attrs) };
+    }
+}
+
 /// Applies Quick Lock atomically with verification and automatic rollback on any failure.
+/// When `hide_item` is `true`, `FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM` are also applied.
 ///
 /// # Errors
 /// Returns `VaultAclError` if safety guardrails, privileges, NTFS check, ACL update, or
 /// post-lock verification fails (any partial ACL change is rolled back).
-pub fn quick_lock_path_verified(path: &Path) -> Result<LockedSecuritySnapshot, VaultAclError> {
+pub fn quick_lock_path_verified_with_mode(
+    path: &Path,
+    hide_item: bool,
+) -> Result<LockedSecuritySnapshot, VaultAclError> {
     let _priv_guard = VaultPrivilegeGuard::acquire();
     if !is_safe_lockable_path(path) {
         return Err(VaultAclError {
@@ -1091,13 +1136,7 @@ pub fn quick_lock_path_verified(path: &Path) -> Result<LockedSecuritySnapshot, V
         return Err(classify_win_error(&err, canon_path));
     }
 
-    // SAFETY: `path_w` is null-terminated; apply HIDDEN+SYSTEM flags.
-    let _ = unsafe {
-        SetFileAttributesW(
-            path_w.as_ptr(),
-            orig_attrs | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
-        )
-    };
+    apply_post_lock_attrs(canon_path, &path_w, orig_attrs, hide_item);
 
     let service_can_see = path_exists_privileged(canon_path);
     let std_denied = matches!(access_check_standard_user(canon_path), Ok(false));
@@ -1119,6 +1158,15 @@ pub fn quick_lock_path_verified(path: &Path) -> Result<LockedSecuritySnapshot, V
         original_owner: orig_owner,
         original_attrs: orig_attrs,
     })
+}
+
+/// Applies Quick Lock without hiding (`hide_item = false`), keeping the item visible while blocked.
+///
+/// # Errors
+/// Returns `VaultAclError` if safety guardrails, privileges, NTFS check, ACL update, or
+/// post-lock verification fails (any partial ACL change is rolled back).
+pub fn quick_lock_path_verified(path: &Path) -> Result<LockedSecuritySnapshot, VaultAclError> {
+    quick_lock_path_verified_with_mode(path, false)
 }
 
 fn restore_attrs_after_unlock(path_w: &[u16], cur_attrs: u32, saved_attrs: Option<u32>) {
@@ -1229,6 +1277,7 @@ pub fn quick_unlock_path_verified(
     }
 
     restore_attrs_after_unlock(&path_w, cur_attrs, saved_attrs);
+    notify_explorer_path(&resolved_path);
     Ok(())
 }
 
@@ -2075,5 +2124,58 @@ mod tests {
             r"C:\Users\Test\MyFolder"
         );
         assert_eq!(normalize_target_path(r"D:\"), r"D:\");
+    }
+
+    #[test]
+    fn lock_only_keeps_visible_and_hidden_mode_hides_and_restores() {
+        let base = std::env::temp_dir().join("applock_lock_vs_hidden_modes_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let visible_dir = base.join("VisibleLocked");
+        let hidden_dir = base.join("HiddenLocked");
+        assert!(std::fs::create_dir_all(&visible_dir).is_ok());
+        assert!(std::fs::create_dir_all(&hidden_dir).is_ok());
+
+        let snap_vis = quick_lock_path_verified_with_mode(&visible_dir, false);
+        assert!(snap_vis.is_ok());
+        if let Ok(snap) = snap_vis {
+            if let Ok((_, locked_attrs)) = capture_sddl_and_attrs(&visible_dir) {
+                assert_eq!(locked_attrs & FILE_ATTRIBUTE_HIDDEN, 0);
+                assert_eq!(locked_attrs & FILE_ATTRIBUTE_SYSTEM, 0);
+            }
+            assert!(std::fs::read_dir(&visible_dir).is_err());
+            assert!(quick_unlock_path_verified(
+                &visible_dir,
+                snap.original_sddl.as_deref(),
+                snap.original_owner.as_deref(),
+                Some(snap.original_attrs),
+            )
+            .is_ok());
+            assert!(std::fs::read_dir(&visible_dir).is_ok());
+        }
+
+        let snap_hid = quick_lock_path_verified_with_mode(&hidden_dir, true);
+        assert!(snap_hid.is_ok());
+        if let Ok(snap) = snap_hid {
+            if let Ok((_, hidden_attrs)) = capture_sddl_and_attrs(&hidden_dir) {
+                assert_ne!(hidden_attrs & FILE_ATTRIBUTE_HIDDEN, 0);
+                assert_ne!(hidden_attrs & FILE_ATTRIBUTE_SYSTEM, 0);
+            }
+            assert!(std::fs::read_dir(&hidden_dir).is_err());
+            assert!(quick_unlock_path_verified(
+                &hidden_dir,
+                snap.original_sddl.as_deref(),
+                snap.original_owner.as_deref(),
+                Some(snap.original_attrs),
+            )
+            .is_ok());
+            if let Ok((_, restored_attrs)) = capture_sddl_and_attrs(&hidden_dir) {
+                assert_eq!(restored_attrs, snap.original_attrs);
+                assert_eq!(restored_attrs & FILE_ATTRIBUTE_HIDDEN, 0);
+                assert_eq!(restored_attrs & FILE_ATTRIBUTE_SYSTEM, 0);
+            }
+            assert!(std::fs::read_dir(&hidden_dir).is_ok());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -18,7 +18,8 @@ const CONFIG_MAGIC: &[u8; 4] = b"APCF";
 const CONFIG_VERSION_V1: u16 = 1;
 const CONFIG_VERSION_V2: u16 = 2;
 const CONFIG_VERSION_V3: u16 = 3;
-const CONFIG_VERSION: u16 = 4;
+const CONFIG_VERSION_V4: u16 = 4;
+const CONFIG_VERSION: u16 = 5;
 const MAX_TAMPER_LOG_BYTES: u64 = 256 * 1024;
 
 /// Persistent folder/file Quick Lock entry.
@@ -28,8 +29,10 @@ pub struct LockedPath {
     pub path: String,
     /// `true` if directory, `false` if regular file.
     pub is_dir: bool,
-    /// `true` when Quick Lock (NTFS Deny + Hidden) is currently active.
+    /// `true` when Quick Lock (or Hidden protection) is currently active.
     pub locked: bool,
+    /// `true` when item belongs to the Hidden tab (`FILE_ATTRIBUTE_HIDDEN | SYSTEM` + Deny ACL).
+    pub hidden_mode: bool,
     /// Volume serial number from `GetFileInformationByHandle` (`0` if unknown).
     pub volume_serial: u32,
     /// 64-bit NTFS file index (`0` if unknown).
@@ -133,6 +136,7 @@ impl AppConfig {
                 }
                 None => out.push(0),
             }
+            out.push(u8::from(lp.hidden_mode));
         }
         Ok(out)
     }
@@ -259,7 +263,7 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
                 ]);
                 *cur = &cur[12..];
                 let sddl = read_opt_str(cur)?;
-                let owner = if version >= CONFIG_VERSION {
+                let owner = if version >= CONFIG_VERSION_V4 {
                     read_opt_str(cur)?
                 } else {
                     None
@@ -285,10 +289,25 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
             } else {
                 (0, 0, None, None, None)
             };
+        let hidden_mode = if version >= CONFIG_VERSION {
+            if cur.is_empty() {
+                return Err(CoreError::CorruptConfig);
+            }
+            let flag = match cur[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(CoreError::CorruptConfig),
+            };
+            *cur = &cur[1..];
+            flag
+        } else {
+            false
+        };
         locked_paths.push(LockedPath {
             path,
             is_dir,
             locked,
+            hidden_mode,
             volume_serial,
             file_id,
             original_sddl,
@@ -598,6 +617,7 @@ mod tests {
                 path: r"C:\Users\Test\SecretFolder".to_string(),
                 is_dir: true,
                 locked: true,
+                hidden_mode: true,
                 volume_serial: 0x1234_5678,
                 file_id: 42,
                 original_sddl: Some("D:AI(A;OICI;FA;;;SY)".to_string()),
@@ -739,7 +759,28 @@ mod tests {
         assert_eq!(migrated.locked_paths[0].volume_serial, 77);
         assert_eq!(migrated.locked_paths[0].file_id, 88);
         assert_eq!(migrated.locked_paths[0].original_owner, None);
+        assert!(!migrated.locked_paths[0].hidden_mode);
         assert!(dir.join("config.bin.v3.bak").exists());
+
+        // Also build a synthetic v4 payload (with original_owner, before hidden_mode existed).
+        let mut v4 = Vec::new();
+        v4.extend_from_slice(CONFIG_MAGIC);
+        v4.extend_from_slice(&4_u16.to_le_bytes());
+        v4.extend_from_slice(&v3[6..17]); // auth + lockout + app_count
+        v4.extend_from_slice(&1_u32.to_le_bytes()); // path_count
+        write_str(&mut v4, r"C:\Users\Test\V4Dir")?;
+        v4.push(1); // is_dir
+        v4.push(1); // locked
+        v4.extend_from_slice(&99_u32.to_le_bytes()); // volume_serial
+        v4.extend_from_slice(&100_u64.to_le_bytes()); // file_id
+        write_opt_str(&mut v4, Some("D:AI(A;OICI;FA;;;SY)"))?;
+        write_opt_str(&mut v4, Some("O:BA"))?;
+        v4.push(1);
+        v4.extend_from_slice(&0x10_u32.to_le_bytes());
+        let decoded_v4 = AppConfig::decode(&v4)?;
+        assert_eq!(decoded_v4.locked_paths.len(), 1);
+        assert_eq!(decoded_v4.locked_paths[0].original_owner.as_deref(), Some("O:BA"));
+        assert!(!decoded_v4.locked_paths[0].hidden_mode);
 
         // Also build a synthetic v2 payload and confirm decoding succeeds.
         let mut v2 = Vec::new();
