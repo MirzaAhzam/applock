@@ -779,7 +779,10 @@ mod tests {
         v4.extend_from_slice(&0x10_u32.to_le_bytes());
         let decoded_v4 = AppConfig::decode(&v4)?;
         assert_eq!(decoded_v4.locked_paths.len(), 1);
-        assert_eq!(decoded_v4.locked_paths[0].original_owner.as_deref(), Some("O:BA"));
+        assert_eq!(
+            decoded_v4.locked_paths[0].original_owner.as_deref(),
+            Some("O:BA")
+        );
         assert!(!decoded_v4.locked_paths[0].hidden_mode);
 
         // Also build a synthetic v2 payload and confirm decoding succeeds.
