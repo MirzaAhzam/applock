@@ -15,7 +15,7 @@ use applock_core::config::{
     write_vault_journal, AppConfig, ConfigLoadOutcome, LockedPath, VaultJournalOp,
 };
 use applock_core::rules::{uwp_package_prefix_from_path, LockMode, LockedApp, RuleEngine};
-use applock_ipc::{Request, Response};
+use applock_ipc::{Request, Response, VaultPathInfo};
 use applock_sys::crypto::fill_random;
 use applock_sys::etw::EtwSession;
 use applock_sys::pipe::{PipeServer, EVENT_PIPE_NAME, PIPE_NAME};
@@ -32,8 +32,8 @@ use applock_sys::vault_acl::quick_lock_path_reversible;
 use applock_sys::vault_acl::{
     access_check_standard_user, canonicalize_lock_path, capture_sddl_and_attrs,
     enable_vault_privileges, has_applock_deny_ace, is_applock_deny_sddl, normalize_target_path,
-    path_exists_privileged, quick_lock_path_verified, quick_unlock_path_verified, VaultAclError,
-    VaultErrorKind,
+    path_exists_privileged, quick_lock_path_verified_with_mode, quick_unlock_path_verified,
+    VaultAclError, VaultErrorKind,
 };
 
 struct ServiceState {
@@ -531,6 +531,30 @@ fn list_locked_paths_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16])
     Response::LockedPaths { nonce, paths }
 }
 
+fn list_vault_paths_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) -> Response {
+    let mut entries: Vec<VaultPathInfo> = state
+        .lock()
+        .map(|g| {
+            g.config
+                .locked_paths
+                .iter()
+                .map(|p| VaultPathInfo {
+                    path: p.path.clone(),
+                    is_dir: p.is_dir,
+                    locked: p.locked,
+                    hidden_mode: p.hidden_mode,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort_by(|a, b| {
+        a.path
+            .to_ascii_lowercase()
+            .cmp(&b.path.to_ascii_lowercase())
+    });
+    Response::VaultPaths { nonce, entries }
+}
+
 fn vault_journal_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("vault.journal")
 }
@@ -654,7 +678,7 @@ fn reconcile_vault_on_startup(state: &Arc<Mutex<ServiceState>>) {
             continue;
         }
         if lp.locked {
-            if let Ok(snap) = quick_lock_path_verified(target) {
+            if let Ok(snap) = quick_lock_path_verified_with_mode(target, lp.hidden_mode) {
                 if lp.original_sddl.is_none() {
                     lp.original_sddl = snap.original_sddl.filter(|s| !is_applock_deny_sddl(s));
                     cfg_changed = true;
@@ -705,6 +729,7 @@ fn upsert_locked_path_entry(
     list: &mut Vec<LockedPath>,
     snap: &applock_sys::vault_acl::LockedSecuritySnapshot,
     clean_sddl: Option<&str>,
+    hidden_mode: bool,
 ) {
     if let Some(idx) =
         find_locked_path_index(list, &snap.canonical_path, snap.volume_serial, snap.file_id)
@@ -713,6 +738,7 @@ fn upsert_locked_path_entry(
         existing.path.clone_from(&snap.canonical_path);
         existing.is_dir = snap.is_dir;
         existing.locked = true;
+        existing.hidden_mode = hidden_mode;
         existing.volume_serial = snap.volume_serial;
         existing.file_id = snap.file_id;
         if existing
@@ -733,6 +759,7 @@ fn upsert_locked_path_entry(
             path: snap.canonical_path.clone(),
             is_dir: snap.is_dir,
             locked: true,
+            hidden_mode,
             volume_serial: snap.volume_serial,
             file_id: snap.file_id,
             original_sddl: clean_sddl.map(str::to_string),
@@ -742,11 +769,34 @@ fn upsert_locked_path_entry(
     }
 }
 
-fn handle_lock_path_detailed(
+fn reset_mode_before_relock(state: &Arc<Mutex<ServiceState>>, norm: &str, hidden_mode: bool) {
+    let existing_locked_mismatch = state.lock().ok().and_then(|g| {
+        let idx = find_locked_path_index(&g.config.locked_paths, norm, 0, 0)?;
+        let lp = &g.config.locked_paths[idx];
+        if lp.locked && lp.hidden_mode != hidden_mode {
+            Some((
+                lp.path.clone(),
+                lp.original_sddl.clone(),
+                lp.original_owner.clone(),
+                lp.original_attrs,
+            ))
+        } else {
+            None
+        }
+    });
+    if let Some((path, sddl, owner, attrs)) = existing_locked_mismatch {
+        let clean = clean_saved_sddl(sddl.as_deref());
+        let _ = quick_unlock_path_verified(Path::new(&path), clean, owner.as_deref(), attrs);
+    }
+}
+
+fn handle_lock_path_with_mode(
     state: &Arc<Mutex<ServiceState>>,
     raw_path: &str,
+    hidden_mode: bool,
 ) -> (bool, u32, &'static str) {
     let norm = normalize_target_path(raw_path);
+    reset_mode_before_relock(state, &norm, hidden_mode);
     let target = Path::new(&norm);
     let j_path = state
         .lock()
@@ -764,7 +814,7 @@ fn handle_lock_path_detailed(
             );
         }
     }
-    let snap = match quick_lock_path_verified(target) {
+    let snap = match quick_lock_path_verified_with_mode(target, hidden_mode) {
         Ok(s) => s,
         Err(err) => {
             if let Some(jp) = &j_path {
@@ -791,7 +841,12 @@ fn handle_lock_path_detailed(
         }
         return (false, 0, "io_error");
     };
-    upsert_locked_path_entry(&mut guard.config.locked_paths, &snap, clean_sddl.as_deref());
+    upsert_locked_path_entry(
+        &mut guard.config.locked_paths,
+        &snap,
+        clean_sddl.as_deref(),
+        hidden_mode,
+    );
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     if save_atomic(&path_clone, &cfg_clone).is_err() {
@@ -813,13 +868,13 @@ fn handle_lock_path_detailed(
         timestamp_unix_secs: now_unix_secs(),
         kind: "folder_lock".to_string(),
         target: snap.canonical_path,
-        result: "locked".to_string(),
+        result: if hidden_mode { "hidden" } else { "locked" }.to_string(),
     });
     (true, 0, "ok")
 }
 
 fn handle_lock_path(state: &Arc<Mutex<ServiceState>>, raw_path: &str) -> bool {
-    handle_lock_path_detailed(state, raw_path).0
+    handle_lock_path_with_mode(state, raw_path, false).0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -996,7 +1051,11 @@ fn handle_remove_locked_path(
     }
 }
 
-fn handle_unlock_all_paths(state: &Arc<Mutex<ServiceState>>, secret: &[u8]) -> PathActionOutcome {
+fn handle_unlock_all_filtered(
+    state: &Arc<Mutex<ServiceState>>,
+    mode_filter: Option<bool>,
+    secret: &[u8],
+) -> PathActionOutcome {
     let (allowed, lockout_secs) = verify_and_update(state, secret, None);
     if !allowed {
         return PathActionOutcome::AuthFailed(lockout_secs);
@@ -1006,6 +1065,9 @@ fn handle_unlock_all_paths(state: &Arc<Mutex<ServiceState>>, secret: &[u8]) -> P
     };
     let mut any_failed = false;
     for lp in &mut guard.config.locked_paths {
+        if mode_filter.is_some_and(|m| lp.hidden_mode != m) {
+            continue;
+        }
         let target = Path::new(&lp.path);
         if path_exists_privileged(target) && (lp.locked || has_applock_deny_ace(target)) {
             let clean = clean_saved_sddl(lp.original_sddl.as_deref());
@@ -1028,7 +1090,12 @@ fn handle_unlock_all_paths(state: &Arc<Mutex<ServiceState>>, secret: &[u8]) -> P
     guard.activity.append(&ActivityEntry {
         timestamp_unix_secs: now_unix_secs(),
         kind: "folder_unlock_all".to_string(),
-        target: "all".to_string(),
+        target: match mode_filter {
+            Some(true) => "hidden",
+            Some(false) => "folders",
+            None => "all",
+        }
+        .to_string(),
         result: if save_ok && !any_failed {
             "unlocked"
         } else {
@@ -1062,7 +1129,16 @@ fn repair_single_entry(lp: &mut LockedPath) -> Result<bool, VaultAclError> {
         return Ok(touched);
     }
     if lp.locked {
-        let snap = quick_lock_path_verified(target)?;
+        if !lp.hidden_mode && lp.original_attrs.is_some() {
+            let clean = clean_saved_sddl(lp.original_sddl.as_deref());
+            let _ = quick_unlock_path_verified(
+                target,
+                clean,
+                lp.original_owner.as_deref(),
+                lp.original_attrs,
+            );
+        }
+        let snap = quick_lock_path_verified_with_mode(target, lp.hidden_mode)?;
         if lp.original_sddl.is_none() {
             lp.original_sddl = snap.original_sddl.filter(|s| !is_applock_deny_sddl(s));
         }
@@ -1087,9 +1163,10 @@ fn repair_single_entry(lp: &mut LockedPath) -> Result<bool, VaultAclError> {
     Ok(touched)
 }
 
-fn handle_repair_locked_paths(
+fn handle_repair_filtered(
     state: &Arc<Mutex<ServiceState>>,
     nonce: [u8; 16],
+    mode_filter: Option<bool>,
     secret: &[u8],
 ) -> Response {
     let (allowed, lockout_remaining_secs) = verify_and_update(state, secret, None);
@@ -1112,6 +1189,9 @@ fn handle_repair_locked_paths(
     let mut repaired_count = 0_u32;
     let mut first_err: Option<VaultAclError> = None;
     for lp in &mut guard.config.locked_paths {
+        if mode_filter.is_some_and(|m| lp.hidden_mode != m) {
+            continue;
+        }
         match repair_single_entry(lp) {
             Ok(true) => repaired_count = repaired_count.saturating_add(1),
             Err(err) if first_err.is_none() => first_err = Some(err),
@@ -1261,7 +1341,11 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             | Request::RemoveLockedPath { .. }
             | Request::UnlockAllPaths { .. }
             | Request::LockPathDetailed { .. }
-            | Request::RepairLockedPaths { .. }),
+            | Request::RepairLockedPaths { .. }
+            | Request::LockPathWithMode { .. }
+            | Request::ListVaultPaths { .. }
+            | Request::UnlockAllVaultMode { .. }
+            | Request::RepairVaultMode { .. }),
         ) => handle_vault_request(state, req),
         Err(_) => Response::Error {
             nonce: [0_u8; 16],
@@ -1291,6 +1375,7 @@ fn list_activity_log_response(
 fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Response {
     match req {
         Request::ListLockedPaths { nonce } => list_locked_paths_response(state, nonce),
+        Request::ListVaultPaths { nonce } => list_vault_paths_response(state, nonce),
         Request::LockPath { nonce, path } => Response::Ack {
             nonce,
             ok: handle_lock_path(state, &path),
@@ -1306,10 +1391,30 @@ fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Respo
             secret,
         } => handle_remove_locked_path(state, &path, &secret).into_response(nonce),
         Request::UnlockAllPaths { nonce, secret } => {
-            handle_unlock_all_paths(state, &secret).into_response(nonce)
+            handle_unlock_all_filtered(state, None, &secret).into_response(nonce)
         }
+        Request::UnlockAllVaultMode {
+            nonce,
+            hidden_mode,
+            secret,
+        } => handle_unlock_all_filtered(state, Some(hidden_mode), &secret).into_response(nonce),
         Request::LockPathDetailed { nonce, path } => {
-            let (ok, win32_code, reason_tag) = handle_lock_path_detailed(state, &path);
+            let (ok, win32_code, reason_tag) = handle_lock_path_with_mode(state, &path, false);
+            Response::VaultStatus {
+                nonce,
+                ok,
+                win32_code,
+                reason_tag: reason_tag.to_string(),
+                repaired_count: 0,
+            }
+        }
+        Request::LockPathWithMode {
+            nonce,
+            path,
+            hidden_mode,
+        } => {
+            let (ok, win32_code, reason_tag) =
+                handle_lock_path_with_mode(state, &path, hidden_mode);
             Response::VaultStatus {
                 nonce,
                 ok,
@@ -1319,8 +1424,13 @@ fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Respo
             }
         }
         Request::RepairLockedPaths { nonce, secret } => {
-            handle_repair_locked_paths(state, nonce, &secret)
+            handle_repair_filtered(state, nonce, None, &secret)
         }
+        Request::RepairVaultMode {
+            nonce,
+            hidden_mode,
+            secret,
+        } => handle_repair_filtered(state, nonce, Some(hidden_mode), &secret),
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -2067,7 +2177,7 @@ mod tests {
         assert!(std::fs::read_dir(&folder).is_ok());
 
         // Simulate a stale stuck deny ACE while config marks entry unlocked -> Repair heals it!
-        assert!(applock_sys::vault_acl::quick_lock_path_verified(&folder).is_ok());
+        assert!(quick_lock_path_verified_with_mode(&folder, false).is_ok());
         assert!(matches!(
             send_test_req(
                 &state,
@@ -2083,6 +2193,95 @@ mod tests {
             }) if repaired_count >= 1
         ));
         assert!(std::fs::read_dir(&folder).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folders_lock_only_and_hidden_mode_stay_isolated_and_reversible() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let visible_folder = dir.join("LockedOnlyFolder");
+        let hidden_folder = dir.join("SecretHiddenFolder");
+        assert!(std::fs::create_dir_all(&visible_folder).is_ok());
+        assert!(std::fs::create_dir_all(&hidden_folder).is_ok());
+        let nonce = [15_u8; 16];
+
+        // Task 2: Folders lock-only locks without setting HIDDEN or SYSTEM attributes.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::LockPathWithMode {
+                    nonce,
+                    path: visible_folder.to_string_lossy().to_string(),
+                    hidden_mode: false,
+                }
+            ),
+            Some(Response::VaultStatus { ok: true, .. })
+        ));
+        if let Ok((_, attrs)) = capture_sddl_and_attrs(&visible_folder) {
+            assert_eq!(attrs & 0x06, 0); // FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM == 0
+        }
+        assert!(std::fs::read_dir(&visible_folder).is_err());
+
+        // Task 1: Hidden section hides (HIDDEN | SYSTEM) and blocks access.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::LockPathWithMode {
+                    nonce,
+                    path: hidden_folder.to_string_lossy().to_string(),
+                    hidden_mode: true,
+                }
+            ),
+            Some(Response::VaultStatus { ok: true, .. })
+        ));
+        if let Ok((_, attrs)) = capture_sddl_and_attrs(&hidden_folder) {
+            assert_eq!(attrs & 0x06, 0x06); // FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM set
+        }
+        assert!(std::fs::read_dir(&hidden_folder).is_err());
+
+        // ListVaultPaths separates hidden_mode entries cleanly.
+        let list_resp = send_test_req(&state, &Request::ListVaultPaths { nonce });
+        assert!(matches!(
+            &list_resp,
+            Some(Response::VaultPaths { entries, .. })
+                if entries.iter().any(|e| !e.hidden_mode && e.locked)
+                    && entries.iter().any(|e| e.hidden_mode && e.locked)
+        ));
+
+        // Unhide all affects only Hidden items; Folders item stays locked.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockAllVaultMode {
+                    nonce,
+                    hidden_mode: true,
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        if let Ok((_, attrs)) = capture_sddl_and_attrs(&hidden_folder) {
+            assert_eq!(attrs & 0x06, 0);
+        }
+        assert!(std::fs::read_dir(&hidden_folder).is_ok());
+        assert!(std::fs::read_dir(&visible_folder).is_err());
+
+        // Unlock all Folders opens the visible locked folder.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockAllVaultMode {
+                    nonce,
+                    hidden_mode: false,
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        assert!(std::fs::read_dir(&visible_folder).is_ok());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

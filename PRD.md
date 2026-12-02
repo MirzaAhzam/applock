@@ -111,9 +111,9 @@ Priority: **P0** = must ship in that release, **P1** = should, **P2** = nice to 
 | ID | Requirement | Priority | Acceptance criteria |
 |---|---|---|---|
 | FR-VAULT-01 | **Explorer right-click** "Lock with AppLock" (Windows 11 modern menu through `IExplorerCommand`, plus classic verb for Windows 10). | P0 for v2.0 | Appears on files, folders, drives. |
-| FR-VAULT-02 | **Quick Lock** (light): hide plus ACL deny. Clearly labelled **"convenience, not strong security"**. | P0 | A standard user cannot open the item without unlocking. |
+| FR-VAULT-02 | **Quick Lock** (light): NTFS Deny access lock (keeps item visible in `Folders` section) plus separate **Hidden** mode (hides item from PC location + blocks access until unhidden in `Hidden` section). Clearly labelled **"convenience, not strong security"**. | P0 | A standard user cannot open the item without unlocking; Folders keeps items visible while Hidden hides them from Explorer until unhidden. |
 | FR-VAULT-03 | **Secure Vault** (strong): encrypted container (XChaCha20-Poly1305), mounted as a drive or folder on unlock (WinFsp), unmounted on lock. | P1 | Contents are unreadable without the vault key, even for an admin offline. |
-| FR-VAULT-04 | **Folder Manager** in the Manager app: list, add, remove, group, choose Quick or Secure, put locked items under any profile. | P0 | Full CRUD with authentication. |
+| FR-VAULT-04 | **Folder & Hidden Managers** in the Manager app: separate `Folders` (lock-only) and `Hidden` (hide + lock) sections; list, add/hide, unlock/unhide, repair, remove. | P0 | Full CRUD with authentication. |
 | FR-VAULT-05 | **Disk protection guidance:** detect BitLocker availability and guide the user; Windows Home users are pointed to Secure Vault. We do not re-implement disk encryption. | P1 | Clear status screen: protected / not protected. |
 
 ### 5.5 General

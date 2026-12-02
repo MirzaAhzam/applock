@@ -27,6 +27,418 @@ export struct FolderEntry {
     locked: bool,
 }
 
+component VaultPane inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> note-text;
+    in property <string> pin-prompt;
+    in-out property <string> pin-input: "";
+    in property <string> primary-dir-label;
+    in property <string> secondary-file-label;
+    in property <string> repair-label;
+    in property <string> bulk-unlock-label;
+    in property <string> status-text: "";
+    in property <bool> status-is-error: false;
+    in property <[FolderEntry]> rows: [];
+    in property <string> empty-label;
+    in property <string> folder-badge-label;
+    in property <string> file-badge-label;
+    in property <string> action-active-label;
+    in property <string> action-inactive-label;
+    in property <string> remove-label;
+
+    callback add-dir-clicked();
+    callback add-file-clicked();
+    callback repair-clicked(string);
+    callback bulk-unlock-clicked(string);
+    callback toggle-row(string, bool, string);
+    callback remove-row(string, string);
+
+    padding: Tokens.space-lg;
+    spacing: Tokens.space-md;
+
+    Text {
+        text: root.heading;
+        color: Tokens.text;
+        font-size: Tokens.font-title;
+        font-weight: 600;
+        horizontal-alignment: Tokens.rtl ? right : left;
+    }
+
+    Text {
+        text: root.note-text;
+        color: Tokens.text-muted;
+        font-size: Tokens.font-caption;
+        wrap: word-wrap;
+        horizontal-alignment: Tokens.rtl ? right : left;
+    }
+
+    HorizontalLayout {
+        spacing: Tokens.space-sm;
+
+        Rectangle {
+            height: 36px;
+            horizontal-stretch: 1;
+            background: Tokens.surface;
+            border-radius: Tokens.radius-control;
+            border-width: pin-field.has-focus ? Tokens.focus-ring : 1px;
+            border-color: pin-field.has-focus ? Tokens.accent : Tokens.border;
+
+            pin-field := TextInput {
+                x: Tokens.space-sm;
+                width: parent.width - Tokens.space-sm * 2;
+                height: 100%;
+                text <=> root.pin-input;
+                input-type: password;
+                color: Tokens.text;
+                font-size: Tokens.font-body;
+                vertical-alignment: center;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                accessible-role: text-input;
+                accessible-label: root.pin-prompt;
+            }
+
+            if root.pin-input == "": Text {
+                x: Tokens.space-sm;
+                width: parent.width - Tokens.space-sm * 2;
+                height: 100%;
+                text: root.pin-prompt;
+                color: Tokens.text-muted;
+                font-size: Tokens.font-caption;
+                vertical-alignment: center;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                overflow: elide;
+            }
+        }
+
+        Rectangle {
+            width: 112px;
+            height: 36px;
+            background: dir-touch.pressed ? Tokens.text : Tokens.accent;
+            border-radius: Tokens.radius-control;
+            border-width: dir-focus.has-focus ? Tokens.focus-ring : 0px;
+            border-color: Tokens.text;
+            accessible-role: button;
+            accessible-label: root.primary-dir-label;
+
+            dir-focus := FocusScope {
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == " ") {
+                        root.add-dir-clicked();
+                        accept
+                    }
+                    reject
+                }
+            }
+
+            dir-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.add-dir-clicked();
+                }
+            }
+
+            Text {
+                text: root.primary-dir-label;
+                color: Tokens.on-accent;
+                font-size: Tokens.font-caption;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            width: 100px;
+            height: 36px;
+            background: file-touch.pressed ? Tokens.border : Tokens.surface;
+            border-radius: Tokens.radius-control;
+            border-width: file-focus.has-focus ? Tokens.focus-ring : 1px;
+            border-color: file-focus.has-focus ? Tokens.accent : Tokens.border;
+            accessible-role: button;
+            accessible-label: root.secondary-file-label;
+
+            file-focus := FocusScope {
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == " ") {
+                        root.add-file-clicked();
+                        accept
+                    }
+                    reject
+                }
+            }
+
+            file-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.add-file-clicked();
+                }
+            }
+
+            Text {
+                text: root.secondary-file-label;
+                color: Tokens.text;
+                font-size: Tokens.font-caption;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: Tokens.space-sm;
+
+        Rectangle {
+            width: 170px;
+            height: 34px;
+            background: repair-touch.pressed ? Tokens.border : Tokens.surface;
+            border-radius: Tokens.radius-control;
+            border-width: repair-focus.has-focus ? Tokens.focus-ring : 1px;
+            border-color: repair-focus.has-focus ? Tokens.accent : Tokens.border;
+            accessible-role: button;
+            accessible-label: root.repair-label;
+
+            repair-focus := FocusScope {
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == " ") {
+                        root.repair-clicked(root.pin-input);
+                        accept
+                    }
+                    reject
+                }
+            }
+
+            repair-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.repair-clicked(root.pin-input);
+                }
+            }
+
+            Text {
+                text: root.repair-label;
+                color: Tokens.text;
+                font-size: Tokens.font-caption;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Rectangle {
+            width: 112px;
+            height: 34px;
+            background: bulk-touch.pressed ? Tokens.border : Tokens.surface;
+            border-radius: Tokens.radius-control;
+            border-width: bulk-focus.has-focus ? Tokens.focus-ring : 1px;
+            border-color: bulk-focus.has-focus ? Tokens.accent : Tokens.border;
+            accessible-role: button;
+            accessible-label: root.bulk-unlock-label;
+
+            bulk-focus := FocusScope {
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == " ") {
+                        root.bulk-unlock-clicked(root.pin-input);
+                        accept
+                    }
+                    reject
+                }
+            }
+
+            bulk-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.bulk-unlock-clicked(root.pin-input);
+                }
+            }
+
+            Text {
+                text: root.bulk-unlock-label;
+                color: Tokens.text;
+                font-size: Tokens.font-caption;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    if root.status-text != "": Text {
+        text: root.status-text;
+        color: root.status-is-error ? Tokens.danger : Tokens.accent;
+        font-size: Tokens.font-caption;
+        wrap: word-wrap;
+        horizontal-alignment: Tokens.rtl ? right : left;
+    }
+
+    if root.rows.length == 0: Rectangle {
+        height: 64px;
+        background: Tokens.surface;
+        border-color: Tokens.border;
+        border-width: 1px;
+        border-radius: Tokens.radius-control;
+
+        Text {
+            x: Tokens.space-md;
+            width: parent.width - Tokens.space-md * 2;
+            height: 100%;
+            text: root.empty-label;
+            color: Tokens.text-muted;
+            font-size: Tokens.font-body;
+            vertical-alignment: center;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+    }
+
+    ListView {
+        vertical-stretch: 1;
+        min-height: 120px;
+
+        for f in root.rows: Rectangle {
+            height: 60px;
+            background: transparent;
+
+            Rectangle {
+                width: parent.width;
+                height: 56px;
+                y: 2px;
+                background: Tokens.surface;
+                border-color: Tokens.border;
+                border-width: 1px;
+                border-radius: Tokens.radius-control;
+
+                HorizontalLayout {
+                    padding-left: Tokens.space-md;
+                    padding-right: Tokens.space-md;
+                    spacing: Tokens.space-sm;
+
+                    Rectangle {
+                        width: 56px;
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                        background: Tokens.bg;
+                        border-radius: Tokens.radius-control;
+                        border-width: 1px;
+                        border-color: Tokens.border;
+
+                        Text {
+                            text: f.is-dir ? root.folder-badge-label : root.file-badge-label;
+                            color: Tokens.text-muted;
+                            font-size: Tokens.font-caption;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+
+                        Text {
+                            text: f.name;
+                            color: Tokens.text;
+                            font-size: Tokens.font-body;
+                            font-weight: 600;
+                            horizontal-alignment: Tokens.rtl ? right : left;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: f.path;
+                            color: Tokens.text-muted;
+                            font-size: Tokens.font-caption;
+                            horizontal-alignment: Tokens.rtl ? right : left;
+                            overflow: elide;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 84px;
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        background: f.locked ? Tokens.accent : Tokens.bg;
+                        border-radius: Tokens.radius-control;
+                        border-width: row-toggle-focus.has-focus ? Tokens.focus-ring : 1px;
+                        border-color: row-toggle-focus.has-focus ? Tokens.text : (f.locked ? Tokens.accent : Tokens.border);
+                        accessible-role: button;
+                        accessible-label: f.locked ? root.action-active-label : root.action-inactive-label;
+
+                        row-toggle-focus := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " ") {
+                                    root.toggle-row(f.path, f.locked, root.pin-input);
+                                    accept
+                                }
+                                reject
+                            }
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.toggle-row(f.path, f.locked, root.pin-input);
+                            }
+                        }
+
+                        Text {
+                            text: f.locked ? root.action-active-label : root.action-inactive-label;
+                            color: f.locked ? Tokens.on-accent : Tokens.text;
+                            font-size: Tokens.font-caption;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 76px;
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        background: Tokens.bg;
+                        border-radius: Tokens.radius-control;
+                        border-width: row-remove-focus.has-focus ? Tokens.focus-ring : 1px;
+                        border-color: row-remove-focus.has-focus ? Tokens.accent : Tokens.border;
+                        accessible-role: button;
+                        accessible-label: root.remove-label;
+
+                        row-remove-focus := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " ") {
+                                    root.remove-row(f.path, root.pin-input);
+                                    accept
+                                }
+                                reject
+                            }
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.remove-row(f.path, root.pin-input);
+                            }
+                        }
+
+                        Text {
+                            text: root.remove-label;
+                            color: Tokens.danger;
+                            font-size: Tokens.font-caption;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component ManagerWindow inherits Window {
     // Gate state & first-run setup
     in property <bool> unlocked: false;
@@ -49,6 +461,7 @@ export component ManagerWindow inherits Window {
     in-out property <int> active-tab: 0;
     in property <string> tab-apps-label: "Apps";
     in property <string> tab-folders-label: "Folders";
+    in property <string> tab-hidden-label: "Hidden";
     in property <string> tab-security-label: "Security";
     in property <string> tab-activity-label: "Activity";
     in property <string> tab-limits-label: "Honest limits";
@@ -95,7 +508,7 @@ export component ManagerWindow inherits Window {
 
     // Folders tab
     in property <[FolderEntry]> folder-rows: [];
-    in property <string> folders-note: "Hides the item and blocks normal access. It does not encrypt it.";
+    in property <string> folders-note: "Quick Lock blocks normal access while keeping items visible in place. It does not encrypt them, and a Windows Administrator can bypass it.";
     in property <string> add-folder-label: "Add folder";
     in property <string> add-file-label: "Add file";
     in property <string> empty-folders-label: "No folders or files locked yet.";
@@ -109,6 +522,22 @@ export component ManagerWindow inherits Window {
     in-out property <string> folder-pin-input: "";
     in-out property <string> folder-status: "";
     in-out property <bool> folder-is-error: false;
+
+    // Hidden tab
+    in property <[FolderEntry]> hidden-rows: [];
+    in property <string> hidden-note: "Hides items from their PC location and blocks access until unhidden here. It does not encrypt them, and a Windows Administrator can bypass it.";
+    in property <string> hide-folder-label: "Hide folder";
+    in property <string> hide-file-label: "Hide file";
+    in property <string> empty-hidden-label: "No hidden folders or files yet.";
+    in property <string> hide-action-label: "Hide";
+    in property <string> unhide-action-label: "Unhide";
+    in property <string> unhide-all-label: "Unhide all";
+    in property <string> repair-hidden-label: "Repair hidden items";
+    in property <string> hidden-pin-prompt: "Enter PIN or password to unhide or remove";
+    in-out property <string> hidden-pin-input: "";
+    in-out property <string> hidden-status: "";
+    in-out property <bool> hidden-is-error: false;
+
     in-out property <bool> repaint-flip: false;
     private property <color> repaint-bg: Tokens.dark-mode
         ? (root.repaint-flip ? #121413 : #131514)
@@ -134,6 +563,12 @@ export component ManagerWindow inherits Window {
     callback remove-folder-clicked(string, string);
     callback unlock-all-folders-clicked(string);
     callback repair-folders-clicked(string);
+    callback hide-folder-clicked();
+    callback hide-file-clicked();
+    callback toggle-hidden-item(string, bool, string);
+    callback remove-hidden-clicked(string, string);
+    callback unhide-all-clicked(string);
+    callback repair-hidden-clicked(string);
     callback tab-changed();
 
     title: root.window-title;
@@ -436,6 +871,7 @@ export component ManagerWindow inherits Window {
                 for nav in [
                     { idx: 0, label: root.tab-apps-label },
                     { idx: 4, label: root.tab-folders-label },
+                    { idx: 5, label: root.tab-hidden-label },
                     { idx: 1, label: root.tab-security-label },
                     { idx: 2, label: root.tab-activity-label },
                     { idx: 3, label: root.tab-limits-label },
@@ -454,7 +890,7 @@ export component ManagerWindow inherits Window {
                                 root.tab-changed();
                                 if (nav.idx == 2) {
                                     root.refresh-activity();
-                                } else if (nav.idx == 4) {
+                                } else if (nav.idx == 4 || nav.idx == 5) {
                                     root.refresh-folders();
                                 }
                                 accept
@@ -470,7 +906,7 @@ export component ManagerWindow inherits Window {
                             root.tab-changed();
                             if (nav.idx == 2) {
                                 root.refresh-activity();
-                            } else if (nav.idx == 4) {
+                            } else if (nav.idx == 4 || nav.idx == 5) {
                                 root.refresh-folders();
                             }
                         }
@@ -1149,365 +1585,60 @@ export component ManagerWindow inherits Window {
                 }
             }
 
-            // Tab 4: Folders & Files
-            VerticalLayout {
+            // Tab 4: Folders & Files (lock-only, visible in place)
+            VaultPane {
                 visible: root.active-tab == 4;
-                padding: Tokens.space-lg;
-                spacing: Tokens.space-md;
+                heading: root.tab-folders-label;
+                note-text: root.folders-note;
+                pin-prompt: root.folder-pin-prompt;
+                pin-input <=> root.folder-pin-input;
+                primary-dir-label: root.add-folder-label;
+                secondary-file-label: root.add-file-label;
+                repair-label: root.repair-folders-label;
+                bulk-unlock-label: root.unlock-all-folders-label;
+                status-text: root.folder-status;
+                status-is-error: root.folder-is-error;
+                rows: root.folder-rows;
+                empty-label: root.empty-folders-label;
+                folder-badge-label: root.folder-badge-label;
+                file-badge-label: root.file-badge-label;
+                action-active-label: root.unlock-label;
+                action-inactive-label: root.lock-action-label;
+                remove-label: root.remove-action-label;
+                add-dir-clicked => { root.add-folder-clicked(); }
+                add-file-clicked => { root.add-file-clicked(); }
+                repair-clicked(pin) => { root.repair-folders-clicked(pin); }
+                bulk-unlock-clicked(pin) => { root.unlock-all-folders-clicked(pin); }
+                toggle-row(path, locked, pin) => { root.toggle-folder-lock(path, locked, pin); }
+                remove-row(path, pin) => { root.remove-folder-clicked(path, pin); }
+            }
 
-                Text {
-                    text: root.tab-folders-label;
-                    color: Tokens.text;
-                    font-size: Tokens.font-title;
-                    font-weight: 600;
-                    horizontal-alignment: Tokens.rtl ? right : left;
-                }
-
-                Text {
-                    text: root.folders-note;
-                    color: Tokens.text-muted;
-                    font-size: Tokens.font-caption;
-                    wrap: word-wrap;
-                    horizontal-alignment: Tokens.rtl ? right : left;
-                }
-
-                HorizontalLayout {
-                    spacing: Tokens.space-sm;
-
-                    Rectangle {
-                        height: 36px;
-                        horizontal-stretch: 1;
-                        background: Tokens.surface;
-                        border-radius: Tokens.radius-control;
-                        border-width: folder-pin-field.has-focus ? Tokens.focus-ring : 1px;
-                        border-color: folder-pin-field.has-focus ? Tokens.accent : Tokens.border;
-
-                        folder-pin-field := TextInput {
-                            x: Tokens.space-sm;
-                            width: parent.width - Tokens.space-sm * 2;
-                            height: 100%;
-                            text <=> root.folder-pin-input;
-                            input-type: password;
-                            color: Tokens.text;
-                            font-size: Tokens.font-body;
-                            vertical-alignment: center;
-                            horizontal-alignment: Tokens.rtl ? right : left;
-                        }
-
-                        if root.folder-pin-input == "": Text {
-                            x: Tokens.space-sm;
-                            width: parent.width - Tokens.space-sm * 2;
-                            height: 100%;
-                            text: root.folder-pin-prompt;
-                            color: Tokens.text-muted;
-                            font-size: Tokens.font-caption;
-                            vertical-alignment: center;
-                            horizontal-alignment: Tokens.rtl ? right : left;
-                            overflow: elide;
-                        }
-                    }
-
-                    Rectangle {
-                        width: 112px;
-                        height: 36px;
-                        background: add-folder-touch.pressed ? Tokens.text : Tokens.accent;
-                        border-radius: Tokens.radius-control;
-                        border-width: add-folder-focus.has-focus ? Tokens.focus-ring : 0px;
-                        border-color: Tokens.text;
-                        accessible-role: button;
-                        accessible-label: root.add-folder-label;
-
-                        add-folder-focus := FocusScope {
-                            key-pressed(event) => {
-                                if (event.text == Key.Return || event.text == " ") {
-                                    root.add-folder-clicked();
-                                    accept
-                                }
-                                reject
-                            }
-                        }
-
-                        add-folder-touch := TouchArea {
-                            clicked => {
-                                root.add-folder-clicked();
-                            }
-                        }
-
-                        Text {
-                            text: root.add-folder-label;
-                            color: Tokens.on-accent;
-                            font-size: Tokens.font-caption;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    Rectangle {
-                        width: 100px;
-                        height: 36px;
-                        background: add-file-touch.pressed ? Tokens.border : Tokens.surface;
-                        border-radius: Tokens.radius-control;
-                        border-width: add-file-focus.has-focus ? Tokens.focus-ring : 1px;
-                        border-color: add-file-focus.has-focus ? Tokens.accent : Tokens.border;
-                        accessible-role: button;
-                        accessible-label: root.add-file-label;
-
-                        add-file-focus := FocusScope {
-                            key-pressed(event) => {
-                                if (event.text == Key.Return || event.text == " ") {
-                                    root.add-file-clicked();
-                                    accept
-                                }
-                                reject
-                            }
-                        }
-
-                        add-file-touch := TouchArea {
-                            clicked => {
-                                root.add-file-clicked();
-                            }
-                        }
-
-                        Text {
-                            text: root.add-file-label;
-                            color: Tokens.text;
-                            font-size: Tokens.font-caption;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: Tokens.space-sm;
-
-                    Rectangle {
-                        width: 170px;
-                        height: 34px;
-                        background: repair-folders-touch.pressed ? Tokens.border : Tokens.surface;
-                        border-radius: Tokens.radius-control;
-                        border-width: repair-folders-focus.has-focus ? Tokens.focus-ring : 1px;
-                        border-color: repair-folders-focus.has-focus ? Tokens.accent : Tokens.border;
-                        accessible-role: button;
-                        accessible-label: root.repair-folders-label;
-
-                        repair-folders-focus := FocusScope {
-                            key-pressed(event) => {
-                                if (event.text == Key.Return || event.text == " ") {
-                                    root.repair-folders-clicked(root.folder-pin-input);
-                                    accept
-                                }
-                                reject
-                            }
-                        }
-
-                        repair-folders-touch := TouchArea {
-                            clicked => {
-                                root.repair-folders-clicked(root.folder-pin-input);
-                            }
-                        }
-
-                        Text {
-                            text: root.repair-folders-label;
-                            color: Tokens.text;
-                            font-size: Tokens.font-caption;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-
-                    Rectangle {
-                        width: 112px;
-                        height: 34px;
-                        background: unlock-all-touch.pressed ? Tokens.border : Tokens.surface;
-                        border-radius: Tokens.radius-control;
-                        border-width: unlock-all-focus.has-focus ? Tokens.focus-ring : 1px;
-                        border-color: unlock-all-focus.has-focus ? Tokens.accent : Tokens.border;
-                        accessible-role: button;
-                        accessible-label: root.unlock-all-folders-label;
-
-                        unlock-all-focus := FocusScope {
-                            key-pressed(event) => {
-                                if (event.text == Key.Return || event.text == " ") {
-                                    root.unlock-all-folders-clicked(root.folder-pin-input);
-                                    accept
-                                }
-                                reject
-                            }
-                        }
-
-                        unlock-all-touch := TouchArea {
-                            clicked => {
-                                root.unlock-all-folders-clicked(root.folder-pin-input);
-                            }
-                        }
-
-                        Text {
-                            text: root.unlock-all-folders-label;
-                            color: Tokens.text;
-                            font-size: Tokens.font-caption;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    Rectangle {
-                        horizontal-stretch: 1;
-                    }
-                }
-
-                if root.folder-status != "": Text {
-                    text: root.folder-status;
-                    color: root.folder-is-error ? Tokens.danger : Tokens.accent;
-                    font-size: Tokens.font-caption;
-                    wrap: word-wrap;
-                    horizontal-alignment: Tokens.rtl ? right : left;
-                }
-
-                if root.folder-rows.length == 0: Rectangle {
-                    height: 64px;
-                    background: Tokens.surface;
-                    border-color: Tokens.border;
-                    border-width: 1px;
-                    border-radius: Tokens.radius-control;
-
-                    Text {
-                        x: Tokens.space-md;
-                        width: parent.width - Tokens.space-md * 2;
-                        height: 100%;
-                        text: root.empty-folders-label;
-                        color: Tokens.text-muted;
-                        font-size: Tokens.font-body;
-                        vertical-alignment: center;
-                        horizontal-alignment: Tokens.rtl ? right : left;
-                    }
-                }
-
-                ListView {
-                    vertical-stretch: 1;
-                    min-height: 120px;
-
-                    for f in root.folder-rows: Rectangle {
-                        height: 60px;
-                        background: transparent;
-
-                        Rectangle {
-                            width: parent.width;
-                            height: 56px;
-                            y: 2px;
-                            background: Tokens.surface;
-                            border-color: Tokens.border;
-                            border-width: 1px;
-                            border-radius: Tokens.radius-control;
-
-                            HorizontalLayout {
-                                padding-left: Tokens.space-md;
-                                padding-right: Tokens.space-md;
-                                spacing: Tokens.space-sm;
-
-                                Rectangle {
-                                    width: 56px;
-                                    height: 24px;
-                                    y: (parent.height - self.height) / 2;
-                                    background: Tokens.bg;
-                                    border-radius: Tokens.radius-control;
-                                    border-width: 1px;
-                                    border-color: Tokens.border;
-
-                                    Text {
-                                        text: f.is-dir ? root.folder-badge-label : root.file-badge-label;
-                                        color: Tokens.text-muted;
-                                        font-size: Tokens.font-caption;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    spacing: 2px;
-
-                                    Text {
-                                        text: f.name;
-                                        color: Tokens.text;
-                                        font-size: Tokens.font-body;
-                                        font-weight: 600;
-                                        horizontal-alignment: Tokens.rtl ? right : left;
-                                        overflow: elide;
-                                    }
-
-                                    Text {
-                                        text: f.path;
-                                        color: Tokens.text-muted;
-                                        font-size: Tokens.font-caption;
-                                        horizontal-alignment: Tokens.rtl ? right : left;
-                                        overflow: elide;
-                                    }
-                                }
-
-                                Rectangle {
-                                    width: 84px;
-                                    height: 32px;
-                                    y: (parent.height - self.height) / 2;
-                                    background: f.locked ? Tokens.accent : Tokens.bg;
-                                    border-radius: Tokens.radius-control;
-                                    border-width: 1px;
-                                    border-color: f.locked ? Tokens.accent : Tokens.border;
-                                    accessible-role: button;
-                                    accessible-label: f.locked ? root.unlock-label : root.lock-action-label;
-
-                                    TouchArea {
-                                        clicked => {
-                                            root.toggle-folder-lock(f.path, f.locked, root.folder-pin-input);
-                                        }
-                                    }
-
-                                    Text {
-                                        text: f.locked ? root.unlock-label : root.lock-action-label;
-                                        color: f.locked ? Tokens.on-accent : Tokens.text;
-                                        font-size: Tokens.font-caption;
-                                        font-weight: 600;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                Rectangle {
-                                    width: 76px;
-                                    height: 32px;
-                                    y: (parent.height - self.height) / 2;
-                                    background: Tokens.bg;
-                                    border-radius: Tokens.radius-control;
-                                    border-width: 1px;
-                                    border-color: Tokens.border;
-                                    accessible-role: button;
-                                    accessible-label: root.remove-action-label;
-
-                                    TouchArea {
-                                        clicked => {
-                                            root.remove-folder-clicked(f.path, root.folder-pin-input);
-                                        }
-                                    }
-
-                                    Text {
-                                        text: root.remove-action-label;
-                                        color: Tokens.danger;
-                                        font-size: Tokens.font-caption;
-                                        font-weight: 600;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            // Tab 5: Hidden (hidden from PC location until unhidden here)
+            VaultPane {
+                visible: root.active-tab == 5;
+                heading: root.tab-hidden-label;
+                note-text: root.hidden-note;
+                pin-prompt: root.hidden-pin-prompt;
+                pin-input <=> root.hidden-pin-input;
+                primary-dir-label: root.hide-folder-label;
+                secondary-file-label: root.hide-file-label;
+                repair-label: root.repair-hidden-label;
+                bulk-unlock-label: root.unhide-all-label;
+                status-text: root.hidden-status;
+                status-is-error: root.hidden-is-error;
+                rows: root.hidden-rows;
+                empty-label: root.empty-hidden-label;
+                folder-badge-label: root.folder-badge-label;
+                file-badge-label: root.file-badge-label;
+                action-active-label: root.unhide-action-label;
+                action-inactive-label: root.hide-action-label;
+                remove-label: root.remove-action-label;
+                add-dir-clicked => { root.hide-folder-clicked(); }
+                add-file-clicked => { root.hide-file-clicked(); }
+                repair-clicked(pin) => { root.repair-hidden-clicked(pin); }
+                bulk-unlock-clicked(pin) => { root.unhide-all-clicked(pin); }
+                toggle-row(path, locked, pin) => { root.toggle-hidden-item(path, locked, pin); }
+                remove-row(path, pin) => { root.remove-hidden-clicked(path, pin); }
             }
         }
     }

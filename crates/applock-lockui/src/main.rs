@@ -104,6 +104,7 @@ struct CliArgs {
     toggle_path: Option<String>,
     remove_path: Option<String>,
     unlock_all_paths: bool,
+    unlock_all_mode: Option<bool>,
     open_after_unlock: bool,
 }
 
@@ -119,8 +120,15 @@ impl Default for CliArgs {
             toggle_path: None,
             remove_path: None,
             unlock_all_paths: false,
+            unlock_all_mode: None,
             open_after_unlock: false,
         }
+    }
+}
+
+fn assign_non_empty(slot: &mut Option<String>, val: Option<String>) {
+    if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+        *slot = Some(v);
     }
 }
 
@@ -137,80 +145,45 @@ where
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--app" => {
-                if let Some(val) = it.next() {
-                    if !val.trim().is_empty() {
-                        args.app_name = val;
-                    }
+                if let Some(val) = it.next().filter(|s| !s.trim().is_empty()) {
+                    args.app_name = val;
                 }
             }
             "--pid" => {
-                if let Some(val) = it.next() {
-                    if let Ok(parsed) = val.parse::<u32>() {
-                        args.pid = parsed;
-                    }
+                if let Some(p) = it.next().and_then(|v| v.parse().ok()) {
+                    args.pid = p;
                 }
             }
             "--lang" => {
                 if let Some(val) = it.next() {
-                    if val.eq_ignore_ascii_case("ur") {
-                        args.lang = Language::Ur;
+                    args.lang = if val.eq_ignore_ascii_case("ur") {
+                        Language::Ur
                     } else {
-                        args.lang = Language::En;
-                    }
+                        Language::En
+                    };
                 }
             }
-            "--dark" => {
-                args.dark = true;
-            }
-            "--light" => {
-                args.dark = false;
-            }
-            "--x" => {
-                if let Some(val) = it.next() {
-                    x = val.parse::<i32>().ok();
-                }
-            }
-            "--y" => {
-                if let Some(val) = it.next() {
-                    y = val.parse::<i32>().ok();
-                }
-            }
-            "--width" => {
-                if let Some(val) = it.next() {
-                    width = val.parse::<i32>().ok();
-                }
-            }
-            "--height" => {
-                if let Some(val) = it.next() {
-                    height = val.parse::<i32>().ok();
-                }
-            }
-            "--overlay-pipe" => {
-                if let Some(val) = it.next() {
-                    if !val.trim().is_empty() {
-                        args.overlay_pipe = Some(val);
-                    }
-                }
-            }
-            "--toggle-path" => {
-                if let Some(val) = it.next() {
-                    if !val.trim().is_empty() {
-                        args.toggle_path = Some(val);
-                    }
-                }
-            }
-            "--remove-path" => {
-                if let Some(val) = it.next() {
-                    if !val.trim().is_empty() {
-                        args.remove_path = Some(val);
-                    }
-                }
-            }
-            "--open-after-unlock" => {
-                args.open_after_unlock = true;
-            }
+            "--dark" => args.dark = true,
+            "--light" => args.dark = false,
+            "--x" => x = it.next().and_then(|v| v.parse::<i32>().ok()),
+            "--y" => y = it.next().and_then(|v| v.parse::<i32>().ok()),
+            "--width" => width = it.next().and_then(|v| v.parse::<i32>().ok()),
+            "--height" => height = it.next().and_then(|v| v.parse::<i32>().ok()),
+            "--overlay-pipe" => assign_non_empty(&mut args.overlay_pipe, it.next()),
+            "--toggle-path" => assign_non_empty(&mut args.toggle_path, it.next()),
+            "--remove-path" => assign_non_empty(&mut args.remove_path, it.next()),
+            "--open-after-unlock" => args.open_after_unlock = true,
             "--unlock-all-paths" => {
                 args.unlock_all_paths = true;
+                args.unlock_all_mode = None;
+            }
+            "--unlock-all-folders" => {
+                args.unlock_all_paths = true;
+                args.unlock_all_mode = Some(false);
+            }
+            "--unlock-all-hidden" => {
+                args.unlock_all_paths = true;
+                args.unlock_all_mode = Some(true);
             }
             _ => {}
         }
@@ -403,22 +376,37 @@ fn run_remove_path(args: &CliArgs, raw_path: &str) -> ExitCode {
     })
 }
 
-fn unlock_all_paths_with_service(secret: &str) -> VerifyOutcome {
+fn unlock_all_paths_with_service(secret: &str, mode_filter: Option<bool>) -> VerifyOutcome {
     let mut nonce = [0_u8; 16];
     if fill_random(&mut nonce).is_err() {
         return VerifyOutcome::ServiceUnavailable;
     }
-    let req = Request::UnlockAllPaths {
-        nonce,
-        secret: secret.as_bytes().to_vec(),
+    let bytes = secret.as_bytes().to_vec();
+    let req = match mode_filter {
+        Some(hidden_mode) => Request::UnlockAllVaultMode {
+            nonce,
+            hidden_mode,
+            secret: bytes,
+        },
+        None => Request::UnlockAllPaths {
+            nonce,
+            secret: bytes,
+        },
     };
     verify_credential_outcome(&req, nonce)
 }
 
 fn run_unlock_all_paths(args: &CliArgs) -> ExitCode {
     let mut prompt_args = args.clone();
-    prompt_args.app_name = "All locked items".to_string();
-    run_lockui_with_verifier(&prompt_args, unlock_all_paths_with_service)
+    let mode_filter = args.unlock_all_mode;
+    prompt_args.app_name = if mode_filter == Some(true) {
+        "All hidden items".to_string()
+    } else {
+        "All locked items".to_string()
+    };
+    run_lockui_with_verifier(&prompt_args, move |secret| {
+        unlock_all_paths_with_service(secret, mode_filter)
+    })
 }
 
 fn main() -> ExitCode {
@@ -885,5 +873,11 @@ mod tests {
         );
         let empty = parse_args(["--toggle-path".to_string(), "   ".to_string()]);
         assert_eq!(empty.toggle_path, None);
+        let hidden_flag = parse_args(["--unlock-all-hidden".to_string()]);
+        assert!(hidden_flag.unlock_all_paths);
+        assert_eq!(hidden_flag.unlock_all_mode, Some(true));
+        let folder_flag = parse_args(["--unlock-all-folders".to_string()]);
+        assert!(folder_flag.unlock_all_paths);
+        assert_eq!(folder_flag.unlock_all_mode, Some(false));
     }
 }

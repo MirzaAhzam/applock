@@ -179,7 +179,7 @@ pub struct ManagerStrings {
     pub limits_disk: String,
     /// Folders navigation tab.
     pub tab_folders: String,
-    /// Honest Quick Lock description.
+    /// Honest Quick Lock description (visible lock-only mode).
     pub folders_note: String,
     /// Add folder button label.
     pub add_folder: String,
@@ -187,6 +187,26 @@ pub struct ManagerStrings {
     pub add_file: String,
     /// Empty folder list state.
     pub empty_folders: String,
+    /// Hidden navigation tab.
+    pub tab_hidden: String,
+    /// Honest Hidden mode description.
+    pub hidden_note: String,
+    /// Hide folder button label.
+    pub hide_folder: String,
+    /// Hide file button label.
+    pub hide_file: String,
+    /// Empty hidden list state.
+    pub empty_hidden: String,
+    /// Hide item action label.
+    pub hide_action: String,
+    /// Unhide item action label.
+    pub unhide_action: String,
+    /// Unhide all hidden items button label.
+    pub unhide_all: String,
+    /// Repair hidden items button label.
+    pub repair_hidden: String,
+    /// PIN prompt placeholder for hidden item actions.
+    pub hidden_pin_prompt: String,
     /// Folder type badge.
     pub folder_badge: String,
     /// File type badge.
@@ -295,7 +315,29 @@ impl ManagerStrings {
             ..Self::default()
         };
         s.load_folder_strings(&map);
+        s.load_hidden_strings(&map);
         s
+    }
+
+    fn load_hidden_strings(&mut self, map: &HashMap<String, String>) {
+        let get =
+            |k: &str, fallback: &str| map.get(k).cloned().unwrap_or_else(|| fallback.to_string());
+        self.tab_hidden = get("mgr_tab_hidden", "Hidden");
+        self.hidden_note = get(
+            "mgr_hidden_note",
+            "Hides items from their PC location and blocks access until unhidden here. It does not encrypt them, and a Windows Administrator can bypass it.",
+        );
+        self.hide_folder = get("mgr_hide_folder", "Hide folder");
+        self.hide_file = get("mgr_hide_file", "Hide file");
+        self.empty_hidden = get("mgr_empty_hidden", "No hidden folders or files yet.");
+        self.hide_action = get("mgr_hide_action", "Hide");
+        self.unhide_action = get("mgr_unhide_action", "Unhide");
+        self.unhide_all = get("mgr_unhide_all", "Unhide all");
+        self.repair_hidden = get("mgr_repair_hidden", "Repair hidden items");
+        self.hidden_pin_prompt = get(
+            "mgr_hidden_pin_prompt",
+            "Enter PIN or password to unhide or remove",
+        );
     }
 
     fn load_folder_strings(&mut self, map: &HashMap<String, String>) {
@@ -304,7 +346,7 @@ impl ManagerStrings {
         self.tab_folders = get("mgr_tab_folders", "Folders");
         self.folders_note = get(
             "mgr_folders_note",
-            "Quick Lock is for convenience; it hides the item and blocks normal access. It does not encrypt it, and a Windows Administrator can bypass it.",
+            "Quick Lock blocks normal access while keeping items visible in place. It does not encrypt them, and a Windows Administrator can bypass it.",
         );
         self.add_folder = get("mgr_add_folder", "Add folder");
         self.add_file = get("mgr_add_file", "Add file");

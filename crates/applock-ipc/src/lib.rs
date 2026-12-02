@@ -291,6 +291,38 @@ pub enum Request {
         /// Plaintext credential bytes (redacted in `Debug`).
         secret: Vec<u8>,
     },
+    /// Lock or hide a path explicitly (`hidden_mode = true` hides from Explorer + locks ACL).
+    LockPathWithMode {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target file or folder path (UTF-8).
+        path: String,
+        /// `true` for Hidden section, `false` for Folders lock-only section.
+        hidden_mode: bool,
+    },
+    /// List configured vault items including `hidden_mode`.
+    ListVaultPaths {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+    },
+    /// Unlock or unhide all entries matching `hidden_mode` after verifying credential.
+    UnlockAllVaultMode {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target mode (`false` = Folders, `true` = Hidden).
+        hidden_mode: bool,
+        /// Plaintext credential bytes (redacted in `Debug`).
+        secret: Vec<u8>,
+    },
+    /// Repair entries matching `hidden_mode` after verifying credential.
+    RepairVaultMode {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target mode (`false` = Folders, `true` = Hidden).
+        hidden_mode: bool,
+        /// Plaintext credential bytes (redacted in `Debug`).
+        secret: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -410,8 +442,51 @@ fn fmt_vault_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("nonce", nonce)
             .field("secret", &"[REDACTED]")
             .finish(),
+        Request::LockPathWithMode {
+            nonce,
+            path,
+            hidden_mode,
+        } => f
+            .debug_struct("LockPathWithMode")
+            .field("nonce", nonce)
+            .field("path", path)
+            .field("hidden_mode", hidden_mode)
+            .finish(),
+        Request::ListVaultPaths { nonce } => f
+            .debug_struct("ListVaultPaths")
+            .field("nonce", nonce)
+            .finish(),
+        Request::UnlockAllVaultMode {
+            nonce, hidden_mode, ..
+        } => f
+            .debug_struct("UnlockAllVaultMode")
+            .field("nonce", nonce)
+            .field("hidden_mode", hidden_mode)
+            .field("secret", &"[REDACTED]")
+            .finish(),
+        Request::RepairVaultMode {
+            nonce, hidden_mode, ..
+        } => f
+            .debug_struct("RepairVaultMode")
+            .field("nonce", nonce)
+            .field("hidden_mode", hidden_mode)
+            .field("secret", &"[REDACTED]")
+            .finish(),
         _ => Ok(()),
     }
+}
+
+/// Mode-aware vault path entry returned by `ListVaultPaths`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultPathInfo {
+    /// Canonical filesystem path.
+    pub path: String,
+    /// `true` if directory, `false` if regular file.
+    pub is_dir: bool,
+    /// `true` when protection is active (`Locked` or `Hidden`).
+    pub locked: bool,
+    /// `true` when entry belongs to Hidden tab, `false` for Folders tab.
+    pub hidden_mode: bool,
 }
 
 /// Response sent from `applock-service` back to the caller.
@@ -501,6 +576,13 @@ pub enum Response {
         reason_tag: String,
         /// Count of repaired/unlocked entries (for repair/bulk actions).
         repaired_count: u32,
+    },
+    /// Reply to `ListVaultPaths` including `hidden_mode`.
+    VaultPaths {
+        /// Matching request nonce.
+        nonce: [u8; 16],
+        /// Vault entries.
+        entries: Vec<VaultPathInfo>,
     },
     /// Generic protocol/validation error (never reveals internals).
     Error {
@@ -655,6 +737,40 @@ impl Request {
                 out.extend_from_slice(nonce);
                 write_bytes(out, secret)?;
             }
+            Self::LockPathWithMode {
+                nonce,
+                path,
+                hidden_mode,
+            } => {
+                out.push(21);
+                out.extend_from_slice(nonce);
+                out.push(u8::from(*hidden_mode));
+                write_bytes(out, path.as_bytes())?;
+            }
+            Self::ListVaultPaths { nonce } => {
+                out.push(22);
+                out.extend_from_slice(nonce);
+            }
+            Self::UnlockAllVaultMode {
+                nonce,
+                hidden_mode,
+                secret,
+            } => {
+                out.push(23);
+                out.extend_from_slice(nonce);
+                out.push(u8::from(*hidden_mode));
+                write_bytes(out, secret)?;
+            }
+            Self::RepairVaultMode {
+                nonce,
+                hidden_mode,
+                secret,
+            } => {
+                out.push(24);
+                out.extend_from_slice(nonce);
+                out.push(u8::from(*hidden_mode));
+                write_bytes(out, secret)?;
+            }
             _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
@@ -749,9 +865,34 @@ impl Request {
                 let target_pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
                 Ok(Self::CancelLock { nonce, target_pid })
             }
-            14..=20 => decode_vault_request(kind, nonce, rest),
+            14..=24 => decode_vault_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
+    }
+}
+
+fn decode_mode_secret(nonce: [u8; 16], rest: &[u8], is_repair: bool) -> Result<Request, IpcError> {
+    if rest.is_empty() || rest[0] > 1 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let hidden_mode = rest[0] == 1;
+    let (secret_slice, tail) = read_bytes(&rest[1..])?;
+    if !tail.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    let secret = secret_slice.to_vec();
+    if is_repair {
+        Ok(Request::RepairVaultMode {
+            nonce,
+            hidden_mode,
+            secret,
+        })
+    } else {
+        Ok(Request::UnlockAllVaultMode {
+            nonce,
+            hidden_mode,
+            secret,
+        })
     }
 }
 
@@ -805,6 +946,32 @@ fn decode_vault_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Reques
                 secret: secret_slice.to_vec(),
             })
         }
+        21 => {
+            if rest.is_empty() || rest[0] > 1 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let hidden_mode = rest[0] == 1;
+            let (raw_path, tail) = read_bytes(&rest[1..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let path = std::str::from_utf8(raw_path)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::LockPathWithMode {
+                nonce,
+                path,
+                hidden_mode,
+            })
+        }
+        22 => {
+            if !rest.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::ListVaultPaths { nonce })
+        }
+        23 => decode_mode_secret(nonce, rest, false),
+        24 => decode_mode_secret(nonce, rest, true),
         other => Err(IpcError::UnknownKind(other)),
     }
 }
@@ -920,6 +1087,18 @@ impl Response {
                 out.extend_from_slice(&repaired_count.to_le_bytes());
                 write_bytes(out, reason_tag.as_bytes())?;
             }
+            Self::VaultPaths { nonce, entries } => {
+                out.push(112);
+                out.extend_from_slice(nonce);
+                let count = u16::try_from(entries.len()).map_err(|_| IpcError::InvalidLength)?;
+                out.extend_from_slice(&count.to_le_bytes());
+                for item in entries {
+                    write_bytes(out, item.path.as_bytes())?;
+                    out.push(u8::from(item.is_dir));
+                    out.push(u8::from(item.locked));
+                    out.push(u8::from(item.hidden_mode));
+                }
+            }
             Self::Error { nonce, code } => {
                 out.push(255);
                 out.extend_from_slice(nonce);
@@ -1008,6 +1187,7 @@ impl Response {
             109 => decode_lock_event(nonce, rest),
             110 => decode_locked_paths(nonce, rest),
             111 => decode_vault_status(nonce, rest),
+            112 => decode_vault_paths(nonce, rest),
             255 => {
                 if rest.len() != 2 {
                     return Err(IpcError::MalformedPayload);
@@ -1107,6 +1287,35 @@ fn decode_locked_paths(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcErro
         return Err(IpcError::TrailingBytes);
     }
     Ok(Response::LockedPaths { nonce, paths })
+}
+
+fn decode_vault_paths(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
+    if rest.len() < 2 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let count = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+    let mut cursor = &rest[2..];
+    let mut entries = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let (raw, next) = read_bytes(cursor)?;
+        if next.len() < 3 || next[0] > 1 || next[1] > 1 || next[2] > 1 {
+            return Err(IpcError::MalformedPayload);
+        }
+        let path = std::str::from_utf8(raw)
+            .map_err(|_| IpcError::MalformedPayload)?
+            .to_string();
+        entries.push(VaultPathInfo {
+            path,
+            is_dir: next[0] == 1,
+            locked: next[1] == 1,
+            hidden_mode: next[2] == 1,
+        });
+        cursor = &next[3..];
+    }
+    if !cursor.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    Ok(Response::VaultPaths { nonce, entries })
 }
 
 fn decode_lock_event(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
@@ -1472,6 +1681,22 @@ mod tests {
                 nonce,
                 secret: b"1234".to_vec(),
             },
+            Request::LockPathWithMode {
+                nonce,
+                path: r"C:\Users\Test\HiddenDir".to_string(),
+                hidden_mode: true,
+            },
+            Request::ListVaultPaths { nonce },
+            Request::UnlockAllVaultMode {
+                nonce,
+                hidden_mode: true,
+                secret: b"1234".to_vec(),
+            },
+            Request::RepairVaultMode {
+                nonce,
+                hidden_mode: false,
+                secret: b"1234".to_vec(),
+            },
         ];
         for req in &reqs {
             let dbg = format!("{req:?}");
@@ -1479,6 +1704,36 @@ mod tests {
             let enc = req.encode()?;
             assert_eq!(&Request::decode(&enc)?, req);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vault_responses_roundtrip_and_reject_malformed() -> Result<(), IpcError> {
+        let nonce = [7_u8; 16];
+        let vault_resp = Response::VaultPaths {
+            nonce,
+            entries: vec![
+                VaultPathInfo {
+                    path: r"C:\Users\Test\Secret".to_string(),
+                    is_dir: true,
+                    locked: true,
+                    hidden_mode: true,
+                },
+                VaultPathInfo {
+                    path: r"C:\Users\Test\LockedOnly".to_string(),
+                    is_dir: true,
+                    locked: true,
+                    hidden_mode: false,
+                },
+            ],
+        };
+        let enc_vp = vault_resp.encode()?;
+        assert_eq!(Response::decode(&enc_vp)?, vault_resp);
+        let mut bad_vp = enc_vp;
+        if let Some(last) = bad_vp.last_mut() {
+            *last = 2;
+        }
+        assert_eq!(Response::decode(&bad_vp), Err(IpcError::MalformedPayload));
 
         let resp = Response::LockedPaths {
             nonce,
