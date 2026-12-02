@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/MirzaAhzam/applock/compare/v0.4.3...v0.5.0) (2026-12-02)
+
+
+### Features
+
+* **vault:** separate visible lock-only folders and dedicated hidden tab ([#54](https://github.com/MirzaAhzam/applock/issues/54)) ([87ee70e](https://github.com/MirzaAhzam/applock/commit/87ee70e780841781f32d1c44938eacb37769cf0f))
+
 ## [0.4.3](https://github.com/MirzaAhzam/applock/compare/v0.4.2...v0.4.3) (2026-12-02)
 
 
