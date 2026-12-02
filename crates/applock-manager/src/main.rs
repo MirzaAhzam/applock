@@ -244,6 +244,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_lock_action_label(mgr_s.lock_action.into());
     window.set_remove_action_label(mgr_s.remove_action.into());
     window.set_unlock_all_folders_label(mgr_s.unlock_all_folders.into());
+    window.set_repair_folders_label(mgr_s.repair_folders.into());
     window.set_folder_pin_prompt(mgr_s.folder_pin_prompt.into());
 }
 
@@ -802,24 +803,69 @@ fn refresh_folders_async(weak: &slint::Weak<ManagerWindow>) {
     });
 }
 
+fn format_vault_error(mgr_s: &ManagerStrings, reason_tag: &str, win32_code: u32) -> String {
+    let base = match reason_tag {
+        "protected_system" => &mgr_s.err_protected_system,
+        "not_found" => &mgr_s.err_not_found,
+        "non_ntfs" => &mgr_s.err_non_ntfs,
+        "controlled_folder_access" => &mgr_s.err_controlled_folder,
+        "sharing_violation" => &mgr_s.err_sharing_violation,
+        "access_denied" => &mgr_s.err_access_denied,
+        "verify_failed" => &mgr_s.err_verify_failed,
+        _ => &mgr_s.err_io,
+    };
+    if win32_code == 0 {
+        base.clone()
+    } else {
+        format!("{base} (0x{win32_code:08X})")
+    }
+}
+
+fn format_credential_fail(lock_s: &LockStrings, lockout_remaining_secs: u64) -> String {
+    if lockout_remaining_secs > 0 {
+        let mins = lockout_remaining_secs / 60;
+        let secs = lockout_remaining_secs % 60;
+        format!("{} {mins}:{secs:02}.", lock_s.lockout_prefix)
+    } else {
+        lock_s.wrong_credential.clone()
+    }
+}
+
 fn lock_picked_path(weak: &slint::Weak<ManagerWindow>, lang: Language, path: String) {
     let weak_bg = weak.clone();
     let onedrive = is_onedrive_or_sync_path(&path);
     thread::spawn(move || {
+        let mgr_s = ManagerStrings::load(lang);
         let mut nonce = [0_u8; 16];
-        let ok = fill_random(&mut nonce).is_ok()
-            && matches!(
-                send_ipc(&Request::LockPath { nonce, path }),
-                Some(Response::Ack { nonce: r_nonce, ok: true }) if r_nonce == nonce
-            );
-        let rows = fetch_folder_entries();
-        let status = if !ok {
-            "Failed to lock item (protected system path or missing).".to_string()
-        } else if onedrive {
-            ManagerStrings::load(lang).onedrive_warning
+        let (ok, status) = if fill_random(&mut nonce).is_ok() {
+            match send_ipc(&Request::LockPathDetailed { nonce, path }) {
+                Some(Response::VaultStatus {
+                    nonce: r_nonce,
+                    ok: true,
+                    ..
+                }) if r_nonce == nonce => (
+                    true,
+                    if onedrive {
+                        mgr_s.onedrive_warning
+                    } else {
+                        String::new()
+                    },
+                ),
+                Some(Response::VaultStatus {
+                    nonce: r_nonce,
+                    ok: false,
+                    win32_code,
+                    reason_tag,
+                    ..
+                }) if r_nonce == nonce => {
+                    (false, format_vault_error(&mgr_s, &reason_tag, win32_code))
+                }
+                _ => (false, mgr_s.err_service_offline),
+            }
         } else {
-            String::new()
+            (false, mgr_s.err_io)
         };
+        let rows = fetch_folder_entries();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
@@ -926,8 +972,11 @@ fn submit_folder_pin_action(
                 Some(Response::CredentialResult {
                     nonce: r_nonce,
                     allowed: false,
-                    ..
-                }) if r_nonce == nonce => (false, lock_s.wrong_credential),
+                    lockout_remaining_secs,
+                }) if r_nonce == nonce => (
+                    false,
+                    format_credential_fail(&lock_s, lockout_remaining_secs),
+                ),
                 _ => (false, lock_s.service_offline),
             }
         } else {
@@ -993,8 +1042,11 @@ fn unlock_all_folders_action(weak: &slint::Weak<ManagerWindow>, lang: Language, 
                 Some(Response::CredentialResult {
                     nonce: r_nonce,
                     allowed: false,
-                    ..
-                }) if r_nonce == nonce => (false, lock_s.wrong_credential),
+                    lockout_remaining_secs,
+                }) if r_nonce == nonce => (
+                    false,
+                    format_credential_fail(&lock_s, lockout_remaining_secs),
+                ),
                 _ => (false, lock_s.service_offline),
             }
         } else {
@@ -1056,6 +1108,77 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
     let lang_cell = Rc::clone(current_lang);
     window.on_unlock_all_folders_clicked(move |pin| {
         unlock_all_folders_action(&weak, lang_cell.get(), &pin);
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_repair_folders_clicked(move |pin| {
+        repair_folders_action(&weak, lang_cell.get(), &pin);
+    });
+}
+
+fn repair_folders_action(weak: &slint::Weak<ManagerWindow>, lang: Language, pin: &str) {
+    let Some(w) = weak.upgrade() else {
+        return;
+    };
+    let lock_s = LockStrings::load(lang);
+    let mgr_s = ManagerStrings::load(lang);
+    if pin.trim().is_empty() {
+        w.set_folder_is_error(true);
+        w.set_folder_status(mgr_s.folder_pin_prompt.into());
+        return;
+    }
+    w.set_folder_pin_input(String::new().into());
+    let secret = pin.as_bytes().to_vec();
+    let weak_bg = weak.clone();
+    thread::spawn(move || {
+        let mut nonce = [0_u8; 16];
+        let (ok, status_msg) = if fill_random(&mut nonce).is_ok() {
+            match send_ipc(&Request::RepairLockedPaths { nonce, secret }) {
+                Some(Response::VaultStatus {
+                    nonce: r_nonce,
+                    ok: true,
+                    repaired_count,
+                    ..
+                }) if r_nonce == nonce => (
+                    true,
+                    if repaired_count > 0 {
+                        format!("{} ({repaired_count})", mgr_s.repair_ok)
+                    } else {
+                        mgr_s.repair_ok
+                    },
+                ),
+                Some(Response::VaultStatus {
+                    nonce: r_nonce,
+                    ok: false,
+                    win32_code,
+                    reason_tag,
+                    ..
+                }) if r_nonce == nonce => {
+                    (false, format_vault_error(&mgr_s, &reason_tag, win32_code))
+                }
+                Some(Response::CredentialResult {
+                    nonce: r_nonce,
+                    allowed: false,
+                    lockout_remaining_secs,
+                }) if r_nonce == nonce => (
+                    false,
+                    format_credential_fail(&lock_s, lockout_remaining_secs),
+                ),
+                _ => (false, mgr_s.err_service_offline),
+            }
+        } else {
+            (false, mgr_s.err_io)
+        };
+        let rows = fetch_folder_entries();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                w.set_folder_rows(ModelRc::new(VecModel::from(rows)));
+                w.set_folder_is_error(!ok);
+                w.set_folder_status(status_msg.into());
+                trigger_full_repaint(&w);
+            }
+        });
     });
 }
 
@@ -1164,5 +1287,27 @@ mod tests {
         let parsed = parse_args(["--lang".to_string(), "ur".to_string(), "--dark".to_string()]);
         assert_eq!(parsed.lang, Language::Ur);
         assert!(parsed.dark);
+    }
+
+    #[test]
+    fn format_vault_error_maps_all_reasons_in_en_and_ur() {
+        for lang in [Language::En, Language::Ur] {
+            let mgr_s = ManagerStrings::load(lang);
+            for tag in [
+                "protected_system",
+                "not_found",
+                "non_ntfs",
+                "controlled_folder_access",
+                "sharing_violation",
+                "access_denied",
+                "verify_failed",
+                "io_error",
+            ] {
+                let no_code = format_vault_error(&mgr_s, tag, 0);
+                assert!(!no_code.is_empty());
+                let with_code = format_vault_error(&mgr_s, tag, 5);
+                assert!(with_code.contains("0x00000005"));
+            }
+        }
     }
 }
