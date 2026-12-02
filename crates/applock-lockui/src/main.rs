@@ -126,6 +126,12 @@ impl Default for CliArgs {
     }
 }
 
+fn assign_non_empty(slot: &mut Option<String>, val: Option<String>) {
+    if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+        *slot = Some(v);
+    }
+}
+
 fn parse_args<I>(iter: I) -> CliArgs
 where
     I: IntoIterator<Item = String>,
@@ -139,78 +145,34 @@ where
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--app" => {
-                if let Some(val) = it.next() {
-                    if !val.trim().is_empty() {
-                        args.app_name = val;
-                    }
+                if let Some(val) = it.next().filter(|s| !s.trim().is_empty()) {
+                    args.app_name = val;
                 }
             }
             "--pid" => {
-                if let Some(val) = it.next() {
-                    if let Ok(parsed) = val.parse::<u32>() {
-                        args.pid = parsed;
-                    }
+                if let Some(p) = it.next().and_then(|v| v.parse().ok()) {
+                    args.pid = p;
                 }
             }
             "--lang" => {
                 if let Some(val) = it.next() {
-                    if val.eq_ignore_ascii_case("ur") {
-                        args.lang = Language::Ur;
+                    args.lang = if val.eq_ignore_ascii_case("ur") {
+                        Language::Ur
                     } else {
-                        args.lang = Language::En;
-                    }
+                        Language::En
+                    };
                 }
             }
-            "--dark" => {
-                args.dark = true;
-            }
-            "--light" => {
-                args.dark = false;
-            }
-            "--x" => {
-                if let Some(val) = it.next() {
-                    x = val.parse::<i32>().ok();
-                }
-            }
-            "--y" => {
-                if let Some(val) = it.next() {
-                    y = val.parse::<i32>().ok();
-                }
-            }
-            "--width" => {
-                if let Some(val) = it.next() {
-                    width = val.parse::<i32>().ok();
-                }
-            }
-            "--height" => {
-                if let Some(val) = it.next() {
-                    height = val.parse::<i32>().ok();
-                }
-            }
-            "--overlay-pipe" => {
-                if let Some(val) = it.next() {
-                    if !val.trim().is_empty() {
-                        args.overlay_pipe = Some(val);
-                    }
-                }
-            }
-            "--toggle-path" => {
-                if let Some(val) = it.next() {
-                    if !val.trim().is_empty() {
-                        args.toggle_path = Some(val);
-                    }
-                }
-            }
-            "--remove-path" => {
-                if let Some(val) = it.next() {
-                    if !val.trim().is_empty() {
-                        args.remove_path = Some(val);
-                    }
-                }
-            }
-            "--open-after-unlock" => {
-                args.open_after_unlock = true;
-            }
+            "--dark" => args.dark = true,
+            "--light" => args.dark = false,
+            "--x" => x = it.next().and_then(|v| v.parse::<i32>().ok()),
+            "--y" => y = it.next().and_then(|v| v.parse::<i32>().ok()),
+            "--width" => width = it.next().and_then(|v| v.parse::<i32>().ok()),
+            "--height" => height = it.next().and_then(|v| v.parse::<i32>().ok()),
+            "--overlay-pipe" => assign_non_empty(&mut args.overlay_pipe, it.next()),
+            "--toggle-path" => assign_non_empty(&mut args.toggle_path, it.next()),
+            "--remove-path" => assign_non_empty(&mut args.remove_path, it.next()),
+            "--open-after-unlock" => args.open_after_unlock = true,
             "--unlock-all-paths" => {
                 args.unlock_all_paths = true;
                 args.unlock_all_mode = None;

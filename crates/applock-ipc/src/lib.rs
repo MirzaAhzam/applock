@@ -1704,7 +1704,12 @@ mod tests {
             let enc = req.encode()?;
             assert_eq!(&Request::decode(&enc)?, req);
         }
+        Ok(())
+    }
 
+    #[test]
+    fn vault_responses_roundtrip_and_reject_malformed() -> Result<(), IpcError> {
+        let nonce = [7_u8; 16];
         let vault_resp = Response::VaultPaths {
             nonce,
             entries: vec![
