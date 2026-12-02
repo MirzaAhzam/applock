@@ -1023,21 +1023,23 @@ fn restore_owner_sddl(object_wide: &[u16], owner_sddl: &str) {
 
 fn notify_explorer_path(path: &Path) {
     let item_w = to_wide_null(&strip_extended_prefix(&path.to_string_lossy()));
-    // SAFETY: `item_w` is null-terminated UTF-16 passed as `SHCNF_PATHW`.
-    unsafe {
-        SHChangeNotify(
-            SHCNE_UPDATEITEM,
-            SHCNF_PATHW | SHCNF_FLUSH,
-            item_w.as_ptr().cast(),
-            ptr::null(),
-        );
+    if let Ok(event) = i32::try_from(SHCNE_UPDATEITEM) {
+        // SAFETY: `item_w` is null-terminated UTF-16 passed as `SHCNF_PATHW`.
+        unsafe {
+            SHChangeNotify(
+                event,
+                SHCNF_PATHW | SHCNF_FLUSH,
+                item_w.as_ptr().cast(),
+                ptr::null(),
+            );
+        }
     }
-    if let Some(parent) = path.parent() {
+    if let (Some(parent), Ok(event)) = (path.parent(), i32::try_from(SHCNE_UPDATEDIR)) {
         let parent_w = to_wide_null(&strip_extended_prefix(&parent.to_string_lossy()));
         // SAFETY: `parent_w` is null-terminated UTF-16 passed as `SHCNF_PATHW`.
         unsafe {
             SHChangeNotify(
-                SHCNE_UPDATEDIR,
+                event,
                 SHCNF_PATHW | SHCNF_FLUSH,
                 parent_w.as_ptr().cast(),
                 ptr::null(),
