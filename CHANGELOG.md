@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.3](https://github.com/MirzaAhzam/applock/compare/v0.4.2...v0.4.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **vault:** lock and unlock folders reliably without locking out the service ([#52](https://github.com/MirzaAhzam/applock/issues/52)) ([49422ac](https://github.com/MirzaAhzam/applock/commit/49422acf810d4765ecacea12e9e2f9ffc1f60d06))
+
 ## [0.4.2](https://github.com/MirzaAhzam/applock/compare/v0.4.1...v0.4.2) (2026-11-30)
 
 
