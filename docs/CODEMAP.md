@@ -22,6 +22,7 @@
 - **Credential system:** `crates/applock-core/src/auth.rs` (Argon2id + `subtle` constant-time verify), `crates/applock-core/src/lockout.rs` (lockout), `crates/applock-core/src/config.rs` (DPAPI storage), verified solely in `crates/applock-service/src/main.rs`.
 
 ## Recent Work
+- Added remote-build (section 12) & lean mode (section 13) in `AGENTS.md` and created `docs/CODEMAP.md` ([PR #56](https://github.com/MirzaAhzam/applock/pull/56)).
 - `0.5.0` (#55): Release PR; separate visible lock-only folders and dedicated hidden tab (#54).
 - `0.4.3` (#53): Lock and unlock folders reliably without locking out the service (#52).
 - `0.4.2` (#48): Reliable folder unlock (#50), Explorer permission dialog intercept (#49), Manager repaint fix (#47).
