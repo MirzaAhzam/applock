@@ -1,0 +1,28 @@
+# AppLock Codemap
+
+## Crates & Key Files
+- `crates/applock-core`: Rules, DPAPI config, Argon2id auth, lockout, activity log.
+  - `auth.rs`: Argon2id password/PIN hashing and constant-time comparison.
+  - `config.rs`: Atomic DPAPI config storage with last-known-good fallback (`FR-TAMP-04`).
+  - `lockout.rs`: Escalating wrong-attempt lockout state machine (`FR-AUTH-04`).
+  - `rules.rs`: Per-app locking rules and grace-period evaluation (`FR-APP-05`).
+  - `activity.rs`: Local rotated activity log (`FR-GEN-03`).
+- `crates/applock-ipc`: Pure IPC message definitions, framing, and strict parser.
+- `crates/applock-sys`: All `unsafe` Win32 wrappers (`etw.rs`, `winevent.rs`, `pipe.rs`, `process.rs`, `scm.rs`, `security.rs`, `crypto.rs`, `apps.rs`, `notifications.rs`, `window.rs`, `vault_acl.rs`, `lock_dialog.rs`).
+- `crates/applock-service`: SYSTEM service (ETW launch intercept, named-pipe IPC, auth, config).
+- `crates/applock-agent`: User-session agent (`SetWinEventHook` watcher, lock UI launcher).
+- `crates/applock-lockui`: Software-rendered Slint lock screen (`ui/lockui/lock.slint`).
+- `crates/applock-manager`: Software-rendered Slint Manager UI (`ui/manager/manager.slint`).
+- `crates/applock-i18n`: Localization loader (`locales/en.toml`, `locales/ur.toml`, RTL helpers).
+- `xtask` & `tests/perf/budgets.toml`: Build, budget verification, and packaging helpers.
+- `.github/workflows/`: `ci.yml`, `release.yml`, `pr-title.yml`, `security.yml`.
+
+## Key Subsystems
+- **Folder/file locking (Vault):** `crates/applock-sys/src/vault_acl.rs` (NTFS Quick Lock ACL deny, Hidden/System attributes, file/folder pickers, Explorer shell verb), wired through `applock-service` and `applock-manager`.
+- **Credential system:** `crates/applock-core/src/auth.rs` (Argon2id + `subtle` constant-time verify), `crates/applock-core/src/lockout.rs` (lockout), `crates/applock-core/src/config.rs` (DPAPI storage), verified solely in `crates/applock-service/src/main.rs`.
+
+## Recent Work
+- `0.5.0` (#55): Release PR; separate visible lock-only folders and dedicated hidden tab (#54).
+- `0.4.3` (#53): Lock and unlock folders reliably without locking out the service (#52).
+- `0.4.2` (#48): Reliable folder unlock (#50), Explorer permission dialog intercept (#49), Manager repaint fix (#47).
+- `0.4.1` (#46): Lock Desktop, known folders, and all drives reliably (#45).
