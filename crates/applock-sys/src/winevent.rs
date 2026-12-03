@@ -13,11 +13,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostQuitMessage,
     TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
-    EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
-    GWL_EXSTYLE, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
+    EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GWL_EXSTYLE, MSG,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
 };
 
-use crate::window::{get_window_bounds, is_window_cloaked, WindowBounds};
+use crate::window::{force_window_repaint, get_window_bounds, is_window_cloaked, WindowBounds};
 use crate::{process::query_image_path, WinError};
 
 /// Window lifecycle events observed by `applock-agent`.
@@ -53,9 +54,101 @@ pub struct WindowEvent {
 }
 
 type WindowEventHandler = Box<dyn FnMut(WindowEvent)>;
+type OwnFocusHandler = Box<dyn FnMut(isize)>;
 
 thread_local! {
     static HOOK_HANDLER: RefCell<Option<WindowEventHandler>> = const { RefCell::new(None) };
+    static OWN_FOCUS_HANDLER: RefCell<Option<OwnFocusHandler>> = const { RefCell::new(None) };
+}
+
+/// RAII guard for a process-scoped `SetWinEventHook` that triggers a repaint callback
+/// whenever the current process's window regains foreground focus or finishes restoring/moving.
+pub struct OwnFocusRepaintHook {
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl OwnFocusRepaintHook {
+    /// Installs process-scoped `SetWinEventHook` hooks on the current UI thread.
+    ///
+    /// # Errors
+    /// Returns `WinError` if installing any hook fails.
+    pub fn install<F>(handler: F) -> Result<Self, WinError>
+    where
+        F: FnMut(isize) + 'static,
+    {
+        OWN_FOCUS_HANDLER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(handler));
+        });
+        let pid = std::process::id();
+        let events = [
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MOVESIZEEND,
+            EVENT_SYSTEM_MINIMIZEEND,
+        ];
+        let mut hooks = Vec::with_capacity(events.len());
+        // SAFETY: `WINEVENT_OUTOFCONTEXT` delivers events to this thread's message loop for `pid`;
+        // `Drop` unhooks every installed hook and clears `OWN_FOCUS_HANDLER`.
+        unsafe {
+            for ev in events {
+                let hook = SetWinEventHook(
+                    ev,
+                    ev,
+                    std::ptr::null_mut(),
+                    Some(own_focus_win_event_proc),
+                    pid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                if hook.is_null() {
+                    for h in hooks {
+                        let _ = UnhookWinEvent(h);
+                    }
+                    OWN_FOCUS_HANDLER.with(|slot| *slot.borrow_mut() = None);
+                    return Err(WinError {
+                        code: 1,
+                        context: "SetWinEventHook(OwnFocus)",
+                    });
+                }
+                hooks.push(hook);
+            }
+        }
+        Ok(Self { hooks })
+    }
+}
+
+impl Drop for OwnFocusRepaintHook {
+    fn drop(&mut self) {
+        // SAFETY: Each hook handle was returned by `SetWinEventHook` on this thread.
+        unsafe {
+            for h in self.hooks.drain(..) {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+        OWN_FOCUS_HANDLER.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+unsafe extern "system" fn own_focus_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.is_null() {
+        return;
+    }
+    let raw_hwnd = hwnd as isize;
+    force_window_repaint(raw_hwnd);
+    OWN_FOCUS_HANDLER.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(cb) = guard.as_mut() {
+                cb(raw_hwnd);
+            }
+        }
+    });
 }
 
 /// Runs an event-driven `SetWinEventHook` loop on the current thread for foreground changes.
@@ -385,4 +478,16 @@ unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_focus_repaint_hook_installs_and_drops_cleanly() {
+        let hook = OwnFocusRepaintHook::install(|_hwnd| {});
+        assert!(hook.is_ok());
+        drop(hook);
+    }
 }

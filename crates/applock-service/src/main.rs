@@ -1514,7 +1514,10 @@ fn run_service(args: &[String]) -> ExitCode {
         };
         let matched_id = if !exe_name.is_empty() && guard.should_lock_app(&exe_name, now) {
             exe_name
-        } else if let Some(pkg) = uwp_prefix.as_ref().filter(|p| guard.should_lock_app(p, now)) {
+        } else if let Some(pkg) = uwp_prefix
+            .as_ref()
+            .filter(|p| guard.should_lock_app(p, now))
+        {
             pkg.clone()
         } else {
             return;

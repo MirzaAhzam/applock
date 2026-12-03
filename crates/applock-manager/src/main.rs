@@ -23,7 +23,7 @@ use applock_sys::vault_acl::{
     register_explorer_context_menu,
 };
 use applock_sys::window::{find_own_window_hwnd, force_window_repaint};
-use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+use applock_sys::winevent::OwnFocusRepaintHook;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 #[allow(
@@ -1413,20 +1413,14 @@ fn main() -> ExitCode {
         }
     });
 
-    let weak_winit = window.as_weak();
-    window.window().on_winit_window_event(move |_winit_win, event| {
-        if matches!(
-            event,
-            WindowEvent::Focused(true) | WindowEvent::Occluded(false)
-        ) {
-            let weak_cb = weak_winit.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = weak_cb.upgrade() {
-                    trigger_full_repaint(&w);
-                }
-            });
-        }
-        EventResult::Propagate
+    let weak_focus = window.as_weak();
+    let _focus_repaint_hook = OwnFocusRepaintHook::install(move |_hwnd| {
+        let weak_cb = weak_focus.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_cb.upgrade() {
+                trigger_full_repaint(&w);
+            }
+        });
     });
 
     if window.run().is_err() {

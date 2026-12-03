@@ -597,7 +597,9 @@ fn reconcile_hidden_unlocked_apps(
 ) {
     let expired_keys = unlocked_tracker
         .lock()
-        .map(|mut t| t.prune_invisible(is_window_alive_and_visible, |p| query_image_path(p).is_ok()))
+        .map(|mut t| {
+            t.prune_invisible(is_window_alive_and_visible, |p| query_image_path(p).is_ok())
+        })
         .unwrap_or_default();
     if expired_keys.is_empty() {
         return;
