@@ -1,8 +1,10 @@
 # AGENTS.md: Rules for every AI agent working on AppLock
 
-Read this file completely at the start of **every** session. These rules override your defaults. If a rule conflicts with a user request, explain the conflict and ask; do not silently break the rule.
+These rules override your defaults. If a rule conflicts with a user request, explain the conflict and ask; do not silently break the rule.
 
-Read order: `AGENTS.md` (this file) > `PRD.md` > `PROJECT_STRUCTURE.md` > `DESIGN.md`.
+This file is normally loaded automatically at the start of a session. Do not re-read it with tools. Read `PRD.md`, `PROJECT_STRUCTURE.md` and `DESIGN.md` only when the task needs them (see section 13).
+
+**Precedence:** sections 12 (Remote-build mode) and 13 (Lean working mode) win over earlier sections wherever they conflict. Section 2 (Security) is never relaxed by anything.
 
 ---
 
@@ -26,24 +28,14 @@ Core beliefs:
 
 ## 1. How to work (every task)
 
-1. **Restate** the task in one or two sentences and name the PRD requirement ID(s) (e.g. `FR-APP-03`).
-2. **Plan** in a short list: files to touch, tests to add, risks. For anything touching security, IPC, crypto or performance, wait for the owner's OK on the plan.
+1. **Restate** the task in one or two sentences and name the PRD requirement ID(s) (e.g. `FR-APP-03`) when one applies.
+2. **Plan** briefly (3 to 5 lines: files to touch, tests to add, risks) and continue. Do not wait for the owner's approval (section 13), unless you are blocked or the change is one of the "stop and tell the owner" cases in section 13.
 3. **Implement** the smallest change that satisfies the requirement.
-4. **Test**: add or update tests; run the full check list (section 9).
-5. **Measure** if the change can affect size, RAM, CPU or latency (section 3). Report numbers before and after.
-6. **Report** using this format:
+4. **Test**: add or update tests. The checks in section 9 run in CI (section 12), not on the owner's PC.
+5. **Measure** only when the change can affect size, RAM, CPU or latency (section 3). CI budget checks are automatic; report numbers only when a budget is at risk or the hot path was touched.
+6. **Report** using the short format in section 13.8.
 
-```
-What changed:      (plain language)
-Requirement(s):    FR-...
-Files:             (list)
-Tests:             (added/updated, result)
-Performance:       (before -> after, or "not affected, because ...")
-Security notes:    (new risks, or "none")
-Needs owner:       (decisions or actions, or "nothing")
-```
-
-Never claim something works without running it. Never say "should work". Say what you ran and what it printed.
+Never claim something works without proof. Never say "should work". Say which CI run passed, with the link.
 
 ---
 
@@ -133,8 +125,8 @@ The product's promise is **zero lag and tiny footprint**. Budgets (hard limits, 
 7. **`windows` crate: enable only the features used.** Do not enable umbrella features.
 8. **Release profile** (LTO, `codegen-units = 1`, `panic = "abort"`, `strip`) stays on. Compare `opt-level` `"s"`, `"z"`, `3` per binary and keep the one that meets budgets.
 9. **UI:** Slint with the software renderer for the lock screen (fast start, no GPU init). No web views, no Electron, no embedded browsers, no bundled fonts unless justified, no animation that costs frames.
-10. **Never optimize without measuring.** Measure first, change, measure again. Put the numbers in the PR. If a change breaks a budget, it does not merge; fix it or propose a PRD change with evidence.
-11. **Measure with:** `cargo xtask bench`, `cargo bloat --release --crates`, Windows Performance Recorder / ETW traces for latency, Task Manager "private working set" and `Get-Process` for RAM.
+10. **Never optimize without measuring.** Measure first, change, measure again. If a change breaks a budget, it does not merge; fix it or propose a PRD change with evidence.
+11. **Measure in CI** (`cargo xtask bench`, `cargo xtask check-budgets`). Never on the owner's PC (section 12).
 12. **Regressions are bugs.** A change that raises idle CPU above ~0%, RAM above budget, or latency above budget is a `fix`-level issue even if all tests pass.
 
 ---
@@ -142,7 +134,7 @@ The product's promise is **zero lag and tiny footprint**. Budgets (hard limits, 
 ## 4. Rust code rules
 
 - Toolchain pinned in `rust-toolchain.toml`. Do not change it inside a feature PR.
-- `cargo fmt` clean. `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo fmt` clean. `cargo clippy --workspace --all-targets -- -D warnings` clean. Both are checked by CI, not run locally.
 - Small functions, small modules, clear names. One responsibility per module.
 - Public items documented. Comments explain **why**, not what. No comment that restates the code (antislop-code applies).
 - Tests: unit tests next to code; integration tests in `tests/integration`; abuse and fuzz tests in `tests/security`.
@@ -155,7 +147,7 @@ The product's promise is **zero lag and tiny footprint**. Budgets (hard limits, 
 
 ## 5. UI, design and copy rules (anti-slop)
 
-UI direction lives in `DESIGN.md`. The anti-slop rulebook (https://github.com/miqdadbadjuber/anti-slop) is the **filter** that stops generic, AI-looking UI, text and code. It does not invent direction; `DESIGN.md` does. Both are mandatory.
+UI direction lives in `DESIGN.md`. The anti-slop rulebook (https://github.com/miqdadbadjuber/anti-slop) is the **filter** that stops generic, AI-looking UI, text and code. It does not invent direction; `DESIGN.md` does. Both are mandatory **when the task touches UI or user-facing text**.
 
 ### 5.1 Setup (once, by the owner or the first agent session)
 ```
@@ -171,7 +163,7 @@ Choose the skills: **antislop** (core), **antislop-ui**, **antislop-human**, **a
 3. Run the antislop skills and finish with its **Delivery Gate PASS/FAIL report**. Include that report in the PR description. A FAIL blocks the merge.
 4. Apply `antislop-human` for every screen: contrast (WCAG AA), full keyboard navigation, visible focus, all states (default, hover, focus, active, disabled, error, loading, empty), clear affordances, screen-reader names.
 5. **No invented content:** no fake statistics, fake testimonials, fake security claims, placeholder lorem ipsum, or marketing hype. Every number on screen is real.
-6. **No decorative slop:** no sparkle icons, gradient blobs, glassmorphism glow, emoji as icons, pill badges that say "AI" or "NEW", stock illustrations, or "powered by" fluff. Every visual element must earn its place.
+6. **No decorative slop:** no sparkle icons, gradient blobs, glassmorphism glow, emoji as icons, pill badges that say "AI" or "NEW", stock illustrations, or "powered by" fluff. Every visual element must earn its place. (Owner-approved exceptions are recorded in `DESIGN.md`.)
 7. **Copy** follows `antislop-copywriting` and the tone in `DESIGN.md`: plain sentences, say what happens, no exclamation marks, no hype.
 8. **Both languages:** every string exists in `locales/en.toml` and `locales/ur.toml`. Layout works in RTL. Test both before merging.
 9. **Performance applies to UI:** no animation longer than ~120 ms, no per-frame allocation, honor reduced-motion.
@@ -188,7 +180,7 @@ Choose the skills: **antislop** (core), **antislop-ui**, **antislop-human**, **a
 - Do not create stray files: no `temp/`, `old/`, `backup/`, `final_v2/`, `copy of ...`. Git is the history.
 - Never commit: `target/`, `dist/`, `*.pdb`, certificates, keys, `.env`, local logs, benchmark outputs, IDE junk.
 - Keep the repo clean: delete files you no longer need in the same PR that makes them unused.
-- Keep docs in sync: a PR that changes behavior updates `PRD.md` (if requirements change), `docs/`, and user-visible strings.
+- Keep docs in sync: update `PRD.md` only when a requirement changes, and `docs/CODEMAP.md` after every task (section 13).
 - Naming conventions: `PROJECT_STRUCTURE.md` section 4.
 - Large binary files (over 500 KB) need justification. Prefer vector or generated assets.
 
@@ -200,7 +192,7 @@ Choose the skills: **antislop** (core), **antislop-ui**, **antislop-human**, **a
 - **Trunk-based.** `main` is always releasable. Never commit directly to `main`.
 - Work on short-lived branches: `feat/<name>`, `fix/<name>`, `chore/<name>`, `docs/<name>`, `ci/<name>`, `perf/<name>`, `refactor/<name>`.
 - **One branch = one logical change = one PR.** Do not mix a feature and an unrelated fix. Do not do drive-by refactors.
-- Keep PRs small (aim under ~400 changed lines). Split big work into steps that each build and pass tests.
+- Keep PRs small where possible. Split big work into steps that each build and pass tests.
 - Merge with **squash merge only**; the PR title becomes the commit on `main`.
 - Never `git push --force` to `main`. Never rewrite published history. Force-push is allowed only on your own unmerged branch.
 - Never skip hooks or checks (`--no-verify`). Never disable a failing test to get green; fix it or ask.
@@ -231,13 +223,13 @@ feat(manager)!: change config format to v2
 
 Rules:
 - Summary under 72 characters, imperative mood, no trailing period.
-- The body explains **why**, and links the PRD requirement: `Refs: FR-APP-05`.
+- The body explains **why**, and links the PRD requirement when one applies: `Refs: FR-APP-05`.
 - **Every PR title must be a valid Conventional Commit.** CI enforces it.
 - A PR that adds a feature or fixes a bug **must** use `feat` or `fix` so that it creates a release. Do not label a user-visible change as `chore` to dodge a release.
 - Breaking changes must include a migration note and a config version bump with an automatic migration.
 
 ### 7.3 Pull request rules
-Use `.github/PULL_REQUEST_TEMPLATE.md`. Every PR includes: what and why, requirement IDs, test evidence, performance numbers (when relevant), the security checklist (when relevant), and the antislop Delivery Gate report (for UI).
+Use `.github/PULL_REQUEST_TEMPLATE.md`, kept short: what and why, CI link, security checklist only when section 2.8 applies, and the antislop Delivery Gate report only for UI work.
 
 ### 7.4 Hygiene
 - Commit early inside the branch, but the final squashed message must be clean.
@@ -252,10 +244,10 @@ Use `.github/PULL_REQUEST_TEMPLATE.md`. Every PR includes: what and why, require
 **Policy: every merged `feat`, `fix`, `perf` creates its own new version and its own GitHub Release, automatically.** Nobody builds or uploads by hand.
 
 ### 8.1 Pipeline summary (details and YAML: `PROJECT_STRUCTURE.md` section 6)
-1. **On every PR (`ci.yml`):** PR-title check, `fmt`, `clippy -D warnings`, tests, release build, **budget check** (size, RAM, latency), `cargo deny`, dependency review. All must pass to merge.
+1. **On every push (`ci.yml`):** PR-title check (PRs), `fmt`, `clippy -D warnings`, tests, release build, **budget check** (size, RAM, latency), `cargo deny`, dependency review. All must pass to merge.
 2. **On merge to `main` (`release.yml`):**
-   - release-please reads the Conventional Commit, bumps the version (SemVer), updates `CHANGELOG.md`, and opens a release PR.
-   - The release PR is auto-merged after CI passes. That creates the tag `vX.Y.Z` and the **GitHub Release** with generated notes.
+   - release-please reads the Conventional Commit, bumps the version (SemVer), updates `CHANGELOG.md`, and opens a **release PR**.
+   - **The owner merges the release PR by hand. Agents never merge it** (section 13). Merging it creates the tag `vX.Y.Z` and the **GitHub Release** with generated notes.
    - The build job then compiles **x64 and ARM64**, builds the installer and portable zip, signs them (when a certificate is configured), creates `SHA256SUMS.txt`, adds a build provenance attestation, and uploads all assets to the release.
 3. **Weekly (`security.yml`):** dependency audit.
 
@@ -276,34 +268,36 @@ Use `.github/PULL_REQUEST_TEMPLATE.md`. Every PR includes: what and why, require
 - Do not add third-party actions that are unmaintained or request broad permissions. Prefer `gh` CLI and first-party actions.
 
 ### 8.4 Hotfix and rollback
-- A urgent fix is a normal `fix:` PR, merged with priority; it gets its own patch release.
+- An urgent fix is a normal `fix:` PR, merged with priority; it gets its own patch release.
 - A bad release is never silently deleted. Mark it as pre-release or add a clear "do not use" note, publish a fixed version, and record the incident in `docs/release-runbook.md`.
 - A leaked secret: rotate first, then fix history with owner approval.
 
 ### 8.5 What the owner must do once (agents give step-by-step help)
 1. Create the GitHub repository (private by default).
-2. Settings > Actions > allow Actions; Settings > General > enable **auto-merge**; Settings > Branches > protect `main` (require PR, require `CI` checks, squash merge only, block force push).
-3. Create a GitHub App or fine-grained token for `RELEASE_BOT_TOKEN`.
+2. Settings > Actions > allow Actions and "Allow GitHub Actions to create and approve pull requests"; Settings > General > allow squash merge and delete head branches; Settings > Branches > protect `main` (require PR, require `CI` checks, block force push).
+3. Create a fine-grained token (or GitHub App) for `RELEASE_BOT_TOKEN`, with the longest expiry, and set a calendar reminder before it expires.
 4. Later: add the signing certificate secrets and set the repository variable `SIGNING_ENABLED=true`.
 
 ---
 
 ## 9. Definition of Done (every task)
 
+In remote-build mode (section 12) these checks are run by CI. "Passes" means the CI run is green, with the link. Do not run them on the owner's PC.
+
 A task is done only when **all** are true:
 
-- [ ] Matches the PRD requirement and its acceptance criteria
+- [ ] Matches the request (and the PRD requirement and its acceptance criteria, when one applies)
 - [ ] `cargo fmt --check` passes
 - [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes
-- [ ] `cargo test --workspace --locked` passes, including new tests for new behavior and abuse cases
+- [ ] `cargo test --workspace --locked --no-fail-fast` passes, including new tests for the change and abuse cases
 - [ ] `cargo xtask check-budgets` passes (size, RAM, latency)
 - [ ] `cargo deny check` passes
 - [ ] No new `unsafe` outside `applock-sys`; no `unwrap`/`panic` in non-test code
 - [ ] No secret or personal data in code, logs, or commits
-- [ ] UI: antislop Delivery Gate = PASS, `DESIGN.md` followed, English and Urdu strings present, keyboard and contrast checked
-- [ ] Docs updated (`PRD.md`, `PROJECT_STRUCTURE.md`, `docs/`) where affected
+- [ ] UI work only: antislop Delivery Gate = PASS, `DESIGN.md` followed, English and Urdu strings present, keyboard and contrast checked
+- [ ] `docs/CODEMAP.md` updated (3 lines); `PRD.md` and `PROJECT_STRUCTURE.md` updated only if a requirement or the structure changed
 - [ ] PR title is a valid Conventional Commit (`feat`/`fix` for user-visible changes)
-- [ ] Report written in the format of section 1
+- [ ] Short report written (section 13.8)
 
 ---
 
@@ -321,17 +315,129 @@ You must never:
 8. Disable, bypass or trick Windows security, antivirus, SmartScreen or UAC.
 9. Push to `main`, force-push shared branches, rewrite published history, move tags, or edit version/changelog by hand.
 10. Commit secrets, certificates, build output, or large binaries.
-11. Skip tests, hooks, or CI, or mark a failing test as ignored to pass.
+11. Skip tests, hooks, or CI, or mark a failing test as ignored to pass (the only exception is section 13.6 rule 7).
 12. Invent requirements, numbers, API names, or "facts". Verify or ask.
 13. Ship generic AI-looking UI: invented stats, placeholder text, decorative filler, hype copy.
-14. Build features outside the PRD's current release scope.
-15. Claim "done" or "works" without having run the checks and showing the output.
+14. Build features the owner did not ask for.
+15. Claim "done" or "works" without a green CI run to point to.
+16. Run `cargo` or install Rust, Visual Studio or Build Tools on the owner's PC (section 12).
+17. Merge a release PR (section 13).
 
 ---
 
 ## 11. When unsure
 
 Stop and ask the owner. Give them: the question in one sentence, two or three options in plain language with the trade-off of each, and your recommendation. Never ask the owner a technical question that you can answer yourself.
+
+---
+
+## 12. Remote-build mode (the owner's PC has very little storage)
+
+**This section overrides every instruction above that says to run `cargo` or measure locally.** Compiling, testing and measuring happen **only on GitHub Actions**.
+
+### 12.1 Hard rules
+1. **Do not run `cargo build`, `test`, `clippy`, `check`, `bench` or `cargo xtask ...` on the owner's PC.** Do not install Visual Studio, Build Tools, the Windows SDK or the Rust toolchain locally. Do not create a local `target/` folder.
+2. Local tools allowed: an editor, `git`, and the `gh` CLI. Ask before installing anything over 200 MB.
+3. If a local `target/`, `dist/` or `node_modules/` folder appears, delete it and tell the owner how much space was freed.
+4. Because you cannot compile locally, be extra careful: check every crate and Windows API against its current docs, keep pushes small enough that a CI failure is easy to find, and before every push re-read your own change for formatting, doc comments and common clippy mistakes.
+
+### 12.2 The loop
+1. Work on a branch, make the change.
+2. `git push`. CI runs on every push.
+3. Watch it: `gh run watch` (or `gh run list --limit 3`).
+4. If it fails: `gh run view --log-failed`, read **all** the errors in that log, fix them together in **one** push.
+5. When CI is green, open or update the PR. "Done" means CI is green, with the run link.
+
+### 12.3 CI settings that must stay in place
+- `cargo test --workspace --locked --no-fail-fast`, so one run shows every failing test.
+- `cargo clippy ... --keep-going`, so one run shows every lint error.
+- Tests run even if lint fails (separate job or `if: always()`), so test results are never hidden behind a lint failure.
+- CI runs once per push (not twice for push and PR). Dev builds upload the test `.exe` files as an artifact kept 3 days.
+- Optional but recommended: a manually triggered workflow that runs `cargo fmt --all` and commits the result to the branch.
+- Style-only lints (for example `clippy::too_many_lines`) may be allowed workspace-wide with a one-line note in `docs/decisions/`. Security lints (`unwrap_used`, `expect_used`, `panic`, indexing, `unsafe`) are never relaxed.
+
+### 12.4 Testing on the owner's PC
+Some things only a real desktop shows (Explorer, Desktop, OneDrive, Windows dialogs, the lock window, Windows Hello).
+- The owner downloads the installer or test-build artifact and runs it.
+- You give a short test list: what to do, what should appear, and what to send back.
+- Headless numbers (latency, RAM, CPU, size) are measured inside CI and printed in the job summary.
+
+### 12.5 Keep CI cheap
+GitHub Free private repositories have a monthly minutes limit, and Windows runners cost more than Linux ones.
+- Use `Swatinem/rust-cache`; cancel superseded runs.
+- Build ARM64 only in the release workflow.
+- Slow suites (fuzz, soak, app matrix) run on a schedule or manual trigger only.
+- Warn the owner **before** minutes run out, with options: make the repo public, buy minutes, or reduce checks.
+
+### 12.6 If a local build is ever unavoidable
+Ask the owner first. If approved: set `CARGO_TARGET_DIR` to a drive with free space, build one crate at a time, and run `cargo clean` right afterwards.
+
+---
+
+## 13. Lean working mode (saves the owner's tokens and time)
+
+### 13.1 Precedence
+This section and section 12 win over sections 1, 3.1 (item 11), 4, 8.1, 8.5 and 9 where they conflict. Section 2 (Security) is never relaxed.
+
+### 13.2 Always do
+1. **Branch, PR, squash merge.** Use a Conventional Commit title (`feat`, `fix`, `perf`). Never push to `main`. Merge your own PR yourself once CI is green. **Never merge a release PR** (title like `chore(main): release X.Y.Z`); the owner merges it by hand.
+2. **Test first for bugs.** Write a test that reproduces the reported problem (or checks the new behavior), then fix it. Do not say "fixed" without such a test.
+3. **Only regression tests for code you touched.** Do not write tests for the whole app. Never delete, ignore or weaken an existing test.
+4. **Protect user data.** If a config structure or IPC message changes: bump the version, stay backward compatible, add automatic migration with a backup of the old config, and a migration test. The owner's existing locks and settings must never be lost.
+5. **Reversible data-touching work** (locking, hiding, ACLs): save the original state first, roll back on failure, never leave a half-done state, and provide a repair path for items stuck by older versions.
+6. **Security rules in section 2 always apply.**
+7. **One push for all known errors.** Before pushing, re-read your change for rustfmt style, doc comments on public items, and common clippy mistakes (needless clone, collapsible if or match, unnecessary borrows, unused items). Fix every error from the last failed log together.
+8. **After merge**, check that CI and the release workflow are healthy, and say whether the release PR was opened.
+9. **After every task**, add 3 lines to `docs/CODEMAP.md` (what changed, which files, PR link).
+
+### 13.3 Never do (token waste)
+1. Do not read `AGENTS.md` again with tools. Do not open `PRD.md`, `PROJECT_STRUCTURE.md` or `DESIGN.md` unless the task needs them. Read `docs/CODEMAP.md` first.
+2. Do not open large files whole (for example `vault_acl.rs`, `lib.rs`, `main.rs`). Search for the place, then read only the needed line ranges.
+3. Do not read antislop skills or `DESIGN.md`, and do not do Urdu/English, RTL or accessibility work, unless the task touches UI or user-facing text.
+4. Do not edit `PRD.md` unless a requirement itself changes.
+5. Do not run or report full benchmarks per PR. CI budget checks are automatic; report pass/fail, and numbers only if a budget is at risk or the hot path was touched.
+6. Do not ask for approval of a plan. Work directly. Only for a change to security design, config format, or release automation, say in one line what you are doing and continue.
+7. Do not add features, refactors, renames or "improvements" that were not asked for. Report other problems you notice separately.
+8. Do not push once per lint error, and do not re-run CI for the same thing repeatedly.
+9. Do not write long reports. Do not produce the antislop Delivery Gate report unless the task touched UI.
+
+### 13.4 Owner tasks (tell the owner, with exact clicks, one step at a time, in simple language)
+Tell the owner, with steps, when:
+- GitHub settings, secrets or tokens must change.
+- A test needs the real PC (installer, Explorer, Desktop, OneDrive, Windows dialogs). Give a test list: what to do, what should appear, what to send back.
+- A decision is needed (money, certificate, scope). Give 2 to 3 options with trade-offs and your recommendation.
+- A release PR is ready: give the link and the steps (open the PR, wait for green checks, Squash and merge, wait for the Release workflow, open Releases, download the installer).
+- The owner must install, upgrade, back up or roll back. Always include: back up important folders first, unlock locked items first, and how to go back to the previous version.
+
+### 13.5 Starting a task
+- The owner usually gives only a short description of the problem or feature, in simple words. Start immediately. Ask nothing unless you are truly blocked.
+- If `docs/CODEMAP.md` is missing, create it first (one page, 60 lines at most): what each crate and important file does (one line each), where folder/file locking and the credential system live, and a short list of past work. Build it from search, not by reading the whole project.
+- Work from the symptom the owner reports. The owner's observations come from a real PC and are the truth; CI is a Windows VM and may not reproduce everything.
+
+### 13.6 Bug-fix protocol
+1. Reproduce in CI with a test, or say clearly what CI cannot reproduce.
+2. Find the root cause with evidence (a test result, a log, an SDDL string, a Win32 error code). Say whether the owner's own guess was right. Do not fix on a guess.
+3. Fix with the smallest change inside the affected module only.
+4. Do not touch unrelated working areas: app launch path, lock popup, credential system, existing IPC compatibility, existing config format.
+5. Every failure message shown to the user states the real reason and what the user can do next, and logs the error code (never a secret).
+6. Dangerous targets (Windows folder, Program Files, AppLock's own folders, system drive root, user profile root) are refused with a clear message.
+7. If something truly cannot be tested in CI, mark that test `#[ignore = "needs a real desktop"]`, add it to a short manual checklist for the owner, and write it under "Limits" in the report.
+
+### 13.7 Stop rules
+Stop and tell the owner, in 5 lines (what failed, why, what you tried, options, recommendation) when:
+- CI is still red after 3 pushes for the same task.
+- The same error repeats 3 times.
+- The task would need security design changes, a config format change without a safe migration, or a release automation change you are not sure about.
+- You have worked a long time without opening a PR.
+
+### 13.8 Final report (under 10 lines, in the owner's language)
+```
+What changed:   (3 lines, plain words)
+PR / CI:        (PR link, green CI run link)
+Limits:         (what still does not work or could not be tested, honestly)
+Owner to do:    (exact steps, or "nothing")
+Release:        (only if a release exists: release page link, x64 installer direct link, SHA-256)
+```
 
 
 <!-- antislop:start -->
