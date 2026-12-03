@@ -511,9 +511,7 @@ fn handle_verify_outcome(
         VerifyOutcome::Allowed => {
             unlocked_bg.store(true, Ordering::Release);
             w.set_unlocking_fade(true);
-            slint::Timer::single_shot(Duration::from_millis(100), || {
-                let _ = slint::quit_event_loop();
-            });
+            let _ = slint::quit_event_loop();
         }
         VerifyOutcome::Denied {
             lockout_remaining_secs,
@@ -620,6 +618,13 @@ where
                 );
             });
         });
+    });
+
+    let cancelled_close = Arc::clone(&cancelled);
+    window.window().on_close_requested(move || {
+        cancelled_close.store(true, Ordering::Release);
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::HideWindow
     });
 
     window.on_cancelled(move || {

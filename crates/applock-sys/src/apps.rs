@@ -688,6 +688,18 @@ fn scan_system_apps(out: &mut HashMap<String, DiscoveredApp>) {
         ("perfmon.exe", "Performance Monitor"),
     ];
     let sys_root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let explorer = Path::new(&sys_root).join("explorer.exe");
+    if explorer.exists() {
+        upsert_app(
+            out,
+            DiscoveredApp {
+                display_name: "File Explorer".to_string(),
+                app_id: "explorer.exe".to_string(),
+                exe_path: explorer.to_string_lossy().to_string(),
+                icon_rgba: None,
+            },
+        );
+    }
     let sys32 = Path::new(&sys_root).join("System32");
     for (exe, label) in SYSTEM_APPS {
         let full = sys32.join(exe);
@@ -925,9 +937,10 @@ mod tests {
     #[test]
     fn enumerate_installed_apps_runs_cleanly() {
         let apps = enumerate_installed_apps();
-        // On Windows CI runners, system apps like notepad.exe and calc.exe are present.
+        // On Windows CI runners, system apps like notepad.exe and explorer.exe are present.
         assert!(!apps.is_empty());
         assert!(apps.iter().any(|a| a.app_id == "notepad.exe"));
+        assert!(apps.iter().any(|a| a.app_id == "explorer.exe"));
     }
 
     #[test]

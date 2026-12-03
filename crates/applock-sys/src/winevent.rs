@@ -11,13 +11,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumChildWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostQuitMessage,
-    TranslateMessage, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE, MSG, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
+    TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GWL_EXSTYLE, MSG,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
 };
 
-use crate::window::{get_window_bounds, WindowBounds};
+use crate::window::{force_window_repaint, get_window_bounds, is_window_cloaked, WindowBounds};
 use crate::{process::query_image_path, WinError};
 
 /// Window lifecycle events observed by `applock-agent`.
@@ -53,9 +54,101 @@ pub struct WindowEvent {
 }
 
 type WindowEventHandler = Box<dyn FnMut(WindowEvent)>;
+type OwnFocusHandler = Box<dyn FnMut(isize)>;
 
 thread_local! {
     static HOOK_HANDLER: RefCell<Option<WindowEventHandler>> = const { RefCell::new(None) };
+    static OWN_FOCUS_HANDLER: RefCell<Option<OwnFocusHandler>> = const { RefCell::new(None) };
+}
+
+/// RAII guard for a process-scoped `SetWinEventHook` that triggers a repaint callback
+/// whenever the current process's window regains foreground focus or finishes restoring/moving.
+pub struct OwnFocusRepaintHook {
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl OwnFocusRepaintHook {
+    /// Installs process-scoped `SetWinEventHook` hooks on the current UI thread.
+    ///
+    /// # Errors
+    /// Returns `WinError` if installing any hook fails.
+    pub fn install<F>(handler: F) -> Result<Self, WinError>
+    where
+        F: FnMut(isize) + 'static,
+    {
+        OWN_FOCUS_HANDLER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(handler));
+        });
+        let pid = std::process::id();
+        let events = [
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MOVESIZEEND,
+            EVENT_SYSTEM_MINIMIZEEND,
+        ];
+        let mut hooks = Vec::with_capacity(events.len());
+        // SAFETY: `WINEVENT_OUTOFCONTEXT` delivers events to this thread's message loop for `pid`;
+        // `Drop` unhooks every installed hook and clears `OWN_FOCUS_HANDLER`.
+        unsafe {
+            for ev in events {
+                let hook = SetWinEventHook(
+                    ev,
+                    ev,
+                    std::ptr::null_mut(),
+                    Some(own_focus_win_event_proc),
+                    pid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                if hook.is_null() {
+                    for h in hooks {
+                        let _ = UnhookWinEvent(h);
+                    }
+                    OWN_FOCUS_HANDLER.with(|slot| *slot.borrow_mut() = None);
+                    return Err(WinError {
+                        code: 1,
+                        context: "SetWinEventHook(OwnFocus)",
+                    });
+                }
+                hooks.push(hook);
+            }
+        }
+        Ok(Self { hooks })
+    }
+}
+
+impl Drop for OwnFocusRepaintHook {
+    fn drop(&mut self) {
+        // SAFETY: Each hook handle was returned by `SetWinEventHook` on this thread.
+        unsafe {
+            for h in self.hooks.drain(..) {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+        OWN_FOCUS_HANDLER.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+unsafe extern "system" fn own_focus_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.is_null() {
+        return;
+    }
+    let raw_hwnd = hwnd as isize;
+    force_window_repaint(raw_hwnd);
+    OWN_FOCUS_HANDLER.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(cb) = guard.as_mut() {
+                cb(raw_hwnd);
+            }
+        }
+    });
 }
 
 /// Runs an event-driven `SetWinEventHook` loop on the current thread for foreground changes.
@@ -94,6 +187,8 @@ where
         (EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CLOAKED),
+        (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
     ];
 
     let mut hooks: Vec<HWINEVENTHOOK> = Vec::with_capacity(event_ranges.len());
@@ -181,43 +276,38 @@ unsafe extern "system" fn win_event_proc(
     if (event == EVENT_OBJECT_LOCATIONCHANGE
         || event == EVENT_OBJECT_HIDE
         || event == EVENT_OBJECT_DESTROY
-        || event == EVENT_OBJECT_SHOW)
+        || event == EVENT_OBJECT_SHOW
+        || event == EVENT_OBJECT_CLOAKED
+        || event == EVENT_OBJECT_UNCLOAKED)
         && (id_object != 0 || id_child != 0)
     {
         return;
     }
 
+    let mut target_hwnd = hwnd;
+    let mut owner_override: Option<(u32, String)> = None;
+
     let kind = match event {
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DIALOGSTART => WindowEventKind::Foreground,
-        EVENT_OBJECT_SHOW => {
-            // Only treat SHOW as an app-open event if it is a visible, non-tool,
-            // foreground root window (prevents background message/helper popups),
-            // OR a visible `#32770` system dialog (e.g., Explorer permission prompt).
-            // SAFETY: `hwnd` is non-null; Win32 queries inspect its window flags/owner.
-            let is_fg_root = unsafe {
-                GetAncestor(hwnd, GA_ROOT) == hwnd
-                    && GetForegroundWindow() == hwnd
-                    && IsWindowVisible(hwnd) != 0
-                    && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-                        & isize::try_from(WS_EX_TOOLWINDOW).unwrap_or(0x80))
-                        == 0
-            };
-            let is_dialog = is_dialog_root(hwnd);
-            if !is_fg_root && !is_dialog {
-                return;
-            }
-            let Some(b) = get_window_bounds(hwnd as isize) else {
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => {
+            let Some((resolved_hwnd, override_owner)) = resolve_shown_target(hwnd, event) else {
                 return;
             };
-            if b.width < 100 || b.height < 100 {
-                return;
-            }
+            target_hwnd = resolved_hwnd;
+            owner_override = override_owner;
             WindowEventKind::Shown
         }
-        EVENT_OBJECT_LOCATIONCHANGE => WindowEventKind::LocationChanged,
-        EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY => {
-            // SAFETY: `hwnd` is non-null; `GetAncestor` checks whether it is a root window.
-            if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            if !is_root_window(hwnd) {
+                return;
+            }
+            WindowEventKind::LocationChanged
+        }
+        EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_OBJECT_CLOAKED => {
+            if let Some(root) = uwp_core_window_root(hwnd) {
+                target_hwnd = root;
+                owner_override = direct_window_owner(hwnd);
+            } else if !is_root_window(hwnd) {
                 return;
             }
             WindowEventKind::Hidden
@@ -226,10 +316,11 @@ unsafe extern "system" fn win_event_proc(
         _ => return,
     };
 
-    let Some((pid, image_path)) = resolve_window_owner(hwnd) else {
+    let Some((pid, image_path)) = owner_override.or_else(|| resolve_window_owner(target_hwnd))
+    else {
         return;
     };
-    let raw_hwnd = hwnd as isize;
+    let raw_hwnd = target_hwnd as isize;
     let bounds = if kind == WindowEventKind::Hidden || kind == WindowEventKind::Minimized {
         None
     } else {
@@ -253,19 +344,89 @@ unsafe extern "system" fn win_event_proc(
     });
 }
 
+fn is_root_window(hwnd: HWND) -> bool {
+    // SAFETY: `hwnd` is non-null; `GetAncestor` checks whether it is a root window.
+    unsafe { GetAncestor(hwnd, GA_ROOT) == hwnd }
+}
+
+fn resolve_shown_target(hwnd: HWND, event: u32) -> Option<(HWND, Option<(u32, String)>)> {
+    let core_root = uwp_core_window_root(hwnd);
+    let (target_hwnd, owner_override) = match core_root {
+        Some(root) => (root, direct_window_owner(hwnd)),
+        None => (hwnd, None),
+    };
+    // SAFETY: `target_hwnd` is non-null; Win32 queries inspect its window flags/owner.
+    let is_top_visible = unsafe {
+        GetAncestor(target_hwnd, GA_ROOT) == target_hwnd
+            && IsWindowVisible(target_hwnd) != 0
+            && (GetWindowLongPtrW(target_hwnd, GWL_EXSTYLE)
+                & isize::try_from(WS_EX_TOOLWINDOW).unwrap_or(0x80))
+                == 0
+            && (event == EVENT_OBJECT_UNCLOAKED
+                || core_root.is_some()
+                || GetForegroundWindow() == target_hwnd)
+    };
+    let is_dialog = is_dialog_root(target_hwnd);
+    if (!is_top_visible && !is_dialog) || is_window_cloaked(target_hwnd as isize) {
+        return None;
+    }
+    let bounds = get_window_bounds(target_hwnd as isize)?;
+    if bounds.width < 100 || bounds.height < 100 {
+        return None;
+    }
+    Some((target_hwnd, owner_override))
+}
+
+fn window_class_name(hwnd: HWND) -> Option<String> {
+    let mut class_buf = [0_u16; 64];
+    // SAFETY: `hwnd` is non-null and `class_buf` has capacity 64.
+    let len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), 64) };
+    let len = usize::try_from(len).ok().filter(|&n| n > 0)?;
+    Some(String::from_utf16_lossy(&class_buf[..len]))
+}
+
+fn uwp_core_window_root(hwnd: HWND) -> Option<HWND> {
+    if window_class_name(hwnd).as_deref() != Some("Windows.UI.Core.CoreWindow") {
+        return None;
+    }
+    // SAFETY: `hwnd` is non-null; `GetAncestor` returns the root top-level owner window.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.is_null() || root == hwnd {
+        return None;
+    }
+    if window_class_name(root).as_deref() == Some("ApplicationFrameWindow") {
+        Some(root)
+    } else {
+        None
+    }
+}
+
+fn direct_window_owner(hwnd: HWND) -> Option<(u32, String)> {
+    let mut pid: u32 = 0;
+    // SAFETY: `hwnd` is a non-null window handle.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &raw mut pid);
+    }
+    if pid == 0 {
+        return None;
+    }
+    let path = query_image_path(pid).ok()?;
+    if path
+        .to_ascii_lowercase()
+        .ends_with("applicationframehost.exe")
+    {
+        return None;
+    }
+    Some((pid, path))
+}
+
 fn is_dialog_root(hwnd: HWND) -> bool {
-    let mut class_buf = [0_u16; 16];
-    // SAFETY: `hwnd` is non-null; `class_buf` is valid for 16 UTF-16 units.
+    // SAFETY: `hwnd` is non-null; `GetAncestor` and `IsWindowVisible` inspect root visibility.
     let is_root = unsafe { GetAncestor(hwnd, GA_ROOT) == hwnd && IsWindowVisible(hwnd) != 0 };
     if !is_root {
         return false;
     }
-    // SAFETY: `hwnd` is non-null and `class_buf` has capacity 16.
-    let len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), 16) };
-    let Ok(len) = usize::try_from(len) else {
-        return false;
-    };
-    len == 6 && String::from_utf16_lossy(&class_buf[..len]) == "#32770"
+    window_class_name(hwnd).as_deref() == Some("#32770")
 }
 
 fn resolve_window_owner(hwnd: HWND) -> Option<(u32, String)> {
@@ -317,4 +478,16 @@ unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_focus_repaint_hook_installs_and_drops_cleanly() {
+        let hook = OwnFocusRepaintHook::install(|_hwnd| {});
+        assert!(hook.is_ok());
+        drop(hook);
+    }
 }
