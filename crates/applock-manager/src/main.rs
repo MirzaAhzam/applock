@@ -519,6 +519,32 @@ fn apply_app_filter(
     trigger_full_repaint(w);
 }
 
+fn spawn_app_state_update<F>(
+    weak: &slint::Weak<ManagerWindow>,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+    update_fn: F,
+) where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    let weak_bg = weak.clone();
+    let lock_bg = Arc::clone(locked_cache);
+    thread::spawn(move || {
+        if update_fn() {
+            let latest = fetch_locked_apps();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = weak_bg.upgrade() {
+                    apply_fetched_locked_apps(
+                        &w,
+                        &lock_bg,
+                        &latest,
+                        w.get_search_query().as_str(),
+                    );
+                }
+            });
+        }
+    });
+}
+
 fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
@@ -586,23 +612,7 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
     let lock_ref = Arc::clone(locked_cache);
     window.on_toggle_app(move |app_id, locked| {
         let normalized = app_id.to_ascii_lowercase();
-        let weak_bg = weak.clone();
-        let lock_bg = Arc::clone(&lock_ref);
-        thread::spawn(move || {
-            if send_set_app_locked(&normalized, locked) {
-                let latest = fetch_locked_apps();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak_bg.upgrade() {
-                        apply_fetched_locked_apps(
-                            &w,
-                            &lock_bg,
-                            &latest,
-                            w.get_search_query().as_str(),
-                        );
-                    }
-                });
-            }
-        });
+        spawn_app_state_update(&weak, &lock_ref, move || send_set_app_locked(&normalized, locked));
     });
 
     let weak = window.as_weak();
@@ -610,23 +620,7 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
     window.on_cycle_app_mode(move |app_id, current_secs| {
         let normalized = app_id.to_ascii_lowercase();
         let next_secs = next_grace_seconds(current_secs);
-        let weak_bg = weak.clone();
-        let lock_bg = Arc::clone(&lock_ref);
-        thread::spawn(move || {
-            if send_set_app_mode(&normalized, next_secs) {
-                let latest = fetch_locked_apps();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak_bg.upgrade() {
-                        apply_fetched_locked_apps(
-                            &w,
-                            &lock_bg,
-                            &latest,
-                            w.get_search_query().as_str(),
-                        );
-                    }
-                });
-            }
-        });
+        spawn_app_state_update(&weak, &lock_ref, move || send_set_app_mode(&normalized, next_secs));
     });
 }
 

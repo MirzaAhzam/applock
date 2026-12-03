@@ -292,10 +292,10 @@ fn verify_and_update(
     }
 }
 
-fn spawn_pipe_server(state: Arc<Mutex<ServiceState>>) {
+fn spawn_pipe_server(state: &Arc<Mutex<ServiceState>>) {
     const PIPE_WORKERS: usize = 4;
     for worker_idx in 0..PIPE_WORKERS {
-        let worker_state = Arc::clone(&state);
+        let worker_state = Arc::clone(state);
         let _ = thread::Builder::new()
             .name(format!("applock-ipc-{worker_idx}"))
             .spawn(move || {
@@ -1487,7 +1487,7 @@ fn run_service(args: &[String]) -> ExitCode {
     enable_vault_privileges();
     reconcile_vault_on_startup(&state);
 
-    spawn_pipe_server(Arc::clone(&state));
+    spawn_pipe_server(&state);
 
     let (tx, rx) = std::sync::mpsc::channel::<(u32, String)>();
     let state_etw = Arc::clone(&state);
