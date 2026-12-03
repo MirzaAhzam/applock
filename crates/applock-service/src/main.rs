@@ -231,6 +231,28 @@ fn verify_and_update(
     app_id: Option<&str>,
 ) -> (bool, u64) {
     let now = now_unix_secs();
+    let (pw_hash, pin_hash) = {
+        let Ok(guard) = state.lock() else {
+            return (false, 30);
+        };
+        let rem = guard.config.lockout.remaining_secs(now);
+        if rem > 0 {
+            return (false, rem);
+        }
+        (
+            guard.config.password_hash.clone(),
+            guard.config.pin_hash.clone(),
+        )
+    };
+
+    // Run Argon2id outside the state mutex so fast `QueryAppLocked` IPC never stalls.
+    let ok_pw = pw_hash
+        .as_deref()
+        .is_some_and(|h| verify_secret(h, attempt));
+    let ok_pin = pin_hash
+        .as_deref()
+        .is_some_and(|h| verify_secret(h, attempt));
+
     let Ok(mut guard) = state.lock() else {
         return (false, 30);
     };
@@ -238,17 +260,6 @@ fn verify_and_update(
     if rem > 0 {
         return (false, rem);
     }
-
-    let ok_pw = guard
-        .config
-        .password_hash
-        .as_deref()
-        .is_some_and(|h| verify_secret(h, attempt));
-    let ok_pin = guard
-        .config
-        .pin_hash
-        .as_deref()
-        .is_some_and(|h| verify_secret(h, attempt));
 
     if ok_pw || ok_pin {
         guard.config.lockout.record_success();
@@ -282,24 +293,32 @@ fn verify_and_update(
 }
 
 fn spawn_pipe_server(state: Arc<Mutex<ServiceState>>) {
-    thread::spawn(move || {
-        let Ok(server) = PipeServer::create(PIPE_NAME) else {
-            eprintln!("Warning: could not bind named pipe {PIPE_NAME}");
-            return;
-        };
-        loop {
-            if server.accept().is_err() {
-                continue;
-            }
-            if let Ok(frame) = server.read_frame() {
-                let resp = handle_ipc_frame(&state, &frame);
-                if let Ok(bytes) = resp.encode() {
-                    let _ = server.write_frame(&bytes);
+    const PIPE_WORKERS: usize = 4;
+    for worker_idx in 0..PIPE_WORKERS {
+        let worker_state = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name(format!("applock-ipc-{worker_idx}"))
+            .spawn(move || {
+                let Ok(server) = PipeServer::create(PIPE_NAME) else {
+                    if worker_idx == 0 {
+                        eprintln!("Warning: could not bind named pipe {PIPE_NAME}");
+                    }
+                    return;
+                };
+                loop {
+                    if server.accept().is_err() {
+                        continue;
+                    }
+                    if let Ok(frame) = server.read_frame() {
+                        let resp = handle_ipc_frame(&worker_state, &frame);
+                        if let Ok(bytes) = resp.encode() {
+                            let _ = server.write_frame(&bytes);
+                        }
+                    }
+                    server.disconnect();
                 }
-            }
-            server.disconnect();
-        }
-    });
+            });
+    }
 }
 
 fn handle_set_app_locked(state: &Arc<Mutex<ServiceState>>, app_id: &str, locked: bool) -> bool {
@@ -473,25 +492,34 @@ fn handle_verify_credential(
     }
 }
 
+fn is_protected_shell_process(pid: u32) -> bool {
+    let Some(exe) = resolve_app_id(pid) else {
+        return false;
+    };
+    exe == "explorer.exe" || exe == "applicationframehost.exe" || exe.starts_with("applock-")
+}
+
 fn handle_cancel_lock(state: &Arc<Mutex<ServiceState>>, target_pid: u32) -> bool {
     if target_pid == 0 {
         return false;
     }
     if let Some(app_id) = resolve_matching_app_id(state, target_pid, now_unix_secs()) {
         for extra_pid in drain_pending_pids(state, &app_id) {
-            if extra_pid != target_pid {
+            if extra_pid != target_pid && !is_protected_shell_process(extra_pid) {
                 let _ = terminate_process(extra_pid);
             }
         }
     }
     if let Some(app_id) = resolve_app_id(target_pid) {
         for extra_pid in drain_pending_pids(state, &app_id) {
-            if extra_pid != target_pid {
+            if extra_pid != target_pid && !is_protected_shell_process(extra_pid) {
                 let _ = terminate_process(extra_pid);
             }
         }
     }
-    let _ = terminate_process(target_pid);
+    if !is_protected_shell_process(target_pid) {
+        let _ = terminate_process(target_pid);
+    }
     true
 }
 
@@ -1470,6 +1498,12 @@ fn run_service(args: &[String]) -> ExitCode {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        if exe_name == "explorer.exe"
+            || exe_name == "applicationframehost.exe"
+            || exe_name.starts_with("applock-")
+        {
+            return;
+        }
         let uwp_prefix = uwp_package_prefix_from_path(path);
         if exe_name.is_empty() && uwp_prefix.is_none() {
             return;
@@ -1480,13 +1514,17 @@ fn run_service(args: &[String]) -> ExitCode {
         };
         let matched_id = if !exe_name.is_empty() && guard.should_lock_app(&exe_name, now) {
             exe_name
-        } else if let Some(pkg) = uwp_prefix.filter(|p| guard.should_lock_app(p, now)) {
-            pkg
+        } else if let Some(pkg) = uwp_prefix.as_ref().filter(|p| guard.should_lock_app(p, now)) {
+            pkg.clone()
         } else {
             return;
         };
-        if suspend_process(pid).is_ok() {
+        // Packaged/UWP apps (WindowsApps / SystemApps) deadlock COM/PLM activation if
+        // suspended at ProcessStart; let the agent hide and lock their windows cleanly instead.
+        let is_packaged = uwp_prefix.is_some();
+        if is_packaged || suspend_process(pid).is_ok() {
             let list = guard.pending_pids.entry(matched_id.clone()).or_default();
+            list.retain(|&p| query_image_path(p).is_ok());
             list.push(pid);
             if list.len() == 1 {
                 let _ = tx.send((pid, matched_id));

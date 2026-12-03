@@ -6,19 +6,23 @@ use std::ptr;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, RedrawWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
+    RDW_UPDATENOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, WM_CLOSE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+
+use crate::vault_acl::{get_root_window_hwnd, get_window_class_and_title};
 
 /// Physical screen bounding rectangle of a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +269,83 @@ pub fn hide_window(hwnd: isize) {
     }
 }
 
+/// Closes an application window cleanly via `WM_CLOSE` after hiding it.
+pub fn close_app_window_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: `raw_hwnd` is non-zero; `ShowWindowAsync` and `PostMessageW` ignore invalid handles.
+    unsafe {
+        let _ = ShowWindowAsync(raw_hwnd, SW_HIDE);
+        let _ = PostMessageW(raw_hwnd, WM_CLOSE, 0, 0);
+    }
+}
+
+/// Returns `true` if `hwnd` is cloaked by DWM (for example a suspended UWP window).
+#[must_use]
+pub fn is_window_cloaked(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    let size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    // SAFETY: `cloaked` is a valid stack `u32` of `size` bytes.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd as HWND,
+            u32::try_from(DWMWA_CLOAKED).unwrap_or(14),
+            (&raw mut cloaked).cast(),
+            size,
+        )
+    };
+    hr == 0 && cloaked != 0
+}
+
+/// Returns `true` when `hwnd` still exists, is visible, not minimized, and not DWM-cloaked.
+#[must_use]
+pub fn is_window_alive_and_visible(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: Win32 window state queries safely validate `raw_hwnd`.
+    let visible_not_iconic = unsafe {
+        IsWindow(raw_hwnd) != 0 && IsWindowVisible(raw_hwnd) != 0 && IsIconic(raw_hwnd) == 0
+    };
+    visible_not_iconic && !is_window_cloaked(hwnd)
+}
+
+/// Returns `true` when the root window of `hwnd` is a File Explorer folder window
+/// (`CabinetWClass` or `ExploreWClass`), excluding desktop and taskbar shell windows.
+#[must_use]
+pub fn is_file_explorer_window(hwnd: isize) -> bool {
+    let root = get_root_window_hwnd(hwnd);
+    let Some((class_name, _)) = get_window_class_and_title(root) else {
+        return false;
+    };
+    class_name == "CabinetWClass" || class_name == "ExploreWClass"
+}
+
+/// Forces an immediate Win32 invalidation and repaint for `hwnd` (prevents blank/transparent
+/// software-rendered surfaces after focus, modal, or tab changes).
+pub fn force_window_repaint(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: `raw_hwnd` is non-zero; null rect invalidates the entire client region.
+    unsafe {
+        let _ = InvalidateRect(raw_hwnd, ptr::null(), 0);
+        let _ = RedrawWindow(
+            raw_hwnd,
+            ptr::null(),
+            ptr::null_mut(),
+            RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_FRAME,
+        );
+    }
+}
+
 /// Restores `hwnd` and brings it to the foreground.
 pub fn show_and_focus_window(hwnd: isize) {
     if hwnd == 0 {
@@ -336,6 +417,9 @@ mod tests {
     #[test]
     fn window_bounds_rejects_null_and_empty_rects() {
         assert!(get_window_bounds(0).is_none());
+        assert!(!is_window_cloaked(0));
+        assert!(!is_window_alive_and_visible(0));
+        assert!(!is_file_explorer_window(0));
         assert!(bounds_from_rect(100, 100, 100, 200).is_none());
         assert!(bounds_from_rect(100, 100, 50, 200).is_none());
         assert_eq!(

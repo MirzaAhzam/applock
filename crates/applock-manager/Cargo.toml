@@ -10,7 +10,7 @@ publish.workspace = true
 applock-i18n = { path = "../applock-i18n" }
 applock-ipc = { path = "../applock-ipc" }
 applock-sys = { path = "../applock-sys" }
-slint = { version = "=1.9.2", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "std"] }
+slint = { version = "=1.9.2", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "std", "unstable-winit-030"] }
 
 [build-dependencies]
 slint-build = "=1.9.2"

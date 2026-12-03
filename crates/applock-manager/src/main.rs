@@ -22,6 +22,8 @@ use applock_sys::vault_acl::{
     browse_any_file_dialog, browse_folder_dialog, is_onedrive_or_sync_path,
     register_explorer_context_menu,
 };
+use applock_sys::window::{find_own_window_hwnd, force_window_repaint};
+use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 #[allow(
@@ -278,6 +280,9 @@ fn fetch_locked_apps() -> HashMap<String, u64> {
 fn trigger_full_repaint(w: &ManagerWindow) {
     w.set_repaint_flip(!w.get_repaint_flip());
     w.window().request_redraw();
+    if let Some(hwnd) = find_own_window_hwnd() {
+        force_window_repaint(hwnd);
+    }
     let weak = w.as_weak();
     let timer = slint::Timer::default();
     timer.start(
@@ -287,6 +292,9 @@ fn trigger_full_repaint(w: &ManagerWindow) {
             if let Some(win) = weak.upgrade() {
                 win.set_repaint_flip(!win.get_repaint_flip());
                 win.window().request_redraw();
+                if let Some(hwnd) = find_own_window_hwnd() {
+                    force_window_repaint(hwnd);
+                }
             }
         },
     );
@@ -295,20 +303,29 @@ fn trigger_full_repaint(w: &ManagerWindow) {
     });
 }
 
+fn apply_fetched_locked_apps(
+    window: &ManagerWindow,
+    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+    locked: &HashMap<String, u64>,
+    query: &str,
+) {
+    if let Ok(mut guard) = locked_cache.lock() {
+        (*guard).clone_from(locked);
+    }
+    let locked_only = window.get_filter_locked_only();
+    let entries =
+        DISCOVERED_APPS.with(|cell| build_app_entries(&cell.borrow(), locked, query, locked_only));
+    window.set_apps(ModelRc::new(VecModel::from(entries)));
+    trigger_full_repaint(window);
+}
+
 fn refresh_app_model(
     window: &ManagerWindow,
     locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
     query: &str,
 ) {
     let locked = fetch_locked_apps();
-    if let Ok(mut guard) = locked_cache.lock() {
-        (*guard).clone_from(&locked);
-    }
-    let locked_only = window.get_filter_locked_only();
-    let entries =
-        DISCOVERED_APPS.with(|cell| build_app_entries(&cell.borrow(), &locked, query, locked_only));
-    window.set_apps(ModelRc::new(VecModel::from(entries)));
-    trigger_full_repaint(window);
+    apply_fetched_locked_apps(window, locked_cache, &locked, query);
 }
 
 fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
@@ -568,26 +585,48 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
     window.on_toggle_app(move |app_id, locked| {
-        let Some(w) = weak.upgrade() else {
-            return;
-        };
         let normalized = app_id.to_ascii_lowercase();
-        if send_set_app_locked(&normalized, locked) {
-            refresh_app_model(&w, &lock_ref, w.get_search_query().as_str());
-        }
+        let weak_bg = weak.clone();
+        let lock_bg = Arc::clone(&lock_ref);
+        thread::spawn(move || {
+            if send_set_app_locked(&normalized, locked) {
+                let latest = fetch_locked_apps();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak_bg.upgrade() {
+                        apply_fetched_locked_apps(
+                            &w,
+                            &lock_bg,
+                            &latest,
+                            w.get_search_query().as_str(),
+                        );
+                    }
+                });
+            }
+        });
     });
 
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
     window.on_cycle_app_mode(move |app_id, current_secs| {
-        let Some(w) = weak.upgrade() else {
-            return;
-        };
         let normalized = app_id.to_ascii_lowercase();
         let next_secs = next_grace_seconds(current_secs);
-        if send_set_app_mode(&normalized, next_secs) {
-            refresh_app_model(&w, &lock_ref, w.get_search_query().as_str());
-        }
+        let weak_bg = weak.clone();
+        let lock_bg = Arc::clone(&lock_ref);
+        thread::spawn(move || {
+            if send_set_app_mode(&normalized, next_secs) {
+                let latest = fetch_locked_apps();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak_bg.upgrade() {
+                        apply_fetched_locked_apps(
+                            &w,
+                            &lock_bg,
+                            &latest,
+                            w.get_search_query().as_str(),
+                        );
+                    }
+                });
+            }
+        });
     });
 }
 
@@ -1372,6 +1411,22 @@ fn main() -> ExitCode {
         if let Some(w) = weak_tab.upgrade() {
             trigger_full_repaint(&w);
         }
+    });
+
+    let weak_winit = window.as_weak();
+    window.window().on_winit_window_event(move |_winit_win, event| {
+        if matches!(
+            event,
+            WindowEvent::Focused(true) | WindowEvent::Occluded(false)
+        ) {
+            let weak_cb = weak_winit.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = weak_cb.upgrade() {
+                    trigger_full_repaint(&w);
+                }
+            });
+        }
+        EventResult::Propagate
     });
 
     if window.run().is_err() {
