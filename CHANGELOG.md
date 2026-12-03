@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/MirzaAhzam/applock/compare/v0.5.0...v0.5.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **agent:** fix WhatsApp relock, Explorer, Notepad hang, and Manager UI ([ef96afe](https://github.com/MirzaAhzam/applock/commit/ef96afe7d10d42f522711948d8a3e8a81c761a46))
+
 ## [0.5.0](https://github.com/MirzaAhzam/applock/compare/v0.4.3...v0.5.0) (2026-12-02)
 
 
