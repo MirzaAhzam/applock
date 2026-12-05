@@ -62,6 +62,7 @@ applock/
 │   └── src/main.rs               # package, check-budgets, sign, checksums, bench
 │
 ├── tests/
+│   ├── applock-testapp/          # Dev-only multi-mode test target and CI E2E runner
 │   ├── integration/              # Service + IPC + fake processes
 │   ├── security/                 # Bypass attempts, fuzz targets, pipe spoofing
 │   ├── perf/                     # Latency, RAM, CPU benchmarks + budget file

@@ -4,7 +4,7 @@ use std::mem::zeroed;
 use std::ptr;
 
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -14,14 +14,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
     RDW_UPDATENOW,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, WM_CLOSE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, CW_USEDEFAULT,
+    GWL_EXSTYLE, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
+use crate::to_wide_null;
 use crate::vault_acl::{get_root_window_hwnd, get_window_class_and_title};
 
 /// Physical screen bounding rectangle of a window.
@@ -410,6 +414,71 @@ pub fn activate_center_window(hwnd: isize, width: i32, height: i32) {
     activate_centered_dialog(hwnd, None, width, height, 96);
 }
 
+unsafe extern "system" fn test_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Opens a minimal visible Win32 top-level window for test harnesses, invokes `on_ready(hwnd)`,
+/// and runs the message loop until `WM_CLOSE` destroys the window.
+pub fn run_basic_test_window<F>(title: &str, on_ready: F) -> bool
+where
+    F: FnOnce(isize),
+{
+    let class_name = to_wide_null("AppLockTestWindowClass");
+    let title_w = to_wide_null(title);
+    // SAFETY: `GetModuleHandleW(null)` returns the current module handle; class & title buffers
+    // are null-terminated UTF-16 slices live for the duration of the calls.
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(test_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: class_name.as_ptr(),
+            ..zeroed()
+        };
+        let _ = RegisterClassW(&raw const wc);
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title_w.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            320,
+            200,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            return false;
+        }
+        on_ready(hwnd as isize);
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) > 0 {
+            let _ = TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,5 +591,14 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a.width, small_app.width);
         assert_ne!(a.width, max_app.width);
+    }
+
+    #[test]
+    fn basic_test_window_opens_and_closes_gracefully() {
+        let ok = run_basic_test_window("AppLock Unit Test Window", |hwnd| {
+            assert_ne!(hwnd, 0);
+            close_app_window_hwnd(hwnd);
+        });
+        assert!(ok);
     }
 }

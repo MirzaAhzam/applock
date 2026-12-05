@@ -9,6 +9,7 @@ members = [
   "crates/applock-agent",
   "crates/applock-lockui",
   "crates/applock-manager",
+  "tests/applock-testapp",
   "xtask",
 ]
 

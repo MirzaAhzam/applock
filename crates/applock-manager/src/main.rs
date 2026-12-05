@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use applock_core::rules::is_critical_system_app;
 use applock_i18n::{Language, LockStrings, ManagerStrings};
 use applock_ipc::{Request, Response};
 use applock_sys::apps::{
@@ -156,7 +157,12 @@ fn build_app_entries(
 
     for row in discovered {
         seen.insert(row.id.clone());
-        let grace = locked_modes.get(&row.id).copied();
+        let unsafe_to_lock = is_critical_system_app(&row.id);
+        let grace = if unsafe_to_lock {
+            None
+        } else {
+            locked_modes.get(&row.id).copied()
+        };
         if locked_only && grace.is_none() {
             continue;
         }
@@ -170,6 +176,7 @@ fn build_app_entries(
                 icon: row.icon.clone().unwrap_or_default(),
                 has_icon: row.icon.is_some(),
                 locked: grace.is_some(),
+                unsafe_to_lock,
                 grace_seconds: i32::try_from(secs).unwrap_or(0),
                 mode_label: format_mode_label(secs).into(),
             });
@@ -182,6 +189,7 @@ fn build_app_entries(
         .collect();
     custom_locked.sort_by(|a, b| a.0.cmp(b.0));
     for (id, &secs) in custom_locked {
+        let unsafe_to_lock = is_critical_system_app(id);
         if q.is_empty() || id.to_ascii_lowercase().contains(&q) {
             entries.push(AppEntry {
                 id: id.as_str().into(),
@@ -189,7 +197,8 @@ fn build_app_entries(
                 path: id.as_str().into(),
                 icon: Image::default(),
                 has_icon: false,
-                locked: true,
+                locked: !unsafe_to_lock,
+                unsafe_to_lock,
                 grace_seconds: i32::try_from(secs).unwrap_or(0),
                 mode_label: format_mode_label(secs).into(),
             });
@@ -226,6 +235,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_empty_apps_label(mgr_s.empty_apps.into());
     window.set_locked_label(mgr_s.locked_label.into());
     window.set_unlocked_label(mgr_s.unlocked_label.into());
+    window.set_unsafe_app_label(mgr_s.unsafe_app_label.into());
     window.set_current_pin_label(mgr_s.current_pin.into());
     window.set_new_pin_label(mgr_s.new_pin.into());
     window.set_confirm_pin_label(mgr_s.confirm_pin.into());
@@ -588,6 +598,10 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
             trigger_full_repaint(&w);
             return;
         };
+        if is_critical_system_app(&app_id) {
+            trigger_full_repaint(&w);
+            return;
+        }
         if send_set_app_locked(&app_id, true) {
             DISCOVERED_APPS.with(|cell| {
                 let mut rows = cell.borrow_mut();
@@ -607,6 +621,9 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
     let lock_ref = Arc::clone(locked_cache);
     window.on_toggle_app(move |app_id, locked| {
         let normalized = app_id.to_ascii_lowercase();
+        if locked && is_critical_system_app(&normalized) {
+            return;
+        }
         spawn_app_state_update(&weak, &lock_ref, move || {
             send_set_app_locked(&normalized, locked)
         });
@@ -1445,6 +1462,8 @@ mod tests {
         let locked = HashMap::from([("whatsapp.exe".to_string(), 300)]);
         let all = build_app_entries(&list, &locked, "", false);
         assert_eq!(all.len(), 2);
+        assert!(!all[0].unsafe_to_lock);
+        assert!(!all[1].unsafe_to_lock);
         let locked_only = build_app_entries(&list, &locked, "", true);
         assert_eq!(locked_only.len(), 1);
         assert_eq!(locked_only[0].name.as_str(), "WhatsApp");
@@ -1454,6 +1473,28 @@ mod tests {
         assert!(filtered[0].locked);
         assert_eq!(filtered[0].grace_seconds, 300);
         assert_eq!(filtered[0].mode_label.as_str(), "5m");
+    }
+
+    #[test]
+    fn critical_system_apps_are_marked_unsafe_and_cannot_appear_locked() {
+        let list = vec![
+            AppRowState::new(
+                "svchost.exe".to_string(),
+                "Host Process".to_string(),
+                r"C:\Windows\System32\svchost.exe".to_string(),
+                None,
+            ),
+            AppRowState::new(
+                "runtimebroker.exe".to_string(),
+                "Runtime Broker".to_string(),
+                r"C:\Windows\System32\RuntimeBroker.exe".to_string(),
+                None,
+            ),
+        ];
+        let locked = HashMap::from([("svchost.exe".to_string(), 0)]);
+        let entries = build_app_entries(&list, &locked, "", false);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.unsafe_to_lock && !e.locked));
     }
 
     #[test]

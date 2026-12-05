@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod auth;
 pub mod config;
+pub mod diagnostics;
 pub mod lockout;
 pub mod rules;
 

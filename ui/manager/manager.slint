@@ -9,6 +9,7 @@ export struct AppEntry {
     icon: image,
     has-icon: bool,
     locked: bool,
+    unsafe-to-lock: bool,
     grace-seconds: int,
     mode-label: string,
 }
@@ -486,6 +487,7 @@ export component ManagerWindow inherits Window {
     in property <string> empty-apps-label: "No matching apps found.";
     in property <string> locked-label: "Locked";
     in property <string> unlocked-label: "Unlocked";
+    in property <string> unsafe-app-label: "Not safe to lock";
 
     // Security tab
     in property <string> current-pin-label: "Current PIN or password";
@@ -1161,7 +1163,7 @@ export component ManagerWindow inherits Window {
                                 }
 
                                 // Grace / mode pill (visible when locked)
-                                if entry.locked: Rectangle {
+                                if entry.locked && !entry.unsafe-to-lock: Rectangle {
                                     width: 64px;
                                     height: 30px;
                                     y: 13px;
@@ -1188,8 +1190,31 @@ export component ManagerWindow inherits Window {
                                     }
                                 }
 
+                                // Critical system process notice (greyed out, non-interactive)
+                                if entry.unsafe-to-lock: Rectangle {
+                                    width: 150px;
+                                    height: 30px;
+                                    y: 13px;
+                                    border-radius: Tokens.radius-control;
+                                    background: Tokens.bg;
+                                    border-color: Tokens.border;
+                                    border-width: 1px;
+                                    accessible-role: text;
+                                    accessible-label: entry.name + " " + root.unsafe-app-label;
+
+                                    Text {
+                                        text: root.unsafe-app-label;
+                                        color: Tokens.text-muted;
+                                        font-size: Tokens.font-caption;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
                                 // Instant Lock / Unlock toggle
-                                Rectangle {
+                                if !entry.unsafe-to-lock: Rectangle {
                                     width: 96px;
                                     height: 30px;
                                     y: 13px;

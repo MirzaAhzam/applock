@@ -38,16 +38,40 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Release build
+        id: release_build
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo build --release --workspace --locked
 
       - name: Check budgets
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
         run: cargo xtask check-budgets
 
+      - name: Run real-process E2E locking test and check Application Error (ID 1000)
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $e2eStart = (Get-Date).AddSeconds(-2)
+          .\target\release\applock-e2e.exe
+          $e2eExit = $LASTEXITCODE
+          $crashes = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $e2eStart } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'applock-|dummy-target|notepad\.exe|mspaint\.exe' }
+          if ($crashes) {
+            Write-Host "=== Application Error (Event ID 1000) Detected ==="
+            $crashes | Format-List TimeCreated, Id, Message
+            exit 1
+          }
+          if ($e2eExit -ne 0) {
+            exit $e2eExit
+          }
+          Write-Host "Event Log check clean: zero Application Error (ID 1000) events."
+
       - name: Package installer and verify 10 MiB budget
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
         run: cargo xtask package --version 0.1.0
 
       - name: Run M0 headless benchmarks
         id: m0_bench
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
         shell: pwsh
         run: |
           $svc = .\target\release\applock-service.exe --bench-m0 2>&1 | Out-String
@@ -64,6 +88,7 @@ jobs:
           if ($svc_exit -ne 0 -or $agt_exit -ne 0) { exit 1 }
 
       - name: Write size and budget summary
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
         shell: pwsh
         run: |
           "## Binary Sizes & Budgets" >> $env:GITHUB_STEP_SUMMARY
@@ -78,7 +103,7 @@ jobs:
           '```' >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload test-build executables
-        if: github.ref != 'refs/heads/main'
+        if: ${{ !cancelled() && github.ref != 'refs/heads/main' && steps.release_build.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: applock-test-build-${{ github.sha }}

@@ -1,25 +1,35 @@
 //! Process control and inspection wrappers (suspend, resume, terminate, memory, CPU).
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::{size_of, zeroed};
 use std::ptr;
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND, LPARAM, NTSTATUS,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE,
+    LPARAM, NTSTATUS, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
-    PROCESS_TERMINATE, STARTUPINFOW,
+    OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, ShowWindowAsync, SW_HIDE, SW_SHOW,
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, MessageBoxW, ShowWindowAsync,
+    MB_ICONWARNING, MB_OK, MB_TOPMOST, SW_HIDE, SW_SHOW,
 };
 
+use crate::window::close_app_window_hwnd;
 use crate::{to_wide_null, WinError};
 
 #[link(name = "ntdll")]
@@ -265,6 +275,229 @@ pub fn wait_process_exit(pid: u32, timeout_ms: u32) {
     }
 }
 
+/// Returns `true` if process `pid` is still running (`WaitForSingleObject(0) == WAIT_TIMEOUT`).
+#[must_use]
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess(SYNCHRONIZE)` checks whether `pid` has not yet signaled exit.
+    unsafe {
+        let handle = OpenProcess(0x0010_0000, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let res = WaitForSingleObject(handle, 0);
+        CloseHandle(handle);
+        res == WAIT_TIMEOUT
+    }
+}
+
+/// Returns the kernel creation timestamp of `pid` (100-ns units) to distinguish recycled PIDs.
+#[must_use]
+pub fn query_process_start_key(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: `OpenProcess(QUERY_LIMITED_INFORMATION)` and `GetProcessTimes` use stack locals.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation: FILETIME = zeroed();
+        let mut exit: FILETIME = zeroed();
+        let mut kernel: FILETIME = zeroed();
+        let mut user: FILETIME = zeroed();
+        let ok = GetProcessTimes(
+            handle,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        );
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+}
+
+/// Returns `Some(true)` if `pid` runs with an elevated (Administrator) token, `Some(false)` if
+/// unelevated, or `None` if the process/token cannot be queried.
+#[must_use]
+pub fn is_process_elevated(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Process and token handles are opened read-only and closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut token: HANDLE = ptr::null_mut();
+        let ok_tok = OpenProcessToken(handle, TOKEN_QUERY, &raw mut token);
+        CloseHandle(handle);
+        if ok_tok == 0 || token.is_null() {
+            return None;
+        }
+        let mut elevation: TOKEN_ELEVATION = zeroed();
+        let mut ret_len: u32 = 0;
+        let size = u32::try_from(size_of::<TOKEN_ELEVATION>()).unwrap_or(4);
+        let ok_info = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size,
+            &raw mut ret_len,
+        );
+        CloseHandle(token);
+        if ok_info == 0 {
+            None
+        } else {
+            Some(elevation.TokenIsElevated != 0)
+        }
+    }
+}
+
+fn snapshot_process_parents() -> Vec<(u32, u32)> {
+    let mut pairs = Vec::new();
+    // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` returns a snapshot handle closed below.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return pairs;
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0);
+        if Process32FirstW(snap, &raw mut entry) != 0 {
+            loop {
+                pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snap, &raw mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    pairs
+}
+
+/// Returns the parent process ID of `pid` from a `ToolHelp` snapshot, if visible.
+#[must_use]
+pub fn query_parent_pid(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    snapshot_process_parents()
+        .into_iter()
+        .find(|&(p, _)| p == pid)
+        .map(|(_, ppid)| ppid)
+}
+
+/// Collects `root_pid` and all currently alive descendant PIDs in BFS order.
+#[must_use]
+pub fn collect_process_tree(root_pid: u32) -> Vec<u32> {
+    if root_pid == 0 {
+        return Vec::new();
+    }
+    let pairs = snapshot_process_parents();
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, ppid) in pairs {
+        if pid != 0 && ppid != 0 && pid != ppid {
+            children_by_parent.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut tree = Vec::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+    while let Some(cur) = queue.pop_front() {
+        tree.push(cur);
+        if let Some(kids) = children_by_parent.get(&cur) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    tree
+}
+
+/// Lists all currently running process IDs whose executable filename matches `exe_name`
+/// case-insensitively.
+#[must_use]
+pub fn find_pids_by_exe_name(exe_name: &str) -> Vec<u32> {
+    let mut matched = Vec::new();
+    // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` returns a snapshot handle closed below.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return matched;
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0);
+        if Process32FirstW(snap, &raw mut entry) != 0 {
+            loop {
+                let nul_pos = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                if name.eq_ignore_ascii_case(exe_name) {
+                    matched.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snap, &raw mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    matched
+}
+
+/// Posts `WM_CLOSE` to `hwnds`, waits up to `wait_ms` for `pid` to exit gracefully,
+/// and terminates `pid` only if it is still running afterwards.
+pub fn graceful_close_then_terminate(pid: u32, hwnds: &[isize], wait_ms: u32) {
+    for &h in hwnds {
+        close_app_window_hwnd(h);
+    }
+    if pid == 0 {
+        return;
+    }
+    if !hwnds.is_empty() && wait_ms > 0 {
+        wait_process_exit(pid, wait_ms);
+    }
+    if is_process_alive(pid) {
+        let _ = terminate_process(pid);
+    }
+}
+
+/// Displays a non-blocking topmost warning dialog to the user on critical lock-UI failure.
+pub fn show_user_notice(title: &str, message: &str) {
+    let title_w = to_wide_null(title);
+    let msg_w = to_wide_null(message);
+    let _ = std::thread::Builder::new()
+        .name("applock-notice".to_string())
+        .spawn(move || {
+            // SAFETY: Both buffers are null-terminated UTF-16 vectors owned by this thread.
+            unsafe {
+                let _ = MessageBoxW(
+                    ptr::null_mut(),
+                    msg_w.as_ptr(),
+                    title_w.as_ptr(),
+                    MB_OK | MB_ICONWARNING | MB_TOPMOST,
+                );
+            }
+        });
+}
+
 struct HideSearch {
     target_pid: u32,
     hidden: Vec<isize>,
@@ -313,5 +546,11 @@ mod tests {
     fn memory_and_cpu_queries_succeed() {
         assert!(current_private_memory_bytes().unwrap_or(0) > 0);
         assert!(current_cpu_time_100ns().is_some());
+        let pid = std::process::id();
+        assert!(is_process_alive(pid));
+        assert!(query_process_start_key(pid).is_some());
+        assert!(query_parent_pid(pid).is_some());
+        assert_eq!(collect_process_tree(pid).first().copied(), Some(pid));
+        assert!(is_process_elevated(pid).is_some());
     }
 }

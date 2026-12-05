@@ -1,0 +1,22 @@
+[package]
+name = "applock-testapp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dummy-target"
+path = "src/main.rs"
+
+[[bin]]
+name = "applock-e2e"
+path = "src/bin/e2e.rs"
+
+[dependencies]
+applock-ipc = { path = "../../crates/applock-ipc" }
+applock-sys = { path = "../../crates/applock-sys" }
+
+[lints]
+workspace = true
