@@ -287,14 +287,13 @@ mod tests {
             AppCategory::CriticalSystem
         );
         assert_eq!(classify_app("explorer.exe", None), AppCategory::Explorer);
-        assert_eq!(
-            classify_app("msedge.exe", None),
-            AppCategory::MultiProcess
-        );
+        assert_eq!(classify_app("msedge.exe", None), AppCategory::MultiProcess);
         assert_eq!(
             classify_app(
                 "Notepad.exe",
-                Some(r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe")
+                Some(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe"
+                )
             ),
             AppCategory::UwpStore
         );

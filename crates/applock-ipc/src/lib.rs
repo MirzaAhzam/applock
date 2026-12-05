@@ -505,9 +505,10 @@ fn fmt_vault_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("nonce", nonce)
             .field("len", &entry_json.len())
             .finish(),
-        Request::InvalidateLocks { nonce } => {
-            f.debug_struct("InvalidateLocks").field("nonce", nonce).finish()
-        }
+        Request::InvalidateLocks { nonce } => f
+            .debug_struct("InvalidateLocks")
+            .field("nonce", nonce)
+            .finish(),
         Request::QueryPidAlive { nonce, pid } => f
             .debug_struct("QueryPidAlive")
             .field("nonce", nonce)
@@ -818,6 +819,13 @@ impl Request {
                 out.push(u8::from(*hidden_mode));
                 write_bytes(out, secret)?;
             }
+            other => return other.encode_diag_and_instance_body(out),
+        }
+        Ok(())
+    }
+
+    fn encode_diag_and_instance_body(&self, out: &mut Vec<u8>) -> Result<(), IpcError> {
+        match self {
             Self::LogDiagnostic { nonce, entry_json } => {
                 if entry_json.len() > 2048 || entry_json.contains(['\r', '\n']) {
                     return Err(IpcError::MalformedPayload);

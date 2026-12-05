@@ -25,8 +25,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, MessageBoxW, ShowWindowAsync, MB_OK,
-    MB_TOPMOST, MB_ICONWARNING, SW_HIDE, SW_SHOW,
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, MessageBoxW, ShowWindowAsync,
+    MB_ICONWARNING, MB_OK, MB_TOPMOST, SW_HIDE, SW_SHOW,
 };
 
 use crate::window::close_app_window_hwnd;
@@ -385,7 +385,7 @@ fn snapshot_process_parents() -> Vec<(u32, u32)> {
     pairs
 }
 
-/// Returns the parent process ID of `pid` from a ToolHelp snapshot, if visible.
+/// Returns the parent process ID of `pid` from a `ToolHelp` snapshot, if visible.
 #[must_use]
 pub fn query_parent_pid(pid: u32) -> Option<u32> {
     if pid == 0 {

@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -176,10 +176,7 @@ fn close_testapp_cleanly(pipe: &str, child: &mut Child) -> Result<(), String> {
     Err("target did not exit cleanly after CLOSE".to_string())
 }
 
-fn run_single_and_relock_test(
-    testapp: &Path,
-    rx: &Receiver<(u32, String)>,
-) -> Result<(), String> {
+fn run_single_and_relock_test(testapp: &Path, rx: &Receiver<(u32, String)>) -> Result<(), String> {
     let p1 = format!(r"\\.\pipe\E2ESingle_{}", std::process::id());
     let mut c1 = Command::new(testapp)
         .args(["--mode", "single", "--pipe", &p1])
@@ -239,7 +236,9 @@ fn run_multi_test(testapp: &Path, rx: &Receiver<(u32, String)>) -> Result<(), St
     verify_credential(pid2, b"1234")?;
     verify_ping_for_15s(&p2, pid2, "PONG:3")?;
     if let Ok(extra) = rx.try_recv() {
-        return Err(format!("unexpected extra LockEvent for multi child: {extra:?}"));
+        return Err(format!(
+            "unexpected extra LockEvent for multi child: {extra:?}"
+        ));
     }
     close_testapp_cleanly(&p2, &mut child)?;
     println!("[PASS] Mode 2 multi (parent + 3 children IPC responsive 15s, no false child locks)");

@@ -698,7 +698,16 @@ fn handle_cancel_lock(state: &Arc<Mutex<ServiceState>>, target_pid: u32) -> bool
         }
         if let Ok(mut guard) = state.lock() {
             let _ = guard.resume_tracked_all(pid);
-            guard.log_diag("cancel", pid, "<target>", None, "cancel", Some(0), "terminated", 0);
+            guard.log_diag(
+                "cancel",
+                pid,
+                "<target>",
+                None,
+                "cancel",
+                Some(0),
+                "terminated",
+                0,
+            );
         }
         let _ = terminate_process(pid);
     }
@@ -1544,10 +1553,12 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             nonce,
             ok: handle_cancel_lock(state, target_pid),
         },
-        Ok(req @ (Request::LogDiagnostic { .. }
-        | Request::InvalidateLocks { .. }
-        | Request::QueryPidAlive { .. }
-        | Request::RelockInstance { .. })) => handle_diag_or_instance_req(state, req),
+        Ok(
+            req @ (Request::LogDiagnostic { .. }
+            | Request::InvalidateLocks { .. }
+            | Request::QueryPidAlive { .. }
+            | Request::RelockInstance { .. }),
+        ) => handle_diag_or_instance_req(state, req),
         Ok(
             req @ (Request::ListLockedPaths { .. }
             | Request::LockPath { .. }
@@ -1581,7 +1592,16 @@ fn handle_diag_or_instance_req(state: &Arc<Mutex<ServiceState>>, req: Request) -
             let ok = state.lock().is_ok_and(|mut g| {
                 g.rules.invalidate_all();
                 g.unlocked_instances.clear();
-                g.log_diag("invalidate", 0, "*", None, "state_machine", None, "relocked_all", 0);
+                g.log_diag(
+                    "invalidate",
+                    0,
+                    "*",
+                    None,
+                    "state_machine",
+                    None,
+                    "relocked_all",
+                    0,
+                );
                 true
             });
             Response::Ack { nonce, ok }
@@ -1598,7 +1618,16 @@ fn handle_diag_or_instance_req(state: &Arc<Mutex<ServiceState>>, req: Request) -
                 } else if let Some(list) = g.unlocked_instances.get_mut(&key) {
                     list.retain(|inst| inst.root_pid != pid && !inst.tree_pids.contains(&pid));
                 }
-                g.log_diag("relock", pid, &key, None, "state_machine", None, "relocked", 0);
+                g.log_diag(
+                    "relock",
+                    pid,
+                    &key,
+                    None,
+                    "state_machine",
+                    None,
+                    "relocked",
+                    0,
+                );
                 true
             });
             Response::Ack { nonce, ok }
@@ -2491,7 +2520,11 @@ mod tests {
             config_path: cfg_path.clone(),
             rules: RuleEngine::from_apps(&[]),
             pending_pids: HashMap::new(),
+            suspend_counts: HashMap::new(),
+            unlocked_instances: HashMap::new(),
             activity: ActivityLog::new(dir.join("activity.log")),
+            service_diag: DiagnosticLog::new(dir.join("service-diag.jsonl")),
+            agent_diag: DiagnosticLog::new(dir.join("agent-diag.jsonl")),
             tamper_locked: false,
         }));
         assert!(matches!(
@@ -2771,7 +2804,12 @@ mod tests {
         let nonce = [5_u8; 16];
 
         // Critical system processes must be refused by SetAppLocked and never locked.
-        for critical in ["svchost.exe", "RuntimeBroker.exe", "dwm.exe", "TextInputHost.exe"] {
+        for critical in [
+            "svchost.exe",
+            "RuntimeBroker.exe",
+            "dwm.exe",
+            "TextInputHost.exe",
+        ] {
             assert!(matches!(
                 send_test_req(
                     &state,
@@ -2819,10 +2857,7 @@ mod tests {
             Some(Response::Ack { ok: true, .. })
         ));
         assert!(matches!(
-            send_test_req(
-                &state,
-                &Request::InvalidateLocks { nonce }
-            ),
+            send_test_req(&state, &Request::InvalidateLocks { nonce }),
             Some(Response::Ack { ok: true, .. })
         ));
         assert!(matches!(

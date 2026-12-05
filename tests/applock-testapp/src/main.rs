@@ -218,7 +218,10 @@ fn run_multi_parent(args: &Args) -> ExitCode {
 
     spawn_hb_servers(&hb_pipe, &stop);
     let mut children = spawn_multi_children(&hb_pipe);
-    alive_kids.store(u32::try_from(children.len()).unwrap_or(0), Ordering::Release);
+    alive_kids.store(
+        u32::try_from(children.len()).unwrap_or(0),
+        Ordering::Release,
+    );
     spawn_ping_server(
         args.pipe.clone(),
         Arc::clone(&stop),
