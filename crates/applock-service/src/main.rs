@@ -125,9 +125,7 @@ impl VaultTimerHub {
     fn schedule_retry(&self, path: &str, delay: Duration, now: Instant) {
         let key = path.to_ascii_lowercase();
         if let Ok(mut guard) = self.schedule.lock() {
-            guard
-                .deadlines
-                .insert(key, (path.to_string(), now + delay));
+            guard.deadlines.insert(key, (path.to_string(), now + delay));
         }
         self.signal_wake();
     }
@@ -3401,6 +3399,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn verify_timer_and_manual_relock(
+        state: &Arc<Mutex<ServiceState>>,
+        nonce: [u8; 16],
+        f_str: &str,
+        file_str: &str,
+        folder: &Path,
+        file: &Path,
+    ) {
+        assert!(matches!(
+            send_test_req(
+                state,
+                &Request::UnlockPath {
+                    nonce,
+                    path: file_str.to_string(),
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        let Ok(hub) = state.lock().map(|g| Arc::clone(&g.vault_timer)) else {
+            return;
+        };
+        let (all_now, expired_now, next_now) =
+            hub.pop_due_and_next_delay(Instant::now() + Duration::from_secs(30));
+        assert!(!all_now && expired_now.is_empty() && next_now.is_some());
+        let (_, expired_later, _) =
+            hub.pop_due_and_next_delay(Instant::now() + Duration::from_secs(65));
+        assert_eq!(expired_later.len(), 1);
+        assert!(relock_unlocked_entry_now(
+            state,
+            &expired_later[0],
+            false,
+            "auto_relock_timer"
+        ));
+        assert!(std::fs::read(file).is_err());
+
+        assert!(matches!(
+            send_test_req(
+                state,
+                &Request::UnlockPath {
+                    nonce,
+                    path: f_str.to_string(),
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                state,
+                &Request::RelockPathNow {
+                    nonce,
+                    path: f_str.to_string(),
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(std::fs::read_dir(folder).is_err());
+    }
+
     #[test]
     fn vault_auto_relock_timer_and_window_close_work() {
         let Some((state, dir)) = test_service_state(b"1111") else {
@@ -3467,50 +3525,7 @@ mod tests {
             ),
             Some(Response::Ack { ok: true, .. })
         ));
-        assert!(matches!(
-            send_test_req(
-                &state,
-                &Request::UnlockPath {
-                    nonce,
-                    path: file_str,
-                    secret: b"1111".to_vec(),
-                }
-            ),
-            Some(Response::CredentialResult { allowed: true, .. })
-        ));
-        let Ok(hub) = state.lock().map(|g| Arc::clone(&g.vault_timer)) else {
-            return;
-        };
-        let (all_now, expired_now, next_now) =
-            hub.pop_due_and_next_delay(Instant::now() + Duration::from_secs(30));
-        assert!(!all_now && expired_now.is_empty() && next_now.is_some());
-        let (_, expired_later, _) =
-            hub.pop_due_and_next_delay(Instant::now() + Duration::from_secs(65));
-        assert_eq!(expired_later.len(), 1);
-        assert!(relock_unlocked_entry_now(
-            &state,
-            &expired_later[0],
-            false,
-            "auto_relock_timer"
-        ));
-        assert!(std::fs::read(&file).is_err());
-
-        assert!(matches!(
-            send_test_req(
-                &state,
-                &Request::UnlockPath {
-                    nonce,
-                    path: f_str.clone(),
-                    secret: b"1111".to_vec(),
-                }
-            ),
-            Some(Response::CredentialResult { allowed: true, .. })
-        ));
-        assert!(matches!(
-            send_test_req(&state, &Request::RelockPathNow { nonce, path: f_str }),
-            Some(Response::Ack { ok: true, .. })
-        ));
-        assert!(std::fs::read_dir(&folder).is_err());
+        verify_timer_and_manual_relock(&state, nonce, &f_str, &file_str, &folder, &file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3521,7 +3536,9 @@ mod tests {
         };
         let folder = dir.join("SessionFolder");
         assert!(std::fs::create_dir_all(&folder).is_ok());
-        let f_str = folder.to_string_lossy().to_string();
+        let raw_f = folder.to_string_lossy().to_string();
+        let canonical_f =
+            canonicalize_lock_path(&raw_f).map_or_else(|_| raw_f.clone(), |c| c.canonical_path);
         let nonce = [13_u8; 16];
 
         assert!(matches!(
@@ -3529,7 +3546,7 @@ mod tests {
                 &state,
                 &Request::LockPathDetailed {
                     nonce,
-                    path: f_str.clone(),
+                    path: canonical_f.clone(),
                 }
             ),
             Some(Response::VaultStatus { ok: true, .. })
@@ -3539,7 +3556,7 @@ mod tests {
                 &state,
                 &Request::SetPathRelockPolicy {
                     nonce,
-                    path: f_str.clone(),
+                    path: canonical_f.clone(),
                     relock_code: u16::MAX,
                 }
             ),
@@ -3550,7 +3567,7 @@ mod tests {
                 &state,
                 &Request::UnlockPath {
                     nonce,
-                    path: f_str.clone(),
+                    path: canonical_f.clone(),
                     secret: b"1111".to_vec(),
                 }
             ),
@@ -3567,7 +3584,7 @@ mod tests {
                 &state,
                 &Request::UnlockPath {
                     nonce,
-                    path: f_str.clone(),
+                    path: canonical_f.clone(),
                     secret: b"1111".to_vec(),
                 }
             ),
@@ -3581,7 +3598,7 @@ mod tests {
                 &state,
                 &Request::UnlockPath {
                     nonce,
-                    path: f_str.clone(),
+                    path: canonical_f.clone(),
                     secret: b"1111".to_vec(),
                 }
             ),
@@ -3590,13 +3607,14 @@ mod tests {
         assert!(std::fs::remove_dir_all(&folder).is_ok());
         assert!(!relock_unlocked_entry_now(
             &state,
-            &f_str,
+            &canonical_f,
             false,
             "auto_relock_timer"
         ));
         if let Some(Response::VaultPaths { entries, .. }) =
             send_test_req(&state, &Request::ListVaultPaths { nonce })
         {
+            assert_eq!(entries[0].path, canonical_f);
             assert!(!entries[0].locked);
             assert_eq!(entries[0].relock_error, "not_found");
         }

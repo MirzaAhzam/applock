@@ -24,6 +24,7 @@
 
 ## Recent Work
 - Vault auto-relock (`v6` config + migration): per-item relock policy dropdown (`5m` default, `1..60m`, `Never`, folders `When window closes`), waitable-timer service relock + startup/lock/sleep relock, and `EVENT_OBJECT_DESTROY` 3s Explorer window-close watcher.
+- Manager diagnostic render modes (`docs/testing-manager-render.md`): temporary `--render-mode=default|opaque|gdi-fallback` CLI flags with Win32 DWM/ex-style hardening, solid `WM_ERASEBKGND`, DPI/sleep/session triggers, and `SetDIBitsToDevice` `0xFF`-alpha fallback.
 - Manager transparent glitch fix: removed synchronous `RDW_UPDATENOW`, stripped `WS_EX_LAYERED`, suppressed `WM_ERASEBKGND`, and added unconditional Slint opaque base + Win32 lifecycle repaint hook.
 - App-locking stability: JSON-lines diagnostics (`1 MiB x 3`), `AppCategory` strategies, `(pid, start_key)` instance state machine, critical-app refusal, 3-retry LockUI safety, `WM_CLOSE`+3s cancel, and real-process E2E harness.
 - Added remote-build (section 12) & lean mode (section 13) in `AGENTS.md` and created `docs/CODEMAP.md` ([PR #56](https://github.com/MirzaAhzam/applock/pull/56)).
