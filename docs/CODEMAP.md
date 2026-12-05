@@ -8,7 +8,7 @@
   - `rules.rs`: Per-app locking rules and grace-period evaluation (`FR-APP-05`).
   - `activity.rs`: Local rotated activity log (`FR-GEN-03`).
 - `crates/applock-ipc`: Pure IPC message definitions, framing, and strict parser.
-- `crates/applock-sys`: All `unsafe` Win32 wrappers (`etw.rs`, `winevent.rs`, `pipe.rs`, `process.rs`, `scm.rs`, `security.rs`, `crypto.rs`, `apps.rs`, `notifications.rs`, `window.rs`, `vault_acl.rs`, `lock_dialog.rs`).
+- `crates/applock-sys`: All `unsafe` Win32 wrappers (`etw.rs`, `winevent.rs`, `pipe.rs`, `process.rs`, `scm.rs`, `security.rs`, `crypto.rs`, `apps.rs`, `notifications.rs`, `timer.rs`, `window.rs`, `vault_acl.rs`, `lock_dialog.rs`).
 - `crates/applock-service`: SYSTEM service (ETW launch intercept, named-pipe IPC, auth, config).
 - `crates/applock-agent`: User-session agent (`SetWinEventHook` watcher, lock UI launcher).
 - `crates/applock-lockui`: Software-rendered Slint lock screen (`ui/lockui/lock.slint`).
@@ -23,6 +23,7 @@
 - **Credential system:** `crates/applock-core/src/auth.rs` (Argon2id + `subtle` constant-time verify), `crates/applock-core/src/lockout.rs` (lockout), `crates/applock-core/src/config.rs` (DPAPI storage), verified solely in `crates/applock-service/src/main.rs`.
 
 ## Recent Work
+- Vault auto-relock (`v6` config + migration): per-item relock policy dropdown (`5m` default, `1..60m`, `Never`, folders `When window closes`), waitable-timer service relock + startup/lock/sleep relock, and `EVENT_OBJECT_DESTROY` 3s Explorer window-close watcher.
 - Manager transparent glitch fix: removed synchronous `RDW_UPDATENOW`, stripped `WS_EX_LAYERED`, suppressed `WM_ERASEBKGND`, and added unconditional Slint opaque base + Win32 lifecycle repaint hook.
 - App-locking stability: JSON-lines diagnostics (`1 MiB x 3`), `AppCategory` strategies, `(pid, start_key)` instance state machine, critical-app refusal, 3-retry LockUI safety, `WM_CLOSE`+3s cancel, and real-process E2E harness.
 - Added remote-build (section 12) & lean mode (section 13) in `AGENTS.md` and created `docs/CODEMAP.md` ([PR #56](https://github.com/MirzaAhzam/applock/pull/56)).

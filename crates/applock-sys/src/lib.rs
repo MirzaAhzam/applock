@@ -11,6 +11,7 @@ pub mod pipe;
 pub mod process;
 pub mod scm;
 pub mod security;
+pub mod timer;
 pub mod vault_acl;
 pub mod window;
 pub mod winevent;

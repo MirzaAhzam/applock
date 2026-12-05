@@ -12,7 +12,7 @@ use applock_core::activity::{ActivityEntry, ActivityLog};
 use applock_core::auth::{hash_secret, verify_secret};
 use applock_core::config::{
     append_tamper_event, clear_vault_journal, load_with_marker, read_vault_journal, save_atomic,
-    write_vault_journal, AppConfig, ConfigLoadOutcome, LockedPath, VaultJournalOp,
+    write_vault_journal, AppConfig, ConfigLoadOutcome, LockedPath, RelockPolicy, VaultJournalOp,
 };
 use applock_core::diagnostics::{now_unix_ms, DiagnosticLog, DiagnosticRecord};
 use applock_core::rules::{
@@ -28,10 +28,13 @@ use applock_sys::process::{
     launch_hidden_command, query_image_path, query_parent_pid, query_process_start_key,
     resume_process, suspend_process, terminate_process, wait_process_exit,
 };
-use applock_sys::scm::{run_as_windows_service, ScmOutcome};
+use applock_sys::scm::{
+    register_power_or_session_lock_handler, run_as_windows_service, ScmOutcome,
+};
 use applock_sys::security::{
     clear_install_marker, has_install_marker, set_install_marker, verify_and_repair_dir_acl,
 };
+use applock_sys::timer::{wait_event_or_timer, SyncEvent, WaitOutcome, WaitableTimer};
 #[cfg(test)]
 use applock_sys::vault_acl::quick_lock_path_reversible;
 use applock_sys::vault_acl::{
@@ -55,6 +58,94 @@ struct UnlockedInstance {
     tree_pids: HashSet<u32>,
 }
 
+struct VaultTimerSchedule {
+    deadlines: HashMap<String, (String, Instant)>,
+    relock_all_requested: bool,
+}
+
+struct VaultTimerHub {
+    wake_event: Option<SyncEvent>,
+    schedule: Mutex<VaultTimerSchedule>,
+}
+
+impl VaultTimerHub {
+    fn new() -> Self {
+        Self {
+            wake_event: SyncEvent::new().ok(),
+            schedule: Mutex::new(VaultTimerSchedule {
+                deadlines: HashMap::new(),
+                relock_all_requested: false,
+            }),
+        }
+    }
+
+    fn signal_wake(&self) {
+        if let Some(ev) = &self.wake_event {
+            ev.signal();
+        }
+    }
+
+    fn schedule_or_clear(
+        &self,
+        path: &str,
+        is_dir: bool,
+        policy: RelockPolicy,
+        locked: bool,
+        now: Instant,
+    ) {
+        let key = path.to_ascii_lowercase();
+        if let Ok(mut guard) = self.schedule.lock() {
+            if locked {
+                guard.deadlines.remove(&key);
+            } else if let Some(secs) = policy.normalize_for(is_dir).delay_secs() {
+                let deadline = now + Duration::from_secs(secs);
+                guard.deadlines.insert(key, (path.to_string(), deadline));
+            } else {
+                guard.deadlines.remove(&key);
+            }
+        }
+        self.signal_wake();
+    }
+
+    fn request_relock_all(&self) {
+        if let Ok(mut guard) = self.schedule.lock() {
+            guard.relock_all_requested = true;
+            guard.deadlines.clear();
+        }
+        self.signal_wake();
+    }
+
+    fn request_clear_only(&self) {
+        if let Ok(mut guard) = self.schedule.lock() {
+            guard.deadlines.clear();
+        }
+        self.signal_wake();
+    }
+
+    fn pop_due_and_next_delay(&self, now: Instant) -> (bool, Vec<String>, Option<Duration>) {
+        let Ok(mut guard) = self.schedule.lock() else {
+            return (false, Vec::new(), None);
+        };
+        let relock_all = guard.relock_all_requested;
+        guard.relock_all_requested = false;
+        let mut expired = Vec::new();
+        guard.deadlines.retain(|_, (path, deadline)| {
+            if *deadline <= now {
+                expired.push(path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let next_delay = guard
+            .deadlines
+            .values()
+            .map(|(_, d)| d.saturating_duration_since(now))
+            .min();
+        (relock_all, expired, next_delay)
+    }
+}
+
 struct ServiceState {
     config_path: PathBuf,
     config: AppConfig,
@@ -66,6 +157,7 @@ struct ServiceState {
     pending_pids: HashMap<String, Vec<PendingProcess>>,
     suspend_counts: HashMap<u32, u32>,
     unlocked_instances: HashMap<String, Vec<UnlockedInstance>>,
+    vault_timer: Arc<VaultTimerHub>,
 }
 
 impl ServiceState {
@@ -765,6 +857,7 @@ fn list_vault_paths_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) 
                     is_dir: p.is_dir,
                     locked: p.locked,
                     hidden_mode: p.hidden_mode,
+                    relock_code: p.relock_policy.normalize_for(p.is_dir).to_code(),
                 })
                 .collect()
         })
@@ -899,6 +992,11 @@ fn reconcile_vault_on_startup(state: &Arc<Mutex<ServiceState>>) {
         if !path_exists_privileged(target) {
             continue;
         }
+        if !lp.locked {
+            // Re-lock every previously unlocked vault item on service start / reboot.
+            lp.locked = true;
+            cfg_changed = true;
+        }
         if lp.locked {
             if let Ok(snap) = quick_lock_path_verified_with_mode(target, lp.hidden_mode) {
                 if lp.original_sddl.is_none() {
@@ -982,6 +1080,7 @@ fn upsert_locked_path_entry(
             is_dir: snap.is_dir,
             locked: true,
             hidden_mode,
+            relock_policy: RelockPolicy::default(),
             volume_serial: snap.volume_serial,
             file_id: snap.file_id,
             original_sddl: clean_sddl.map(str::to_string),
@@ -1069,6 +1168,7 @@ fn handle_lock_path_with_mode(
         clean_sddl.as_deref(),
         hidden_mode,
     );
+    let hub = Arc::clone(&guard.vault_timer);
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     if save_atomic(&path_clone, &cfg_clone).is_err() {
@@ -1083,6 +1183,13 @@ fn handle_lock_path_with_mode(
         }
         return (false, 0, "io_error");
     }
+    hub.schedule_or_clear(
+        &snap.canonical_path,
+        snap.is_dir,
+        RelockPolicy::default(),
+        true,
+        Instant::now(),
+    );
     if let Some(jp) = &j_path {
         clear_vault_journal(jp);
     }
@@ -1178,21 +1285,33 @@ fn handle_unlock_path(
         clear_vault_journal(&j_path);
         return PathActionOutcome::IoFailed;
     };
-    if let Some(idx) = find_locked_path_index(
+    let unlocked_schedule = if let Some(idx) = find_locked_path_index(
         &guard.config.locked_paths,
         &stored_path,
         volume_serial,
         file_id,
     ) {
-        guard.config.locked_paths[idx].locked = false;
+        let lp = &mut guard.config.locked_paths[idx];
+        lp.locked = false;
+        Some((lp.path.clone(), lp.is_dir, lp.relock_policy))
     } else if let Some(idx) =
         find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id)
     {
-        guard.config.locked_paths[idx].locked = false;
-    }
+        let lp = &mut guard.config.locked_paths[idx];
+        lp.locked = false;
+        Some((lp.path.clone(), lp.is_dir, lp.relock_policy))
+    } else {
+        None
+    };
+    let hub = Arc::clone(&guard.vault_timer);
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     let ok = save_atomic(&path_clone, &cfg_clone).is_ok();
+    if ok {
+        if let Some((p, is_dir, policy)) = unlocked_schedule {
+            hub.schedule_or_clear(&p, is_dir, policy, false, Instant::now());
+        }
+    }
     clear_vault_journal(&j_path);
     guard.activity.append(&ActivityEntry {
         timestamp_unix_secs: now_unix_secs(),
@@ -1257,9 +1376,11 @@ fn handle_remove_locked_path(
                 && p.volume_serial == volume_serial
                 && p.file_id == file_id))
     });
+    let hub = Arc::clone(&guard.vault_timer);
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     let ok = save_atomic(&path_clone, &cfg_clone).is_ok();
+    hub.schedule_or_clear(&stored_path, false, RelockPolicy::Never, true, Instant::now());
     guard.activity.append(&ActivityEntry {
         timestamp_unix_secs: now_unix_secs(),
         kind: "folder_remove".to_string(),
@@ -1304,6 +1425,13 @@ fn handle_unlock_all_filtered(
             }
         } else {
             lp.locked = false;
+        }
+    }
+    let hub = Arc::clone(&guard.vault_timer);
+    let now_inst = Instant::now();
+    for lp in &guard.config.locked_paths {
+        if !lp.locked {
+            hub.schedule_or_clear(&lp.path, lp.is_dir, lp.relock_policy, false, now_inst);
         }
     }
     let cfg_clone = guard.config.clone();
@@ -1573,7 +1701,9 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             | Request::LockPathWithMode { .. }
             | Request::ListVaultPaths { .. }
             | Request::UnlockAllVaultMode { .. }
-            | Request::RepairVaultMode { .. }),
+            | Request::RepairVaultMode { .. }
+            | Request::SetPathRelockPolicy { .. }
+            | Request::RelockPathNow { .. }),
         ) => handle_vault_request(state, req),
         Err(_) => Response::Error {
             nonce: [0_u8; 16],
@@ -1607,6 +1737,7 @@ fn handle_diag_or_instance_req(state: &Arc<Mutex<ServiceState>>, req: Request) -
                 );
                 true
             });
+            let _ = relock_all_vault_paths(state);
             Response::Ack { nonce, ok }
         }
         Request::QueryPidAlive { nonce, pid } => Response::Ack {
@@ -1719,11 +1850,224 @@ fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Respo
             hidden_mode,
             secret,
         } => handle_repair_filtered(state, nonce, Some(hidden_mode), &secret),
+        Request::SetPathRelockPolicy {
+            nonce,
+            path,
+            relock_code,
+        } => Response::Ack {
+            nonce,
+            ok: handle_set_path_relock_policy(state, &path, relock_code),
+        },
+        Request::RelockPathNow { nonce, path } => Response::Ack {
+            nonce,
+            ok: relock_unlocked_entry_now(state, &path, true, "window_close_relock"),
+        },
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
         },
     }
+}
+
+fn handle_set_path_relock_policy(
+    state: &Arc<Mutex<ServiceState>>,
+    raw_path: &str,
+    relock_code: u16,
+) -> bool {
+    let Some(parsed) = RelockPolicy::from_code(relock_code) else {
+        return false;
+    };
+    let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
+    let Ok(mut guard) = state.lock() else {
+        return false;
+    };
+    let Some(idx) =
+        find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id)
+    else {
+        return false;
+    };
+    let (canonical, is_dir, locked, effective) = {
+        let lp = &mut guard.config.locked_paths[idx];
+        if !lp.is_dir && matches!(parsed, RelockPolicy::OnWindowClose) {
+            return false;
+        }
+        lp.relock_policy = parsed.normalize_for(lp.is_dir);
+        (lp.path.clone(), lp.is_dir, lp.locked, lp.relock_policy)
+    };
+    let hub = Arc::clone(&guard.vault_timer);
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    if save_atomic(&path_clone, &cfg_clone).is_err() {
+        return false;
+    }
+    hub.schedule_or_clear(&canonical, is_dir, effective, locked, Instant::now());
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now_unix_secs(),
+        kind: "vault_policy".to_string(),
+        target: canonical,
+        result: format!("code_{}", effective.to_code()),
+    });
+    true
+}
+
+fn relock_unlocked_entry_now(
+    state: &Arc<Mutex<ServiceState>>,
+    raw_path: &str,
+    require_window_close_policy: bool,
+    activity_kind: &str,
+) -> bool {
+    let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
+    let (canonical, hidden_mode, is_dir, clean_sddl, saved_owner, saved_attrs) = {
+        let Ok(guard) = state.lock() else {
+            return false;
+        };
+        let Some(idx) =
+            find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id)
+        else {
+            return false;
+        };
+        let lp = &guard.config.locked_paths[idx];
+        if lp.locked {
+            return true;
+        }
+        if require_window_close_policy
+            && (!lp.is_dir || lp.relock_policy != RelockPolicy::OnWindowClose)
+        {
+            return false;
+        }
+        (
+            lp.path.clone(),
+            lp.hidden_mode,
+            lp.is_dir,
+            lp.original_sddl.clone().filter(|s| !is_applock_deny_sddl(s)),
+            lp.original_owner.clone(),
+            lp.original_attrs,
+        )
+    };
+    let target = Path::new(&canonical);
+    if !path_exists_privileged(target) {
+        return false;
+    }
+    let Ok(snap) = quick_lock_path_verified_with_mode(target, hidden_mode) else {
+        return false;
+    };
+    let Ok(mut guard) = state.lock() else {
+        let _ = quick_unlock_path_verified(
+            target,
+            clean_sddl.as_deref(),
+            saved_owner.as_deref(),
+            saved_attrs,
+        );
+        return false;
+    };
+    if let Some(idx) = find_locked_path_index(
+        &guard.config.locked_paths,
+        &snap.canonical_path,
+        snap.volume_serial,
+        snap.file_id,
+    ) {
+        let lp = &mut guard.config.locked_paths[idx];
+        lp.locked = true;
+        if lp.original_sddl.is_none() {
+            lp.original_sddl = snap.original_sddl.filter(|s| !is_applock_deny_sddl(s));
+        }
+        if lp.original_owner.is_none() {
+            lp.original_owner = snap.original_owner;
+        }
+        if lp.original_attrs.is_none() {
+            lp.original_attrs = Some(snap.original_attrs);
+        }
+    }
+    let hub = Arc::clone(&guard.vault_timer);
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    let saved = save_atomic(&path_clone, &cfg_clone).is_ok();
+    hub.schedule_or_clear(&canonical, is_dir, RelockPolicy::Never, true, Instant::now());
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now_unix_secs(),
+        kind: activity_kind.to_string(),
+        target: canonical,
+        result: if saved {
+            if hidden_mode { "hidden" } else { "locked" }
+        } else {
+            "io_error"
+        }
+        .to_string(),
+    });
+    saved
+}
+
+fn relock_all_vault_paths(state: &Arc<Mutex<ServiceState>>) -> u32 {
+    let candidates: Vec<String> = state
+        .lock()
+        .map(|g| {
+            g.config
+                .locked_paths
+                .iter()
+                .filter(|lp| !lp.locked)
+                .map(|lp| lp.path.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut relocked_count = 0_u32;
+    for path in candidates {
+        if relock_unlocked_entry_now(state, &path, false, "session_relock") {
+            relocked_count = relocked_count.saturating_add(1);
+        }
+    }
+    if let Ok(guard) = state.lock() {
+        guard.vault_timer.request_clear_only();
+    }
+    relocked_count
+}
+
+fn spawn_vault_timer_worker(state: &Arc<Mutex<ServiceState>>) {
+    let Ok(hub) = state.lock().map(|g| Arc::clone(&g.vault_timer)) else {
+        return;
+    };
+    let worker_state = Arc::clone(state);
+    let _ = thread::Builder::new()
+        .name("applock-vault-timer".to_string())
+        .spawn(move || {
+            let Ok(timer) = WaitableTimer::new() else {
+                return;
+            };
+            loop {
+                let (relock_all, expired, _) = hub.pop_due_and_next_delay(Instant::now());
+                if relock_all {
+                    if let Ok(mut g) = worker_state.lock() {
+                        g.rules.invalidate_all();
+                        g.unlocked_instances.clear();
+                    }
+                    let _ = relock_all_vault_paths(&worker_state);
+                } else {
+                    for path in expired {
+                        let _ = relock_unlocked_entry_now(
+                            &worker_state,
+                            &path,
+                            false,
+                            "auto_relock_timer",
+                        );
+                    }
+                }
+                let (_, _, next_delay) = hub.pop_due_and_next_delay(Instant::now());
+                match (next_delay, &hub.wake_event) {
+                    (Some(delay), Some(ev)) => {
+                        let _ = timer.set_once(delay.max(Duration::from_millis(1)));
+                        if let WaitOutcome::Failed(_) = wait_event_or_timer(ev, &timer) {
+                            break;
+                        }
+                    }
+                    (None, Some(ev)) => {
+                        timer.cancel();
+                        if !ev.wait_forever() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
 }
 
 fn parse_service_args(args: &[String]) -> (PathBuf, Option<PathBuf>, Vec<String>) {
@@ -2005,6 +2349,12 @@ fn run_service(args: &[String]) -> ExitCode {
     println!("AppLock Service running (ETW + DPAPI config + Argon2id + Named Pipe).");
     println!("Config: {}", config_path.display());
 
+    let vault_timer = Arc::new(VaultTimerHub::new());
+    let hub_scm = Arc::clone(&vault_timer);
+    register_power_or_session_lock_handler(move || {
+        hub_scm.request_relock_all();
+    });
+
     let state = Arc::new(Mutex::new(ServiceState {
         config_path,
         config,
@@ -2016,9 +2366,11 @@ fn run_service(args: &[String]) -> ExitCode {
         pending_pids: HashMap::new(),
         suspend_counts: HashMap::new(),
         unlocked_instances: HashMap::new(),
+        vault_timer,
     }));
     enable_vault_privileges();
     reconcile_vault_on_startup(&state);
+    spawn_vault_timer_worker(&state);
 
     spawn_pipe_server(&state);
 
@@ -2229,6 +2581,7 @@ mod tests {
             service_diag,
             agent_diag,
             tamper_locked: false,
+            vault_timer: Arc::new(VaultTimerHub::new()),
         }));
         Some((state, dir))
     }
@@ -2567,6 +2920,7 @@ mod tests {
             service_diag: DiagnosticLog::new(dir.join("service-diag.jsonl")),
             agent_diag: DiagnosticLog::new(dir.join("agent-diag.jsonl")),
             tamper_locked: false,
+            vault_timer: Arc::new(VaultTimerHub::new()),
         }));
         assert!(matches!(
             send_test_req(&state, &Request::HasCredential { nonce }),
@@ -2912,6 +3266,180 @@ mod tests {
             ),
             Some(Response::Ack { ok: true, .. })
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_auto_relock_policies_timer_window_close_session_and_startup() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let folder = dir.join("AutoFolder");
+        let file = dir.join("AutoFile.txt");
+        assert!(std::fs::create_dir_all(&folder).is_ok());
+        assert!(std::fs::write(&file, b"secret").is_ok());
+        let f_str = folder.to_string_lossy().to_string();
+        let file_str = file.to_string_lossy().to_string();
+        let nonce = [12_u8; 16];
+
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::LockPathDetailed {
+                    nonce,
+                    path: f_str.clone(),
+                }
+            ),
+            Some(Response::VaultStatus { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::LockPathDetailed {
+                    nonce,
+                    path: file_str.clone(),
+                }
+            ),
+            Some(Response::VaultStatus { ok: true, .. })
+        ));
+
+        // File rejects OnWindowClose (code 0); Folder accepts it.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetPathRelockPolicy {
+                    nonce,
+                    path: file_str.clone(),
+                    relock_code: 0,
+                }
+            ),
+            Some(Response::Ack { ok: false, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetPathRelockPolicy {
+                    nonce,
+                    path: f_str.clone(),
+                    relock_code: 0,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+
+        // Default file policy is 5m; switch to 1m, unlock file, and verify injected clock expires it at 60s.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetPathRelockPolicy {
+                    nonce,
+                    path: file_str.clone(),
+                    relock_code: 1,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockPath {
+                    nonce,
+                    path: file_str.clone(),
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        let Ok(hub) = state.lock().map(|g| Arc::clone(&g.vault_timer)) else {
+            return;
+        };
+        let (all_now, expired_now, next_now) =
+            hub.pop_due_and_next_delay(Instant::now() + Duration::from_secs(30));
+        assert!(!all_now);
+        assert!(expired_now.is_empty());
+        assert!(next_now.is_some());
+        let (_, expired_later, _) =
+            hub.pop_due_and_next_delay(Instant::now() + Duration::from_secs(65));
+        assert_eq!(expired_later.len(), 1);
+        assert!(relock_unlocked_entry_now(
+            &state,
+            &expired_later[0],
+            false,
+            "auto_relock_timer"
+        ));
+        assert!(std::fs::read(&file).is_err());
+
+        // Unlock folder (OnWindowClose) and trigger RelockPathNow (as agent does after 3s).
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockPath {
+                    nonce,
+                    path: f_str.clone(),
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        assert!(std::fs::read_dir(&folder).is_ok());
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::RelockPathNow {
+                    nonce,
+                    path: f_str.clone(),
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(std::fs::read_dir(&folder).is_err());
+
+        // Even with policy = Never, InvalidateLocks (Windows lock/sleep) & startup relock lock unlocked items.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetPathRelockPolicy {
+                    nonce,
+                    path: f_str.clone(),
+                    relock_code: u16::MAX,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockPath {
+                    nonce,
+                    path: f_str.clone(),
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        assert!(std::fs::read_dir(&folder).is_ok());
+        assert!(matches!(
+            send_test_req(&state, &Request::InvalidateLocks { nonce }),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(std::fs::read_dir(&folder).is_err());
+
+        // Startup reconcile re-locks any left-unlocked entry.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::UnlockPath {
+                    nonce,
+                    path: f_str,
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::CredentialResult { allowed: true, .. })
+        ));
+        assert!(std::fs::read_dir(&folder).is_ok());
+        reconcile_vault_on_startup(&state);
+        assert!(std::fs::read_dir(&folder).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

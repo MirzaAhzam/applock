@@ -245,6 +245,22 @@ pub struct ManagerStrings {
     pub onedrive_warning: String,
     /// Badge shown for critical system processes that must not be locked.
     pub unsafe_app_label: String,
+    /// Accessible label prefix for the per-item auto-relock dropdown.
+    pub relock_label: String,
+    /// Auto-relock option: when last Explorer window closes (folders only).
+    pub relock_win_close: String,
+    /// Auto-relock option: 1 minute.
+    pub relock_1m: String,
+    /// Auto-relock option: 5 minutes (default).
+    pub relock_5m: String,
+    /// Auto-relock option: 15 minutes.
+    pub relock_15m: String,
+    /// Auto-relock option: 30 minutes.
+    pub relock_30m: String,
+    /// Auto-relock option: 60 minutes.
+    pub relock_60m: String,
+    /// Auto-relock option: never (manual).
+    pub relock_never: String,
 }
 
 impl ManagerStrings {
@@ -349,8 +365,16 @@ impl ManagerStrings {
         self.tab_folders = get("mgr_tab_folders", "Folders");
         self.folders_note = get(
             "mgr_folders_note",
-            "Quick Lock blocks normal access while keeping items visible in place. It does not encrypt them, and a Windows Administrator can bypass it.",
+            "Quick Lock blocks normal access while keeping items visible in place. Already-open files keep working until closed because Windows checks permissions on open. It does not encrypt them, and a Windows Administrator can bypass it.",
         );
+        self.relock_label = get("mgr_relock_label", "Auto-relock");
+        self.relock_win_close = get("mgr_relock_win_close", "When window closes");
+        self.relock_1m = get("mgr_relock_1m", "1 minute");
+        self.relock_5m = get("mgr_relock_5m", "5 minutes");
+        self.relock_15m = get("mgr_relock_15m", "15 minutes");
+        self.relock_30m = get("mgr_relock_30m", "30 minutes");
+        self.relock_60m = get("mgr_relock_60m", "60 minutes");
+        self.relock_never = get("mgr_relock_never", "Never (manual)");
         self.add_folder = get("mgr_add_folder", "Add folder");
         self.add_file = get("mgr_add_file", "Add file");
         self.empty_folders = get("mgr_empty_folders", "No folders or files locked yet.");
@@ -399,6 +423,20 @@ impl ManagerStrings {
             "mgr_onedrive_warning",
             "OneDrive sync may report an error while a synced item is locked.",
         );
+    }
+
+    /// Returns the localized display label for a vault relock policy code.
+    #[must_use]
+    pub fn relock_label_for_code(&self, code: u16) -> &str {
+        match code {
+            0 => &self.relock_win_close,
+            1 => &self.relock_1m,
+            15 => &self.relock_15m,
+            30 => &self.relock_30m,
+            60 => &self.relock_60m,
+            u16::MAX => &self.relock_never,
+            _ => &self.relock_5m,
+        }
     }
 }
 
