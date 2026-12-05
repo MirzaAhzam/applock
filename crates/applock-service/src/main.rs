@@ -107,20 +107,20 @@ impl ServiceState {
     }
 
     fn has_unlocked_ancestor(&mut self, app_id: &str, pid: u32) -> bool {
-        let ppid = query_parent_pid(pid).unwrap_or(0);
+        let parent_pid = query_parent_pid(pid).unwrap_or(0);
         let Some(list) = self.unlocked_instances.get_mut(app_id) else {
             return false;
         };
         list.retain(|inst| {
-            let alive = is_process_alive(inst.root_pid)
+            is_process_alive(inst.root_pid)
                 && (inst.start_key == 0
-                    || query_process_start_key(inst.root_pid) == Some(inst.start_key));
-            alive
+                    || query_process_start_key(inst.root_pid) == Some(inst.start_key))
         });
         for inst in list.iter_mut() {
             if pid == inst.root_pid
                 || inst.tree_pids.contains(&pid)
-                || (ppid != 0 && (ppid == inst.root_pid || inst.tree_pids.contains(&ppid)))
+                || (parent_pid != 0
+                    && (parent_pid == inst.root_pid || inst.tree_pids.contains(&parent_pid)))
             {
                 inst.tree_pids.insert(pid);
                 return true;
@@ -551,7 +551,10 @@ fn resolve_app_id(pid: u32) -> Option<String> {
 fn find_pending_app_id(state: &Arc<Mutex<ServiceState>>, pid: u32) -> Option<String> {
     let guard = state.lock().ok()?;
     for (app_id, list) in &guard.pending_pids {
-        if list.iter().any(|p| p.pid == pid) {
+        if list.iter().any(|p| {
+            p.pid == pid
+                && (p.start_key == 0 || query_process_start_key(p.pid) == Some(p.start_key))
+        }) {
             return Some(app_id.clone());
         }
     }
@@ -1876,12 +1879,12 @@ fn suspend_classic_or_tree_etw(
     uwp_prefix: Option<String>,
     matched_id: &str,
 ) {
-    let ppid = query_parent_pid(pid).unwrap_or(0);
-    let parent_pending = ppid != 0
+    let parent_pid = query_parent_pid(pid).unwrap_or(0);
+    let parent_pending = parent_pid != 0
         && guard
             .pending_pids
             .get(matched_id)
-            .is_some_and(|l| l.iter().any(|p| p.pid == ppid));
+            .is_some_and(|l| l.iter().any(|p| p.pid == parent_pid));
 
     let tree = collect_process_tree(pid);
     let mut strategy = if tree.len() > 1 {

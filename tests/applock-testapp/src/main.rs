@@ -111,8 +111,7 @@ fn run_multi_child(hb_pipe: &str) -> ExitCode {
     let mut last_ok = Instant::now();
     loop {
         if let Ok(client) = PipeClient::connect(hb_pipe, 1000) {
-            if client.write_frame(b"HB").is_ok()
-                && client.read_frame().is_ok_and(|r| r == b"HB_OK")
+            if client.write_frame(b"HB").is_ok() && client.read_frame().is_ok_and(|r| r == b"HB_OK")
             {
                 connected_once = true;
                 last_ok = Instant::now();

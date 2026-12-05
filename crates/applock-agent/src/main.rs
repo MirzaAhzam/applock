@@ -64,6 +64,7 @@ struct UnlockedTracker {
 }
 
 impl UnlockedTracker {
+    #[cfg(test)]
     fn mark_unlocked(&mut self, pid: u32, is_explorer: bool, hwnds: &[isize], keys: Vec<String>) {
         self.mark_unlocked_with_key(pid, 0, is_explorer, hwnds, keys);
     }
@@ -111,6 +112,7 @@ impl UnlockedTracker {
         }
     }
 
+    #[cfg(test)]
     fn is_unlocked(&mut self, pid: u32, hwnd: isize, is_explorer: bool) -> bool {
         self.is_unlocked_with_key(pid, 0, hwnd, is_explorer)
     }
@@ -209,9 +211,7 @@ enum AgentBgTask {
 static AGENT_BG: OnceLock<SyncSender<AgentBgTask>> = OnceLock::new();
 
 fn default_agent_diag_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
+    let base = env::var_os("LOCALAPPDATA").map_or_else(env::temp_dir, PathBuf::from);
     base.join("AppLock").join("logs").join("agent-diag.jsonl")
 }
 
@@ -670,6 +670,56 @@ fn spawn_service_event_listener(
         });
 }
 
+fn register_prewindow_overlay(
+    active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
+    pid: u32,
+    key: isize,
+    exe_name: &str,
+    pipe_name: &str,
+) -> bool {
+    let hidden_hwnds = hide_process_windows(pid);
+    let normalized_app_id = exe_name.to_ascii_lowercase();
+    let Ok(mut guard) = active_overlays.lock() else {
+        if !is_protected_shell_pid(pid) {
+            let _ = terminate_process(pid);
+        }
+        return false;
+    };
+    if let Some(existing) = guard.values_mut().find(|o| {
+        o.pid == pid
+            || o.extra_pids.contains(&pid)
+            || (!o.is_explorer && o.app_id == normalized_app_id)
+    }) {
+        if existing.pid != pid && !existing.extra_pids.contains(&pid) {
+            existing.extra_pids.push(pid);
+        }
+        for h in hidden_hwnds {
+            if !existing.hidden_hwnds.contains(&h) {
+                existing.hidden_hwnds.push(h);
+            }
+        }
+        return false;
+    }
+    guard.insert(
+        key,
+        ActiveOverlay {
+            pid,
+            app_id: normalized_app_id,
+            is_explorer: false,
+            pipe_name: pipe_name.to_string(),
+            last_rect: WindowRect {
+                x: 0,
+                y: 0,
+                width: 420,
+                height: 300,
+            },
+            hidden_hwnds,
+            extra_pids: Vec::new(),
+        },
+    );
+    true
+}
+
 fn launch_prewindow_lock_prompt(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
@@ -713,49 +763,10 @@ fn launch_prewindow_lock_prompt(
         0,
     );
 
-    let hidden_hwnds = hide_process_windows(pid);
     let key = -isize::try_from(pid).unwrap_or(1);
     let pipe_name = make_overlay_pipe_name(pid);
-    let normalized_app_id = exe_name.to_ascii_lowercase();
-    {
-        let Ok(mut guard) = active_overlays.lock() else {
-            if !is_protected_shell_pid(pid) {
-                let _ = terminate_process(pid);
-            }
-            return;
-        };
-        if let Some(existing) = guard.values_mut().find(|o| {
-            o.pid == pid
-                || o.extra_pids.contains(&pid)
-                || (!o.is_explorer && o.app_id == normalized_app_id)
-        }) {
-            if existing.pid != pid && !existing.extra_pids.contains(&pid) {
-                existing.extra_pids.push(pid);
-            }
-            for h in hidden_hwnds {
-                if !existing.hidden_hwnds.contains(&h) {
-                    existing.hidden_hwnds.push(h);
-                }
-            }
-            return;
-        }
-        guard.insert(
-            key,
-            ActiveOverlay {
-                pid,
-                app_id: normalized_app_id,
-                is_explorer: false,
-                pipe_name: pipe_name.clone(),
-                last_rect: WindowRect {
-                    x: 0,
-                    y: 0,
-                    width: 420,
-                    height: 300,
-                },
-                hidden_hwnds,
-                extra_pids: Vec::new(),
-            },
-        );
+    if !register_prewindow_overlay(active_overlays, pid, key, exe_name, &pipe_name) {
+        return;
     }
 
     let overlays_clone = Arc::clone(active_overlays);
