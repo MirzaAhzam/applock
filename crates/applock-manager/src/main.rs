@@ -23,7 +23,7 @@ use applock_sys::vault_acl::{
     browse_any_file_dialog, browse_folder_dialog, is_onedrive_or_sync_path,
     register_explorer_context_menu,
 };
-use applock_sys::window::{find_own_window_hwnd, force_window_repaint};
+use applock_sys::window::{find_own_window_hwnd, force_window_repaint, install_opaque_window_guard};
 use applock_sys::winevent::OwnFocusRepaintHook;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
@@ -111,7 +111,6 @@ impl AppRowState {
 thread_local! {
     static DISCOVERED_APPS: RefCell<Vec<AppRowState>> = const { RefCell::new(Vec::new()) };
     static SEARCH_DEBOUNCE_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
-    static REPAINT_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
 }
 
 fn rgba_to_slint_image(rgba: Option<(u32, u32, Vec<u8>)>) -> Option<Image> {
@@ -293,23 +292,14 @@ fn trigger_full_repaint(w: &ManagerWindow) {
     if let Some(hwnd) = find_own_window_hwnd() {
         force_window_repaint(hwnd);
     }
-    let weak = w.as_weak();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::SingleShot,
-        std::time::Duration::from_millis(45),
-        move || {
-            if let Some(win) = weak.upgrade() {
-                win.set_repaint_flip(!win.get_repaint_flip());
-                win.window().request_redraw();
-                if let Some(hwnd) = find_own_window_hwnd() {
-                    force_window_repaint(hwnd);
-                }
-            }
-        },
-    );
-    REPAINT_TIMER.with(|cell| {
-        *cell.borrow_mut() = Some(timer);
+}
+
+fn schedule_async_full_repaint(weak: &slint::Weak<ManagerWindow>) {
+    let weak_cb = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = weak_cb.upgrade() {
+            trigger_full_repaint(&w);
+        }
     });
 }
 
@@ -762,6 +752,7 @@ fn wire_security_callbacks(
         let next = !theme_cell.get();
         theme_cell.set(next);
         w.global::<Tokens>().set_dark_mode(next);
+        trigger_full_repaint(&w);
     });
 }
 
@@ -1423,10 +1414,22 @@ fn main() -> ExitCode {
         }
     });
 
+    let _ = window.show();
+    let weak_guard = window.as_weak();
+    if let Some(hwnd) = find_own_window_hwnd() {
+        let _ = install_opaque_window_guard(hwnd, move || {
+            schedule_async_full_repaint(&weak_guard);
+        });
+    }
+
     let weak_focus = window.as_weak();
-    let _focus_repaint_hook = OwnFocusRepaintHook::install(move |_hwnd| {
+    let _focus_repaint_hook = OwnFocusRepaintHook::install(move |hwnd| {
         let weak_cb = weak_focus.clone();
         let _ = slint::invoke_from_event_loop(move || {
+            let _ = install_opaque_window_guard(hwnd, {
+                let w2 = weak_cb.clone();
+                move || schedule_async_full_repaint(&w2)
+            });
             if let Some(w) = weak_cb.upgrade() {
                 trigger_full_repaint(&w);
             }

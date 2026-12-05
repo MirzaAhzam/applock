@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
 };
 
-use crate::window::{force_window_repaint, get_window_bounds, is_window_cloaked, WindowBounds};
+use crate::window::{get_window_bounds, is_window_cloaked, WindowBounds};
 use crate::{process::query_image_path, WinError};
 
 /// Window lifecycle events observed by `applock-agent`.
@@ -143,7 +143,6 @@ unsafe extern "system" fn own_focus_win_event_proc(
         return;
     }
     let raw_hwnd = hwnd as isize;
-    force_window_repaint(raw_hwnd);
     OWN_FOCUS_HANDLER.with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             if let Some(cb) = guard.as_mut() {

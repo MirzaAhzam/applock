@@ -23,6 +23,7 @@
 - **Credential system:** `crates/applock-core/src/auth.rs` (Argon2id + `subtle` constant-time verify), `crates/applock-core/src/lockout.rs` (lockout), `crates/applock-core/src/config.rs` (DPAPI storage), verified solely in `crates/applock-service/src/main.rs`.
 
 ## Recent Work
+- Manager transparent glitch fix: removed synchronous `RDW_UPDATENOW`, stripped `WS_EX_LAYERED`, suppressed `WM_ERASEBKGND`, and added unconditional Slint opaque base + Win32 lifecycle repaint hook.
 - App-locking stability: JSON-lines diagnostics (`1 MiB x 3`), `AppCategory` strategies, `(pid, start_key)` instance state machine, critical-app refusal, 3-retry LockUI safety, `WM_CLOSE`+3s cancel, and real-process E2E harness.
 - Added remote-build (section 12) & lean mode (section 13) in `AGENTS.md` and created `docs/CODEMAP.md` ([PR #56](https://github.com/MirzaAhzam/applock/pull/56)).
 - `0.5.0` (#55): Release PR; separate visible lock-only folders and dedicated hidden tab (#54).

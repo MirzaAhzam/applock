@@ -2,6 +2,8 @@
 
 use std::mem::zeroed;
 use std::ptr;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::OnceLock;
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -10,20 +12,30 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, RedrawWindow, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
-    RDW_UPDATENOW,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, CW_USEDEFAULT,
-    GWL_EXSTYLE, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
+
+const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
+const WM_SYSCOLORCHANGE_MSG: u32 = 0x0015;
+const WM_THEMECHANGED_MSG: u32 = 0x031A;
+const SIZE_MINIMIZED_STATE: usize = 1;
+
+static OPAQUE_ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
+static OPAQUE_GUARDED_HWND: AtomicIsize = AtomicIsize::new(0);
+static OPAQUE_REPAINT_CB: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 use crate::to_wide_null;
 use crate::vault_acl::{get_root_window_hwnd, get_window_class_and_title};
@@ -331,23 +343,111 @@ pub fn is_file_explorer_window(hwnd: isize) -> bool {
     class_name == "CabinetWClass" || class_name == "ExploreWClass"
 }
 
-/// Forces an immediate Win32 invalidation and repaint for `hwnd` (prevents blank/transparent
-/// software-rendered surfaces after focus, modal, or tab changes).
+/// Invalidates the client region of `hwnd` without triggering a premature synchronous `WM_PAINT`
+/// before `winit`/`softbuffer` renders its next frame.
 pub fn force_window_repaint(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
     let raw_hwnd = hwnd as HWND;
-    // SAFETY: `raw_hwnd` is non-zero; null rect invalidates the entire client region.
+    // SAFETY: `raw_hwnd` is non-zero; null rect invalidates the entire client area without erase.
     unsafe {
         let _ = InvalidateRect(raw_hwnd, ptr::null(), 0);
-        let _ = RedrawWindow(
-            raw_hwnd,
-            ptr::null(),
-            ptr::null_mut(),
-            RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_FRAME,
-        );
     }
+}
+
+/// Ensures `hwnd` is strictly opaque (`WS_EX_LAYERED` and `WS_EX_TRANSPARENT` cleared).
+pub fn ensure_opaque_window(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: `raw_hwnd` is validated with `IsWindow`; clears layered/transparent extended flags.
+    unsafe {
+        if IsWindow(raw_hwnd) == 0 {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
+        let disallowed = isize::try_from(WS_EX_LAYERED | WS_EX_TRANSPARENT).unwrap_or(0x0008_0020);
+        let cleaned = ex_style & !disallowed;
+        if cleaned != ex_style {
+            SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, cleaned);
+            let _ = SetWindowPos(
+                raw_hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        true
+    }
+}
+
+unsafe extern "system" fn opaque_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    let notify = match msg {
+        WM_ACTIVATE => (wparam & 0xFFFF) != 0,
+        WM_SIZE => wparam != SIZE_MINIMIZED_STATE,
+        WM_SETFOCUS | WM_DISPLAYCHANGE_MSG | WM_SYSCOLORCHANGE_MSG | WM_THEMECHANGED_MSG => true,
+        _ => false,
+    };
+    if notify {
+        if let Some(cb) = OPAQUE_REPAINT_CB.get() {
+            cb();
+        }
+    }
+    let orig = OPAQUE_ORIG_PROC.load(Ordering::Acquire);
+    if msg == WM_DESTROY && OPAQUE_GUARDED_HWND.load(Ordering::Acquire) == hwnd as isize {
+        if orig != 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig);
+        }
+        OPAQUE_ORIG_PROC.store(0, Ordering::Release);
+        OPAQUE_GUARDED_HWND.store(0, Ordering::Release);
+    }
+    if orig != 0 {
+        // SAFETY: `orig` was returned by `SetWindowLongPtrW(GWLP_WNDPROC)` for this `hwnd`.
+        let prev_proc: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig);
+        CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Strips transparent/layered styles from `hwnd` and installs a Win32 subclass that swallows
+/// `WM_ERASEBKGND` and invokes `on_repaint` on restore, resize, focus, display, and theme changes.
+pub fn install_opaque_window_guard<F>(hwnd: isize, on_repaint: F) -> bool
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    if !ensure_opaque_window(hwnd) {
+        return false;
+    }
+    let _ = OPAQUE_REPAINT_CB.set(Box::new(on_repaint));
+    if OPAQUE_GUARDED_HWND.load(Ordering::Acquire) == hwnd {
+        return true;
+    }
+    let raw_hwnd = hwnd as HWND;
+    let proc_bytes = (opaque_subclass_proc as usize).to_ne_bytes();
+    let new_proc = isize::from_ne_bytes(proc_bytes);
+    // SAFETY: `raw_hwnd` passed `IsWindow`; `opaque_subclass_proc` delegates unknown messages via
+    // `CallWindowProcW` and restores the previous `WNDPROC` on `WM_DESTROY`.
+    let orig = unsafe { SetWindowLongPtrW(raw_hwnd, GWLP_WNDPROC, new_proc) };
+    if orig == 0 {
+        return false;
+    }
+    OPAQUE_ORIG_PROC.store(orig, Ordering::Release);
+    OPAQUE_GUARDED_HWND.store(hwnd, Ordering::Release);
+    true
 }
 
 /// Restores `hwnd` and brings it to the foreground.
@@ -597,6 +697,32 @@ mod tests {
     fn basic_test_window_opens_and_closes_gracefully() {
         let ok = run_basic_test_window("AppLock Unit Test Window", |hwnd| {
             assert_ne!(hwnd, 0);
+            close_app_window_hwnd(hwnd);
+        });
+        assert!(ok);
+    }
+
+    #[test]
+    fn ensure_opaque_window_strips_layered_and_transparent_styles() {
+        let ok = run_basic_test_window("AppLock Opaque Test Window", |hwnd| {
+            // SAFETY: Valid `hwnd` created on this thread inside `run_basic_test_window`.
+            unsafe {
+                let raw = hwnd as HWND;
+                let cur = GetWindowLongPtrW(raw, GWL_EXSTYLE);
+                let layered = isize::try_from(WS_EX_LAYERED).unwrap_or(0x0008_0000);
+                let _ = SetWindowLongPtrW(raw, GWL_EXSTYLE, cur | layered);
+                assert_ne!(GetWindowLongPtrW(raw, GWL_EXSTYLE) & layered, 0);
+                assert!(ensure_opaque_window(hwnd));
+                assert_eq!(GetWindowLongPtrW(raw, GWL_EXSTYLE) & layered, 0);
+                assert!(install_opaque_window_guard(hwnd, || {}));
+                let erased = windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    raw,
+                    WM_ERASEBKGND,
+                    0,
+                    0,
+                );
+                assert_eq!(erased, 1);
+            }
             close_app_window_hwnd(hwnd);
         });
         assert!(ok);
