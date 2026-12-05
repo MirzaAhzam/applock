@@ -26,9 +26,17 @@ export struct FolderEntry {
     name: string,
     is-dir: bool,
     locked: bool,
+    relock-code: int,
+    relock-label: string,
+    error-text: string,
 }
 
-component VaultPane inherits VerticalLayout {
+export struct RelockOption {
+    code: int,
+    label: string,
+}
+
+component VaultPane inherits Rectangle {
     in property <string> heading;
     in property <string> note-text;
     in property <string> pin-prompt;
@@ -46,6 +54,18 @@ component VaultPane inherits VerticalLayout {
     in property <string> action-active-label;
     in property <string> action-inactive-label;
     in property <string> remove-label;
+    in property <string> relock-caption;
+    in property <string> relock-win-close-label;
+    in property <string> relock-1m-label;
+    in property <string> relock-5m-label;
+    in property <string> relock-15m-label;
+    in property <string> relock-30m-label;
+    in property <string> relock-60m-label;
+    in property <string> relock-never-label;
+
+    private property <string> picker-path: "";
+    private property <bool> picker-is-dir: true;
+    private property <int> picker-code: 5;
 
     callback add-dir-clicked();
     callback add-file-clicked();
@@ -53,9 +73,17 @@ component VaultPane inherits VerticalLayout {
     callback bulk-unlock-clicked(string);
     callback toggle-row(string, bool, string);
     callback remove-row(string, string);
+    callback set-relock-policy(string, int);
 
-    padding: Tokens.space-lg;
-    spacing: Tokens.space-md;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        padding: Tokens.space-lg;
+        spacing: Tokens.space-md;
 
     Text {
         text: root.heading;
@@ -301,12 +329,12 @@ component VaultPane inherits VerticalLayout {
         min-height: 120px;
 
         for f in root.rows: Rectangle {
-            height: 60px;
+            height: f.error-text != "" ? 76px : 60px;
             background: transparent;
 
             Rectangle {
                 width: parent.width;
-                height: 56px;
+                height: f.error-text != "" ? 72px : 56px;
                 y: 2px;
                 background: Tokens.surface;
                 border-color: Tokens.border;
@@ -356,6 +384,70 @@ component VaultPane inherits VerticalLayout {
                             font-size: Tokens.font-caption;
                             horizontal-alignment: Tokens.rtl ? right : left;
                             overflow: elide;
+                        }
+
+                        if f.error-text != "": Text {
+                            text: f.error-text;
+                            color: Tokens.danger;
+                            font-size: Tokens.font-caption;
+                            horizontal-alignment: Tokens.rtl ? right : left;
+                            overflow: elide;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 136px;
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        background: Tokens.bg;
+                        border-radius: Tokens.radius-control;
+                        border-width: relock-focus.has-focus ? Tokens.focus-ring : 1px;
+                        border-color: relock-focus.has-focus ? Tokens.accent : Tokens.border;
+                        accessible-role: button;
+                        accessible-label: root.relock-caption + ": " + f.relock-label;
+
+                        relock-focus := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " ") {
+                                    root.picker-path = f.path;
+                                    root.picker-is-dir = f.is-dir;
+                                    root.picker-code = f.relock-code;
+                                    accept
+                                }
+                                reject
+                            }
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.picker-path = f.path;
+                                root.picker-is-dir = f.is-dir;
+                                root.picker-code = f.relock-code;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: Tokens.space-sm;
+                            padding-right: Tokens.space-sm;
+                            spacing: Tokens.space-xs;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: f.relock-label;
+                                color: Tokens.text;
+                                font-size: Tokens.font-caption;
+                                horizontal-alignment: Tokens.rtl ? right : left;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: "v";
+                                color: Tokens.text-muted;
+                                font-size: Tokens.font-caption;
+                                vertical-alignment: center;
+                            }
                         }
                     }
 
@@ -438,6 +530,154 @@ component VaultPane inherits VerticalLayout {
             }
         }
     }
+    }
+
+    if root.picker-path != "": Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        TouchArea {
+            clicked => {
+                root.picker-path = "";
+            }
+        }
+
+        FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.picker-path = "";
+                    accept
+                }
+                reject
+            }
+        }
+
+        Rectangle {
+            width: 248px;
+            height: picker-col.preferred-height + Tokens.space-md * 2;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Tokens.surface;
+            border-color: Tokens.border;
+            border-width: 1px;
+            border-radius: Tokens.radius-dialog;
+
+            TouchArea { }
+
+            picker-col := VerticalLayout {
+                x: Tokens.space-md;
+                y: Tokens.space-md;
+                width: parent.width - Tokens.space-md * 2;
+                spacing: Tokens.space-xs;
+
+                HorizontalLayout {
+                    spacing: Tokens.space-sm;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.relock-caption;
+                        color: Tokens.text;
+                        font-size: Tokens.font-body;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                    }
+
+                    Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        background: Tokens.bg;
+                        border-radius: Tokens.radius-control;
+                        border-width: picker-close-focus.has-focus ? Tokens.focus-ring : 1px;
+                        border-color: picker-close-focus.has-focus ? Tokens.accent : Tokens.border;
+                        accessible-role: button;
+                        accessible-label: "Close";
+
+                        picker-close-focus := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " " || event.text == Key.Escape) {
+                                    root.picker-path = "";
+                                    accept
+                                }
+                                reject
+                            }
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.picker-path = "";
+                            }
+                        }
+
+                        Text {
+                            text: "x";
+                            color: Tokens.text;
+                            font-size: Tokens.font-caption;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                for opt in [
+                    { code: 0, label: root.relock-win-close-label },
+                    { code: 1, label: root.relock-1m-label },
+                    { code: 5, label: root.relock-5m-label },
+                    { code: 15, label: root.relock-15m-label },
+                    { code: 30, label: root.relock-30m-label },
+                    { code: 60, label: root.relock-60m-label },
+                    { code: 65535, label: root.relock-never-label },
+                ]: Rectangle {
+                    visible: opt.code != 0 || root.picker-is-dir;
+                    height: (opt.code != 0 || root.picker-is-dir) ? 34px : 0px;
+                    background: root.picker-code == opt.code ? Tokens.accent : (opt-touch.pressed ? Tokens.border : Tokens.bg);
+                    border-radius: Tokens.radius-control;
+                    border-width: opt-focus.has-focus ? Tokens.focus-ring : 1px;
+                    border-color: opt-focus.has-focus ? Tokens.text : (root.picker-code == opt.code ? Tokens.accent : Tokens.border);
+                    accessible-role: button;
+                    accessible-label: opt.label;
+
+                    opt-focus := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == Key.Return || event.text == " ") {
+                                root.set-relock-policy(root.picker-path, opt.code);
+                                root.picker-path = "";
+                                accept
+                            }
+                            if (event.text == Key.Escape) {
+                                root.picker-path = "";
+                                accept
+                            }
+                            reject
+                        }
+                    }
+
+                    opt-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.set-relock-policy(root.picker-path, opt.code);
+                            root.picker-path = "";
+                        }
+                    }
+
+                    Text {
+                        x: Tokens.space-sm;
+                        width: parent.width - Tokens.space-sm * 2;
+                        height: 100%;
+                        text: opt.label;
+                        color: root.picker-code == opt.code ? Tokens.on-accent : Tokens.text;
+                        font-size: Tokens.font-body;
+                        font-weight: root.picker-code == opt.code ? 600 : 400;
+                        vertical-alignment: center;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                    }
+                }
+            }
+        }
+    }
 }
 
 export component ManagerWindow inherits Window {
@@ -508,9 +748,19 @@ export component ManagerWindow inherits Window {
     in property <string> limits-safemode: "";
     in property <string> limits-disk: "";
 
+    // Folders & Hidden shared relock dropdown labels
+    in property <string> relock-caption: "Auto-relock";
+    in property <string> relock-win-close-label: "When window closes";
+    in property <string> relock-1m-label: "1 minute";
+    in property <string> relock-5m-label: "5 minutes";
+    in property <string> relock-15m-label: "15 minutes";
+    in property <string> relock-30m-label: "30 minutes";
+    in property <string> relock-60m-label: "60 minutes";
+    in property <string> relock-never-label: "Never (manual)";
+
     // Folders tab
     in property <[FolderEntry]> folder-rows: [];
-    in property <string> folders-note: "Quick Lock blocks normal access while keeping items visible in place. It does not encrypt them, and a Windows Administrator can bypass it.";
+    in property <string> folders-note: "Quick Lock blocks normal access while keeping items visible in place. Already-open files keep working until closed because Windows checks permissions on open. It does not encrypt them, and a Windows Administrator can bypass it.";
     in property <string> add-folder-label: "Add folder";
     in property <string> add-file-label: "Add file";
     in property <string> empty-folders-label: "No folders or files locked yet.";
@@ -563,12 +813,14 @@ export component ManagerWindow inherits Window {
     callback add-file-clicked();
     callback toggle-folder-lock(string, bool, string);
     callback remove-folder-clicked(string, string);
+    callback set-folder-relock-policy(string, int);
     callback unlock-all-folders-clicked(string);
     callback repair-folders-clicked(string);
     callback hide-folder-clicked();
     callback hide-file-clicked();
     callback toggle-hidden-item(string, bool, string);
     callback remove-hidden-clicked(string, string);
+    callback set-hidden-relock-policy(string, int);
     callback unhide-all-clicked(string);
     callback repair-hidden-clicked(string);
     callback tab-changed();
@@ -1635,12 +1887,21 @@ export component ManagerWindow inherits Window {
                 action-active-label: root.unlock-label;
                 action-inactive-label: root.lock-action-label;
                 remove-label: root.remove-action-label;
+                relock-caption: root.relock-caption;
+                relock-win-close-label: root.relock-win-close-label;
+                relock-1m-label: root.relock-1m-label;
+                relock-5m-label: root.relock-5m-label;
+                relock-15m-label: root.relock-15m-label;
+                relock-30m-label: root.relock-30m-label;
+                relock-60m-label: root.relock-60m-label;
+                relock-never-label: root.relock-never-label;
                 add-dir-clicked => { root.add-folder-clicked(); }
                 add-file-clicked => { root.add-file-clicked(); }
                 repair-clicked(pin) => { root.repair-folders-clicked(pin); }
                 bulk-unlock-clicked(pin) => { root.unlock-all-folders-clicked(pin); }
                 toggle-row(path, locked, pin) => { root.toggle-folder-lock(path, locked, pin); }
                 remove-row(path, pin) => { root.remove-folder-clicked(path, pin); }
+                set-relock-policy(path, code) => { root.set-folder-relock-policy(path, code); }
             }
 
             // Tab 5: Hidden (hidden from PC location until unhidden here)
@@ -1663,12 +1924,21 @@ export component ManagerWindow inherits Window {
                 action-active-label: root.unhide-action-label;
                 action-inactive-label: root.hide-action-label;
                 remove-label: root.remove-action-label;
+                relock-caption: root.relock-caption;
+                relock-win-close-label: root.relock-win-close-label;
+                relock-1m-label: root.relock-1m-label;
+                relock-5m-label: root.relock-5m-label;
+                relock-15m-label: root.relock-15m-label;
+                relock-30m-label: root.relock-30m-label;
+                relock-60m-label: root.relock-60m-label;
+                relock-never-label: root.relock-never-label;
                 add-dir-clicked => { root.hide-folder-clicked(); }
                 add-file-clicked => { root.hide-file-clicked(); }
                 repair-clicked(pin) => { root.repair-hidden-clicked(pin); }
                 bulk-unlock-clicked(pin) => { root.unhide-all-clicked(pin); }
                 toggle-row(path, locked, pin) => { root.toggle-hidden-item(path, locked, pin); }
                 remove-row(path, pin) => { root.remove-hidden-clicked(path, pin); }
+                set-relock-policy(path, code) => { root.set-hidden-relock-policy(path, code); }
             }
         }
     }

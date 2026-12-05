@@ -297,6 +297,14 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_unhide_all_label(mgr_s.unhide_all.into());
     window.set_repair_hidden_label(mgr_s.repair_hidden.into());
     window.set_hidden_pin_prompt(mgr_s.hidden_pin_prompt.into());
+    window.set_relock_caption(mgr_s.relock_label.into());
+    window.set_relock_win_close_label(mgr_s.relock_win_close.into());
+    window.set_relock_1m_label(mgr_s.relock_1m.into());
+    window.set_relock_5m_label(mgr_s.relock_5m.into());
+    window.set_relock_15m_label(mgr_s.relock_15m.into());
+    window.set_relock_30m_label(mgr_s.relock_30m.into());
+    window.set_relock_60m_label(mgr_s.relock_60m.into());
+    window.set_relock_never_label(mgr_s.relock_never.into());
 }
 
 fn fetch_locked_apps() -> HashMap<String, u64> {
@@ -798,6 +806,7 @@ fn wire_security_callbacks(
         };
         lang_cell.set(next);
         apply_strings(&w, next);
+        refresh_folders_async(&weak, next);
     });
 
     let weak = window.as_weak();
@@ -868,22 +877,38 @@ fn wire_activity_callbacks(window: &ManagerWindow) {
     });
 }
 
-fn to_folder_entry(path: String, is_dir: bool, locked: bool) -> FolderEntry {
+fn to_folder_entry(
+    path: String,
+    is_dir: bool,
+    locked: bool,
+    relock_code: u16,
+    relock_error: &str,
+    mgr_s: &ManagerStrings,
+) -> FolderEntry {
     let name = Path::new(&path)
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(&path)
         .to_string();
+    let error_text = if relock_error.is_empty() {
+        String::new()
+    } else {
+        format_vault_error(mgr_s, relock_error, 0)
+    };
     FolderEntry {
         path: path.into(),
         name: name.into(),
         is_dir,
         locked,
+        relock_code: i32::from(relock_code),
+        relock_label: mgr_s.relock_label_for_code(relock_code).into(),
+        error_text: error_text.into(),
     }
 }
 
-fn fetch_vault_entries() -> (Vec<FolderEntry>, Vec<FolderEntry>) {
+fn fetch_vault_entries(lang: Language) -> (Vec<FolderEntry>, Vec<FolderEntry>) {
+    let mgr_s = ManagerStrings::load(lang);
     let mut nonce = [0_u8; 16];
     if fill_random(&mut nonce).is_err() {
         return (Vec::new(), Vec::new());
@@ -896,7 +921,14 @@ fn fetch_vault_entries() -> (Vec<FolderEntry>, Vec<FolderEntry>) {
             let mut folders = Vec::new();
             let mut hidden = Vec::new();
             for item in entries {
-                let row = to_folder_entry(item.path, item.is_dir, item.locked);
+                let row = to_folder_entry(
+                    item.path,
+                    item.is_dir,
+                    item.locked,
+                    item.relock_code,
+                    &item.relock_error,
+                    &mgr_s,
+                );
                 if item.hidden_mode {
                     hidden.push(row);
                 } else {
@@ -936,10 +968,10 @@ fn set_vault_feedback(
     }
 }
 
-fn refresh_folders_async(weak: &slint::Weak<ManagerWindow>) {
+fn refresh_folders_async(weak: &slint::Weak<ManagerWindow>, lang: Language) {
     let weak_bg = weak.clone();
     thread::spawn(move || {
-        let (folders, hidden) = fetch_vault_entries();
+        let (folders, hidden) = fetch_vault_entries(lang);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 apply_vault_rows(&w, folders, hidden);
@@ -1020,11 +1052,57 @@ fn lock_picked_path(
         } else {
             (false, mgr_s.err_io)
         };
-        let (folders, hidden) = fetch_vault_entries();
+        let (folders, hidden) = fetch_vault_entries(lang);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 apply_vault_rows(&w, folders, hidden);
                 set_vault_feedback(&w, hidden_mode, !ok, status, false);
+                trigger_full_repaint(&w);
+            }
+        });
+    });
+}
+
+fn set_vault_relock_policy_action(
+    weak: &slint::Weak<ManagerWindow>,
+    lang: Language,
+    path: String,
+    code: i32,
+    hidden_mode: bool,
+) {
+    let Ok(relock_code) = u16::try_from(code) else {
+        return;
+    };
+    let weak_bg = weak.clone();
+    thread::spawn(move || {
+        let mgr_s = ManagerStrings::load(lang);
+        let mut nonce = [0_u8; 16];
+        let status = if fill_random(&mut nonce).is_ok() {
+            match send_ipc(&Request::SetPathRelockPolicy {
+                nonce,
+                path,
+                relock_code,
+            }) {
+                Some(Response::Ack {
+                    nonce: r_nonce,
+                    ok: true,
+                }) if r_nonce == nonce => None,
+                Some(Response::Ack {
+                    nonce: r_nonce,
+                    ok: false,
+                }) if r_nonce == nonce => Some(mgr_s.err_io),
+                _ => Some(mgr_s.err_service_offline),
+            }
+        } else {
+            Some(mgr_s.err_io)
+        };
+        let (folders, hidden) = fetch_vault_entries(lang);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                apply_vault_rows(&w, folders, hidden);
+                if let Some(err) = status {
+                    set_vault_feedback(&w, hidden_mode, true, err, false);
+                }
                 trigger_full_repaint(&w);
             }
         });
@@ -1065,7 +1143,7 @@ fn prompt_folder_pin_via_lockui(
             .args([flag, &path, "--lang", lang_arg])
             .status()
             .is_ok_and(|s| s.success());
-        let (folders, hidden) = fetch_vault_entries();
+        let (folders, hidden) = fetch_vault_entries(lang);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 apply_vault_rows(&w, folders, hidden);
@@ -1137,7 +1215,7 @@ fn submit_folder_pin_action(
         } else {
             (false, lock_s.wrong_credential)
         };
-        let (folders, hidden) = fetch_vault_entries();
+        let (folders, hidden) = fetch_vault_entries(lang);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 apply_vault_rows(&w, folders, hidden);
@@ -1173,7 +1251,7 @@ fn unlock_all_folders_action(
                 .args([mode_flag, "--lang", lang_arg])
                 .status()
                 .is_ok_and(|s| s.success());
-            let (folders, hidden) = fetch_vault_entries();
+            let (folders, hidden) = fetch_vault_entries(lang);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = weak_bg.upgrade() {
                     apply_vault_rows(&w, folders, hidden);
@@ -1219,7 +1297,7 @@ fn unlock_all_folders_action(
         } else {
             (false, lock_s.wrong_credential)
         };
-        let (folders, hidden) = fetch_vault_entries();
+        let (folders, hidden) = fetch_vault_entries(lang);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 apply_vault_rows(&w, folders, hidden);
@@ -1232,7 +1310,8 @@ fn unlock_all_folders_action(
 
 fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Language>>) {
     let weak = window.as_weak();
-    window.on_refresh_folders(move || refresh_folders_async(&weak));
+    let lang_cell = Rc::clone(current_lang);
+    window.on_refresh_folders(move || refresh_folders_async(&weak, lang_cell.get()));
 
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
@@ -1268,6 +1347,12 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
     let lang_cell = Rc::clone(current_lang);
     window.on_remove_folder_clicked(move |path, pin| {
         submit_folder_pin_action(&weak, lang_cell.get(), &path, &pin, true, false);
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_set_folder_relock_policy(move |path, code| {
+        set_vault_relock_policy_action(&weak, lang_cell.get(), path.to_string(), code, false);
     });
 
     let weak = window.as_weak();
@@ -1320,6 +1405,12 @@ fn wire_hidden_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Language
     let lang_cell = Rc::clone(current_lang);
     window.on_remove_hidden_clicked(move |path, pin| {
         submit_folder_pin_action(&weak, lang_cell.get(), &path, &pin, true, true);
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_set_hidden_relock_policy(move |path, code| {
+        set_vault_relock_policy_action(&weak, lang_cell.get(), path.to_string(), code, true);
     });
 
     let weak = window.as_weak();
@@ -1401,7 +1492,7 @@ fn repair_folders_action(
         } else {
             (false, mgr_s.err_io)
         };
-        let (folders, hidden) = fetch_vault_entries();
+        let (folders, hidden) = fetch_vault_entries(lang);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 apply_vault_rows(&w, folders, hidden);
@@ -1606,6 +1697,38 @@ mod tests {
                 let with_code = format_vault_error(&mgr_s, tag, 5);
                 assert!(with_code.contains("0x00000005"));
             }
+        }
+    }
+
+    #[test]
+    fn to_folder_entry_formats_relock_labels_in_en_and_ur() {
+        for (lang, expect_default) in [(Language::En, "5 minutes"), (Language::Ur, "5 منٹ")] {
+            let mgr_s = ManagerStrings::load(lang);
+            let row = to_folder_entry(r"D:\Vault\Notes".to_string(), true, true, 5, "", &mgr_s);
+            assert_eq!(row.relock_code, 5);
+            assert_eq!(row.relock_label.as_str(), expect_default);
+            assert!(row.error_text.is_empty());
+            let wc = to_folder_entry(
+                r"D:\Vault\Notes".to_string(),
+                true,
+                false,
+                0,
+                "not_found",
+                &mgr_s,
+            );
+            assert_eq!(wc.relock_code, 0);
+            assert_eq!(wc.relock_label.as_str(), mgr_s.relock_win_close);
+            assert!(!wc.error_text.is_empty());
+            let never = to_folder_entry(
+                r"D:\Vault\clip.mp4".to_string(),
+                false,
+                true,
+                u16::MAX,
+                "",
+                &mgr_s,
+            );
+            assert_eq!(never.relock_code, i32::from(u16::MAX));
+            assert_eq!(never.relock_label.as_str(), mgr_s.relock_never);
         }
     }
 }

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -15,7 +16,7 @@ use applock_core::diagnostics::{now_unix_ms, DiagnosticLog, DiagnosticRecord};
 use applock_core::rules::{
     classify_app, is_critical_system_app, uwp_package_prefix_from_path, AppCategory,
 };
-use applock_ipc::{OverlayUpdate, Request, Response, WindowRect, WindowVisibility};
+use applock_ipc::{OverlayUpdate, Request, Response, VaultPathInfo, WindowRect, WindowVisibility};
 use applock_sys::crypto::fill_random;
 use applock_sys::notifications::NotificationPrivacyGuard;
 use applock_sys::pipe::{PipeClient, EVENT_PIPE_NAME, PIPE_NAME};
@@ -25,13 +26,15 @@ use applock_sys::process::{
     resume_process, show_process_windows, show_user_notice, terminate_process,
     try_acquire_singleton,
 };
+use applock_sys::timer::{wait_event_or_timer, SyncEvent, WaitOutcome, WaitableTimer};
 use applock_sys::vault_acl::{
     close_window_hwnd, get_root_window_hwnd, get_window_class_and_title,
     register_explorer_context_menu,
 };
 use applock_sys::window::{
-    close_app_window_hwnd, get_window_bounds, hide_window, is_file_explorer_window,
-    is_window_alive_and_visible, show_and_focus_window, WindowBounds,
+    close_app_window_hwnd, enumerate_explorer_windows, get_window_bounds, hide_window,
+    is_file_explorer_window, is_window_alive_and_visible, show_and_focus_window,
+    ExplorerWindowSnapshot, WindowBounds,
 };
 use applock_sys::winevent::{run_window_watcher, WindowEventKind};
 
@@ -478,6 +481,281 @@ fn query_locked_paths() -> Vec<(String, bool, bool)> {
     }
 }
 
+const EXPLORER_WINDOW_CLOSE_DELAY: Duration = Duration::from_secs(3);
+
+fn query_vault_paths() -> Vec<VaultPathInfo> {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return Vec::new();
+    }
+    let Ok(bytes) = (Request::ListVaultPaths { nonce }).encode() else {
+        return Vec::new();
+    };
+    let Ok(client) = PipeClient::connect(PIPE_NAME, 300) else {
+        return Vec::new();
+    };
+    if client.write_frame(&bytes).is_err() {
+        return Vec::new();
+    }
+    let Ok(resp_bytes) = client.read_frame() else {
+        return Vec::new();
+    };
+    match Response::decode(&resp_bytes) {
+        Ok(Response::VaultPaths {
+            nonce: r_nonce,
+            entries,
+        }) if r_nonce == nonce => entries,
+        _ => Vec::new(),
+    }
+}
+
+fn send_service_relock_path(path: &str) -> bool {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return false;
+    }
+    let Ok(frame) = (Request::RelockPathNow {
+        nonce,
+        path: path.to_string(),
+    })
+    .encode() else {
+        return false;
+    };
+    let Ok(client) = PipeClient::connect(PIPE_NAME, 500) else {
+        return false;
+    };
+    if client.write_frame(&frame).is_err() {
+        return false;
+    }
+    let Ok(resp_bytes) = client.read_frame() else {
+        return false;
+    };
+    matches!(
+        Response::decode(&resp_bytes),
+        Ok(Response::Ack {
+            nonce: r_nonce,
+            ok: true,
+        }) if r_nonce == nonce
+    )
+}
+
+fn normalize_cmp_path(raw: &str) -> String {
+    let trimmed = raw.trim().replace('/', "\\");
+    let low = trimmed.to_ascii_lowercase();
+    if low.len() == 3 && low.as_bytes().get(1) == Some(&b':') && low.ends_with('\\') {
+        return low;
+    }
+    low.trim_end_matches('\\').to_string()
+}
+
+fn path_is_same_or_subpath(candidate: &str, vault_dir: &str) -> bool {
+    let cand = normalize_cmp_path(candidate);
+    let dir = normalize_cmp_path(vault_dir);
+    if cand.is_empty() || dir.is_empty() {
+        return false;
+    }
+    if cand == dir {
+        return true;
+    }
+    if dir.ends_with('\\') {
+        return cand.starts_with(&dir);
+    }
+    cand.starts_with(&format!("{dir}\\"))
+}
+
+fn strip_explorer_title_suffix(title: &str) -> &str {
+    let trimmed = title.trim();
+    for suffix in [" - File Explorer", " - Windows Explorer"] {
+        if trimmed.len() > suffix.len() {
+            let split_at = trimmed.len().saturating_sub(suffix.len());
+            if trimmed
+                .get(split_at..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+            {
+                if let Some(head) = trimmed.get(..split_at) {
+                    return head.trim();
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+fn explorer_snapshot_matches_dir(snap: &ExplorerWindowSnapshot, vault_dir: &str) -> bool {
+    if !snap.address_paths.is_empty() {
+        return snap
+            .address_paths
+            .iter()
+            .any(|p| path_is_same_or_subpath(p, vault_dir));
+    }
+    let clean_title = strip_explorer_title_suffix(&snap.title);
+    if clean_title.is_empty() {
+        return false;
+    }
+    if path_is_same_or_subpath(clean_title, vault_dir) {
+        return true;
+    }
+    Path::new(vault_dir)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(clean_title))
+}
+
+#[derive(Default)]
+struct ExplorerFolderTracker {
+    seen_open_folders: HashMap<String, String>,
+    pending_relocks: HashMap<String, (String, Instant)>,
+}
+
+impl ExplorerFolderTracker {
+    fn reconcile(
+        &mut self,
+        open_windows: &[ExplorerWindowSnapshot],
+        vault_paths: &[VaultPathInfo],
+        now: Instant,
+    ) -> Option<Duration> {
+        let mut watchable: HashMap<String, String> = HashMap::new();
+        for item in vault_paths {
+            if item.is_dir && !item.locked && item.relock_code == 0 {
+                watchable.insert(normalize_cmp_path(&item.path), item.path.clone());
+            }
+        }
+        self.seen_open_folders
+            .retain(|k, _| watchable.contains_key(k));
+        self.pending_relocks
+            .retain(|k, _| watchable.contains_key(k));
+
+        let mut currently_open: HashSet<String> = HashSet::new();
+        for (key, canonical) in &watchable {
+            if open_windows
+                .iter()
+                .any(|snap| explorer_snapshot_matches_dir(snap, canonical))
+            {
+                currently_open.insert(key.clone());
+                self.seen_open_folders
+                    .insert(key.clone(), canonical.clone());
+                self.pending_relocks.remove(key);
+            }
+        }
+
+        for (key, canonical) in &self.seen_open_folders {
+            if !currently_open.contains(key) && !self.pending_relocks.contains_key(key) {
+                self.pending_relocks.insert(
+                    key.clone(),
+                    (canonical.clone(), now + EXPLORER_WINDOW_CLOSE_DELAY),
+                );
+            }
+        }
+
+        self.next_delay(now)
+    }
+
+    fn pop_due(&mut self, now: Instant) -> (Vec<String>, Option<Duration>) {
+        let mut due = Vec::new();
+        let mut due_keys = Vec::new();
+        for (k, (path, deadline)) in &self.pending_relocks {
+            if *deadline <= now {
+                due.push(path.clone());
+                due_keys.push(k.clone());
+            }
+        }
+        for k in due_keys {
+            self.pending_relocks.remove(&k);
+            self.seen_open_folders.remove(&k);
+        }
+        (due, self.next_delay(now))
+    }
+
+    fn next_delay(&self, now: Instant) -> Option<Duration> {
+        self.pending_relocks
+            .values()
+            .map(|(_, d)| d.saturating_duration_since(now))
+            .min()
+    }
+}
+
+struct ExplorerRelockHub {
+    wake: SyncEvent,
+    refresh_requested: AtomicBool,
+}
+
+static EXPLORER_RELOCK_HUB: OnceLock<ExplorerRelockHub> = OnceLock::new();
+
+fn trigger_explorer_reconcile() {
+    if let Some(hub) = EXPLORER_RELOCK_HUB.get() {
+        hub.refresh_requested.store(true, Ordering::Release);
+        hub.wake.signal();
+    }
+}
+
+fn spawn_explorer_relock_worker() {
+    let Ok(wake) = SyncEvent::new() else {
+        return;
+    };
+    if EXPLORER_RELOCK_HUB
+        .set(ExplorerRelockHub {
+            wake,
+            refresh_requested: AtomicBool::new(false),
+        })
+        .is_err()
+    {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("applock-explorer-relock".to_string())
+        .spawn(move || {
+            let Some(hub) = EXPLORER_RELOCK_HUB.get() else {
+                return;
+            };
+            let Ok(timer) = WaitableTimer::new() else {
+                return;
+            };
+            let mut tracker = ExplorerFolderTracker::default();
+            loop {
+                if hub.refresh_requested.swap(false, Ordering::AcqRel) {
+                    let windows = enumerate_explorer_windows();
+                    let vault = query_vault_paths();
+                    let _ = tracker.reconcile(&windows, &vault, Instant::now());
+                }
+                let (due_paths, next_delay) = tracker.pop_due(Instant::now());
+                if !due_paths.is_empty() {
+                    let live_windows = enumerate_explorer_windows();
+                    for path in due_paths {
+                        let still_open = live_windows
+                            .iter()
+                            .any(|snap| explorer_snapshot_matches_dir(snap, &path));
+                        if !still_open {
+                            let ok = send_service_relock_path(&path);
+                            emit_agent_diag(
+                                "explorer_window_close_relock",
+                                0,
+                                "explorer.exe",
+                                None,
+                                "vault_window_close",
+                                if ok { "relocked" } else { "skipped_or_failed" },
+                                0,
+                            );
+                        }
+                    }
+                    let vault = query_vault_paths();
+                    let _ = tracker.reconcile(&live_windows, &vault, Instant::now());
+                }
+                let final_delay = next_delay.or_else(|| tracker.next_delay(Instant::now()));
+                if let Some(delay) = final_delay {
+                    let _ = timer.set_once(delay.max(Duration::from_millis(1)));
+                    if let WaitOutcome::Failed(_) = wait_event_or_timer(&hub.wake, &timer) {
+                        break;
+                    }
+                } else {
+                    timer.cancel();
+                    if !hub.wake.wait_forever() {
+                        break;
+                    }
+                }
+            }
+        });
+}
+
 fn maybe_intercept_locked_folder_dialog(hwnd: isize) {
     static COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     let root_hwnd = get_root_window_hwnd(hwnd);
@@ -557,6 +835,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     init_agent_background_worker();
+    spawn_explorer_relock_worker();
     register_explorer_context_menu(&resolve_lockui_path());
 
     let active_overlays: Arc<Mutex<HashMap<isize, ActiveOverlay>>> =
@@ -976,6 +1255,50 @@ fn handle_session_lock(
     );
 }
 
+fn handle_destroyed_window_event(
+    active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
+    unlocked_tracker: &Arc<Mutex<UnlockedTracker>>,
+    hwnd_to_pid: &WindowOwnerMap,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
+    ev: &applock_sys::winevent::WindowEvent,
+) {
+    let maybe_pipe = active_overlays.lock().ok().and_then(|map| {
+        map.get(&ev.hwnd)
+            .map(|e| (e.pipe_name.clone(), e.last_rect))
+    });
+    if let Some((pipe_name, rect)) = maybe_pipe {
+        send_overlay_update(&pipe_name, rect, WindowVisibility::Hidden);
+    }
+    let resolved_exe = if ev.image_path.is_empty() {
+        hwnd_to_pid
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&ev.hwnd).map(|r| r.exe_name.clone()))
+            .unwrap_or_default()
+    } else {
+        Path::new(&ev.image_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let exe_for_relock = if resolved_exe.is_empty() {
+        "<unknown>"
+    } else {
+        resolved_exe.as_str()
+    };
+    relock_on_hide_event(
+        unlocked_tracker,
+        hwnd_to_pid,
+        notif_guard,
+        ev,
+        exe_for_relock,
+    );
+    if resolved_exe.is_empty() || resolved_exe.eq_ignore_ascii_case("explorer.exe") {
+        trigger_explorer_reconcile();
+    }
+}
+
 fn handle_window_event(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
@@ -994,6 +1317,17 @@ fn handle_window_event(
     }
     if ev.kind == WindowEventKind::SessionLock {
         handle_session_lock(unlocked_tracker, notif_guard);
+        trigger_explorer_reconcile();
+        return;
+    }
+    if ev.kind == WindowEventKind::Destroyed {
+        handle_destroyed_window_event(
+            active_overlays,
+            unlocked_tracker,
+            hwnd_to_pid,
+            notif_guard,
+            ev,
+        );
         return;
     }
     if ev.pid == 0 || ev.pid == self_pid {
@@ -1006,6 +1340,9 @@ fn handle_window_event(
 
     match ev.kind {
         WindowEventKind::LocationChanged => {
+            if exe_name.eq_ignore_ascii_case("explorer.exe") {
+                trigger_explorer_reconcile();
+            }
             let maybe_update = active_overlays.lock().ok().and_then(|mut map| {
                 let entry = map.get_mut(&ev.hwnd)?;
                 let bounds = ev.bounds.or_else(|| get_window_bounds(ev.hwnd))?;
@@ -1021,6 +1358,9 @@ fn handle_window_event(
             }
         }
         WindowEventKind::Minimized | WindowEventKind::Hidden => {
+            if ev.kind == WindowEventKind::Hidden && exe_name.eq_ignore_ascii_case("explorer.exe") {
+                trigger_explorer_reconcile();
+            }
             let vis = if ev.kind == WindowEventKind::Minimized {
                 WindowVisibility::Minimized
             } else {
@@ -1036,6 +1376,9 @@ fn handle_window_event(
             relock_on_hide_event(unlocked_tracker, hwnd_to_pid, notif_guard, ev, exe_name);
         }
         WindowEventKind::Foreground | WindowEventKind::Shown => {
+            if exe_name.eq_ignore_ascii_case("explorer.exe") {
+                trigger_explorer_reconcile();
+            }
             if !should_skip_event(exe_name, ev.hwnd) {
                 if let Ok(mut map) = hwnd_to_pid.lock() {
                     map.insert(
@@ -1057,7 +1400,9 @@ fn handle_window_event(
                 exe_name,
             );
         }
-        WindowEventKind::SessionLock | WindowEventKind::EmergencyExit => {}
+        WindowEventKind::Destroyed
+        | WindowEventKind::SessionLock
+        | WindowEventKind::EmergencyExit => {}
     }
 }
 
@@ -1791,5 +2136,94 @@ mod tests {
         assert_eq!(match_locked_dir_by_title(&entries, "UnlockedDir"), None);
         assert_eq!(match_locked_dir_by_title(&entries, "secret.txt"), None);
         assert_eq!(match_locked_dir_by_title(&entries, ""), None);
+    }
+
+    #[test]
+    fn path_is_same_or_subpath_handles_nested_and_rejects_siblings() {
+        assert!(path_is_same_or_subpath(
+            r"D:\Private\Tax\",
+            r"d:\private\tax"
+        ));
+        assert!(path_is_same_or_subpath(
+            r"D:\Private\Tax\2025\Q1",
+            r"D:\Private\Tax"
+        ));
+        assert!(!path_is_same_or_subpath(
+            r"D:\Private\Tax2",
+            r"D:\Private\Tax"
+        ));
+        assert!(path_is_same_or_subpath(r"C:\Sub", r"C:\"));
+    }
+
+    #[test]
+    fn explorer_folder_tracker_waits_for_last_window_and_cancels_on_reopen() {
+        let vault = vec![
+            VaultPathInfo {
+                path: r"D:\Vault\Secret".to_string(),
+                is_dir: true,
+                locked: false,
+                hidden_mode: false,
+                relock_code: 0,
+                relock_error: String::new(),
+            },
+            VaultPathInfo {
+                path: r"D:\Vault\movie.mp4".to_string(),
+                is_dir: false,
+                locked: false,
+                hidden_mode: false,
+                relock_code: 5,
+                relock_error: String::new(),
+            },
+        ];
+        let win_root = ExplorerWindowSnapshot {
+            hwnd: 101,
+            title: "Secret - File Explorer".to_string(),
+            address_paths: vec![r"D:\Vault\Secret".to_string()],
+        };
+        let win_sub = ExplorerWindowSnapshot {
+            hwnd: 102,
+            title: "2025".to_string(),
+            address_paths: vec![r"D:\Vault\Secret\2025".to_string()],
+        };
+        let t0 = Instant::now();
+        let mut tracker = ExplorerFolderTracker::default();
+
+        // Two open windows (parent + subfolder) -> closing root still keeps subfolder active.
+        assert_eq!(
+            tracker.reconcile(&[win_root, win_sub.clone()], &vault, t0),
+            None
+        );
+        assert_eq!(
+            tracker.reconcile(&[win_sub], &vault, t0 + Duration::from_secs(1)),
+            None
+        );
+
+        // Last window closes -> arms 3s relock countdown.
+        let delay = tracker.reconcile(&[], &vault, t0 + Duration::from_secs(2));
+        assert_eq!(delay, Some(Duration::from_secs(3)));
+
+        // Reopening within 3s cancels the countdown cleanly.
+        let win_reopened = ExplorerWindowSnapshot {
+            hwnd: 103,
+            title: "Secret".to_string(),
+            address_paths: vec![r"D:\Vault\Secret".to_string()],
+        };
+        assert_eq!(
+            tracker.reconcile(&[win_reopened], &vault, t0 + Duration::from_secs(3)),
+            None
+        );
+        let (due_reopened, _) = tracker.pop_due(t0 + Duration::from_secs(6));
+        assert!(due_reopened.is_empty());
+
+        // Close again and let full 3 seconds elapse -> emits relock path.
+        assert_eq!(
+            tracker.reconcile(&[], &vault, t0 + Duration::from_secs(7)),
+            Some(Duration::from_secs(3))
+        );
+        let (due_early, _) = tracker.pop_due(t0 + Duration::from_secs(9));
+        assert!(due_early.is_empty());
+        let (due_final, rem) = tracker.pop_due(t0 + Duration::from_secs(10));
+        assert_eq!(due_final, vec![r"D:\Vault\Secret".to_string()]);
+        assert_eq!(rem, None);
     }
 }

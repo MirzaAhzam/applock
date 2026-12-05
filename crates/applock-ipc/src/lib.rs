@@ -351,6 +351,22 @@ pub enum Request {
         /// Instance root PID (`0` to relock all instances of `app_id`).
         pid: u32,
     },
+    /// Update auto-relock policy (`0` = window close, `1|5|15|30|60` = mins, `65535` = never) for a vault path.
+    SetPathRelockPolicy {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target file or folder path (UTF-8).
+        path: String,
+        /// Validated relock policy code.
+        relock_code: u16,
+    },
+    /// Relock an already-registered unlocked folder/file immediately (no credential needed to lock).
+    RelockPathNow {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target file or folder path (UTF-8).
+        path: String,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -500,6 +516,12 @@ fn fmt_vault_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("hidden_mode", hidden_mode)
             .field("secret", &"[REDACTED]")
             .finish(),
+        other => fmt_extra_request(other, f),
+    }
+}
+
+fn fmt_extra_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match req {
         Request::LogDiagnostic { nonce, entry_json } => f
             .debug_struct("LogDiagnostic")
             .field("nonce", nonce)
@@ -520,7 +542,32 @@ fn fmt_vault_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("app_id", app_id)
             .field("pid", pid)
             .finish(),
+        Request::SetPathRelockPolicy {
+            nonce,
+            path,
+            relock_code,
+        } => f
+            .debug_struct("SetPathRelockPolicy")
+            .field("nonce", nonce)
+            .field("path", path)
+            .field("relock_code", relock_code)
+            .finish(),
+        Request::RelockPathNow { nonce, path } => f
+            .debug_struct("RelockPathNow")
+            .field("nonce", nonce)
+            .field("path", path)
+            .finish(),
         _ => Ok(()),
+    }
+}
+
+/// Validates an IPC/vault relock policy code (`0` allowed only when `is_dir` is `true`).
+#[must_use]
+pub const fn is_valid_relock_code(code: u16, is_dir: bool) -> bool {
+    match code {
+        0 => is_dir,
+        1 | 5 | 15 | 30 | 60 | u16::MAX => true,
+        _ => false,
     }
 }
 
@@ -535,6 +582,10 @@ pub struct VaultPathInfo {
     pub locked: bool,
     /// `true` when entry belongs to Hidden tab, `false` for Folders tab.
     pub hidden_mode: bool,
+    /// Auto-relock code (`0` = window close, `1|5|15|30|60` = mins, `65535` = never).
+    pub relock_code: u16,
+    /// Empty if healthy; otherwise the sanitized failure reason from the last auto-relock attempt.
+    pub relock_error: String,
 }
 
 /// Response sent from `applock-service` back to the caller.
@@ -849,6 +900,24 @@ impl Request {
                 out.extend_from_slice(&pid.to_le_bytes());
                 write_bytes(out, app_id.as_bytes())?;
             }
+            Self::SetPathRelockPolicy {
+                nonce,
+                path,
+                relock_code,
+            } => {
+                if !is_valid_relock_code(*relock_code, true) {
+                    return Err(IpcError::MalformedPayload);
+                }
+                out.push(29);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(&relock_code.to_le_bytes());
+                write_bytes(out, path.as_bytes())?;
+            }
+            Self::RelockPathNow { nonce, path } => {
+                out.push(30);
+                out.extend_from_slice(nonce);
+                write_bytes(out, path.as_bytes())?;
+            }
             _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
@@ -944,7 +1013,7 @@ impl Request {
                 Ok(Self::CancelLock { nonce, target_pid })
             }
             14..=24 => decode_vault_request(kind, nonce, rest),
-            25..=28 => decode_diag_and_instance_request(kind, nonce, rest),
+            25..=30 => decode_diag_and_instance_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -998,6 +1067,37 @@ fn decode_diag_and_instance_request(
                 .map_err(|_| IpcError::MalformedPayload)?
                 .to_string();
             Ok(Request::RelockInstance { nonce, app_id, pid })
+        }
+        29 => {
+            if rest.len() < 2 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let relock_code = u16::from_le_bytes([rest[0], rest[1]]);
+            if !is_valid_relock_code(relock_code, true) {
+                return Err(IpcError::MalformedPayload);
+            }
+            let (raw, tail) = read_bytes(&rest[2..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let path = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::SetPathRelockPolicy {
+                nonce,
+                path,
+                relock_code,
+            })
+        }
+        30 => {
+            let (raw, tail) = read_bytes(rest)?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let path = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::RelockPathNow { nonce, path })
         }
         _ => Err(IpcError::UnknownKind(kind)),
     }
@@ -1225,10 +1325,15 @@ impl Response {
                 let count = u16::try_from(entries.len()).map_err(|_| IpcError::InvalidLength)?;
                 out.extend_from_slice(&count.to_le_bytes());
                 for item in entries {
+                    if !is_valid_relock_code(item.relock_code, item.is_dir) {
+                        return Err(IpcError::MalformedPayload);
+                    }
                     write_bytes(out, item.path.as_bytes())?;
                     out.push(u8::from(item.is_dir));
                     out.push(u8::from(item.locked));
                     out.push(u8::from(item.hidden_mode));
+                    out.extend_from_slice(&item.relock_code.to_le_bytes());
+                    write_bytes(out, item.relock_error.as_bytes())?;
                 }
             }
             Self::Error { nonce, code } => {
@@ -1430,19 +1535,30 @@ fn decode_vault_paths(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError
     let mut entries = Vec::with_capacity(count.min(256));
     for _ in 0..count {
         let (raw, next) = read_bytes(cursor)?;
-        if next.len() < 3 || next[0] > 1 || next[1] > 1 || next[2] > 1 {
+        if next.len() < 5 || next[0] > 1 || next[1] > 1 || next[2] > 1 {
+            return Err(IpcError::MalformedPayload);
+        }
+        let is_dir = next[0] == 1;
+        let relock_code = u16::from_le_bytes([next[3], next[4]]);
+        if !is_valid_relock_code(relock_code, is_dir) {
             return Err(IpcError::MalformedPayload);
         }
         let path = std::str::from_utf8(raw)
             .map_err(|_| IpcError::MalformedPayload)?
             .to_string();
+        let (err_raw, rest_after_err) = read_bytes(&next[5..])?;
+        let relock_error = std::str::from_utf8(err_raw)
+            .map_err(|_| IpcError::MalformedPayload)?
+            .to_string();
         entries.push(VaultPathInfo {
             path,
-            is_dir: next[0] == 1,
+            is_dir,
             locked: next[1] == 1,
             hidden_mode: next[2] == 1,
+            relock_code,
+            relock_error,
         });
-        cursor = &next[3..];
+        cursor = rest_after_err;
     }
     if !cursor.is_empty() {
         return Err(IpcError::TrailingBytes);
@@ -1850,22 +1966,59 @@ mod tests {
                     is_dir: true,
                     locked: true,
                     hidden_mode: true,
+                    relock_code: 0,
+                    relock_error: String::new(),
                 },
                 VaultPathInfo {
                     path: r"C:\Users\Test\LockedOnly".to_string(),
-                    is_dir: true,
+                    is_dir: false,
                     locked: true,
                     hidden_mode: false,
+                    relock_code: 5,
+                    relock_error: "sharing_violation".to_string(),
                 },
             ],
         };
         let enc_vp = vault_resp.encode()?;
         assert_eq!(Response::decode(&enc_vp)?, vault_resp);
-        let mut bad_vp = enc_vp;
-        if let Some(last) = bad_vp.last_mut() {
-            *last = 2;
+        assert_eq!(
+            Response::decode(&enc_vp[..enc_vp.len() - 1]),
+            Err(IpcError::MalformedPayload)
+        );
+
+        let bad_file_wc = Response::VaultPaths {
+            nonce,
+            entries: vec![VaultPathInfo {
+                path: r"C:\Users\Test\clip.mp4".to_string(),
+                is_dir: false,
+                locked: true,
+                hidden_mode: false,
+                relock_code: 0,
+                relock_error: String::new(),
+            }],
+        };
+        assert_eq!(bad_file_wc.encode(), Err(IpcError::MalformedPayload));
+
+        for req in [
+            Request::SetPathRelockPolicy {
+                nonce,
+                path: r"C:\Users\Test\Secret".to_string(),
+                relock_code: 15,
+            },
+            Request::RelockPathNow {
+                nonce,
+                path: r"C:\Users\Test\Secret".to_string(),
+            },
+        ] {
+            let enc = req.encode()?;
+            assert_eq!(Request::decode(&enc)?, req);
         }
-        assert_eq!(Response::decode(&bad_vp), Err(IpcError::MalformedPayload));
+        let bad_policy = Request::SetPathRelockPolicy {
+            nonce,
+            path: r"C:\Users\Test\Secret".to_string(),
+            relock_code: 42,
+        };
+        assert_eq!(bad_policy.encode(), Err(IpcError::MalformedPayload));
 
         let resp = Response::LockedPaths {
             nonce,

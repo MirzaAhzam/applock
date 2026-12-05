@@ -19,8 +19,71 @@ const CONFIG_VERSION_V1: u16 = 1;
 const CONFIG_VERSION_V2: u16 = 2;
 const CONFIG_VERSION_V3: u16 = 3;
 const CONFIG_VERSION_V4: u16 = 4;
-const CONFIG_VERSION: u16 = 5;
+const CONFIG_VERSION_V5: u16 = 5;
+const CONFIG_VERSION: u16 = 6;
 const MAX_TAMPER_LOG_BYTES: u64 = 256 * 1024;
+
+/// Default auto-relock duration in minutes for newly locked/hidden vault items.
+pub const DEFAULT_RELOCK_MINUTES: u16 = 5;
+
+/// Auto-relock policy for a locked or hidden folder/file (`FR-VAULT-RELOCK`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelockPolicy {
+    /// Relock 3 seconds after the last File Explorer window viewing the folder closes (folders only).
+    OnWindowClose,
+    /// Relock after N minutes of remaining unlocked (`1`, `5`, `15`, `30`, `60`).
+    Minutes(u16),
+    /// Relock only manually or on service restart, reboot, Windows lock, or sleep.
+    Never,
+}
+
+impl Default for RelockPolicy {
+    fn default() -> Self {
+        Self::Minutes(DEFAULT_RELOCK_MINUTES)
+    }
+}
+
+impl RelockPolicy {
+    /// Converts the policy to its compact IPC/config code (`0` = window close, `1..=60` = mins, `65535` = never).
+    #[must_use]
+    pub const fn to_code(self) -> u16 {
+        match self {
+            Self::OnWindowClose => 0,
+            Self::Minutes(m) => m,
+            Self::Never => u16::MAX,
+        }
+    }
+
+    /// Parses a wire/config code into a validated `RelockPolicy`.
+    #[must_use]
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            0 => Some(Self::OnWindowClose),
+            1 | 5 | 15 | 30 | 60 => Some(Self::Minutes(code)),
+            u16::MAX => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    /// Ensures files never hold `OnWindowClose` (files fall back to the 5-minute default timer).
+    #[must_use]
+    pub const fn normalize_for(self, is_dir: bool) -> Self {
+        if !is_dir && matches!(self, Self::OnWindowClose) {
+            Self::Minutes(DEFAULT_RELOCK_MINUTES)
+        } else {
+            self
+        }
+    }
+
+    /// Returns the waitable-timer duration in seconds when a timed policy is configured.
+    #[must_use]
+    pub const fn delay_secs(self) -> Option<u64> {
+        match self {
+            Self::Minutes(m) => Some((m as u64).saturating_mul(60)),
+            Self::OnWindowClose | Self::Never => None,
+        }
+    }
+}
 
 /// Persistent folder/file Quick Lock entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +96,8 @@ pub struct LockedPath {
     pub locked: bool,
     /// `true` when item belongs to the Hidden tab (`FILE_ATTRIBUTE_HIDDEN | SYSTEM` + Deny ACL).
     pub hidden_mode: bool,
+    /// Auto-relock policy (`5` minutes default).
+    pub relock_policy: RelockPolicy,
     /// Volume serial number from `GetFileInformationByHandle` (`0` if unknown).
     pub volume_serial: u32,
     /// 64-bit NTFS file index (`0` if unknown).
@@ -137,6 +202,8 @@ impl AppConfig {
                 None => out.push(0),
             }
             out.push(u8::from(lp.hidden_mode));
+            let policy_code = lp.relock_policy.normalize_for(lp.is_dir).to_code();
+            out.extend_from_slice(&policy_code.to_le_bytes());
         }
         Ok(out)
     }
@@ -289,7 +356,7 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
             } else {
                 (0, 0, None, None, None)
             };
-        let hidden_mode = if version >= CONFIG_VERSION {
+        let hidden_mode = if version >= CONFIG_VERSION_V5 {
             if cur.is_empty() {
                 return Err(CoreError::CorruptConfig);
             }
@@ -303,11 +370,24 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
         } else {
             false
         };
+        let relock_policy = if version >= CONFIG_VERSION {
+            if cur.len() < 2 {
+                return Err(CoreError::CorruptConfig);
+            }
+            let code = u16::from_le_bytes([cur[0], cur[1]]);
+            *cur = &cur[2..];
+            RelockPolicy::from_code(code)
+                .ok_or(CoreError::CorruptConfig)?
+                .normalize_for(is_dir)
+        } else {
+            RelockPolicy::default()
+        };
         locked_paths.push(LockedPath {
             path,
             is_dir,
             locked,
             hidden_mode,
+            relock_policy,
             volume_serial,
             file_id,
             original_sddl,
@@ -618,6 +698,7 @@ mod tests {
                 is_dir: true,
                 locked: true,
                 hidden_mode: true,
+                relock_policy: RelockPolicy::OnWindowClose,
                 volume_serial: 0x1234_5678,
                 file_id: 42,
                 original_sddl: Some("D:AI(A;OICI;FA;;;SY)".to_string()),
@@ -798,6 +879,77 @@ mod tests {
         assert_eq!(decoded_v2.locked_paths.len(), 1);
         assert_eq!(decoded_v2.locked_paths[0].path, r"C:\Users\Test\V2Dir");
         assert_eq!(decoded_v2.locked_paths[0].original_sddl, None);
+        assert_eq!(
+            decoded_v2.locked_paths[0].relock_policy,
+            RelockPolicy::Minutes(5)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v5_config_migrates_to_v6_with_backup_and_rejects_bad_policy() -> Result<(), CoreError> {
+        let dir = std::env::temp_dir().join(format!("applock_migrate_v5_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let mut v5 = Vec::new();
+        v5.extend_from_slice(CONFIG_MAGIC);
+        v5.extend_from_slice(&5_u16.to_le_bytes());
+        v5.push(0); // password_hash None
+        v5.push(0); // pin_hash None
+        v5.extend_from_slice(&0_u32.to_le_bytes()); // failed_count
+        v5.push(0); // locked_until None
+        v5.extend_from_slice(&0_u32.to_le_bytes()); // app_count
+        v5.extend_from_slice(&1_u32.to_le_bytes()); // path_count
+        write_str(&mut v5, r"C:\Users\Test\V5HiddenDir")?;
+        v5.push(1); // is_dir
+        v5.push(1); // locked
+        v5.extend_from_slice(&99_u32.to_le_bytes()); // volume_serial
+        v5.extend_from_slice(&100_u64.to_le_bytes()); // file_id
+        write_opt_str(&mut v5, Some("D:AI(A;OICI;FA;;;SY)"))?;
+        write_opt_str(&mut v5, Some("O:BA"))?;
+        v5.push(1);
+        v5.extend_from_slice(&0x10_u32.to_le_bytes());
+        v5.push(1); // hidden_mode = true
+
+        let v5_cfg_path = dir.join("config.bin");
+        let sealed_v5 = dpapi_protect_machine(&v5)?;
+        write_synced(&v5_cfg_path, &sealed_v5)?;
+        let ConfigLoadOutcome::Loaded(migrated_v5) = load_with_marker(&v5_cfg_path, true)? else {
+            return Err(CoreError::CorruptConfig);
+        };
+        assert_eq!(migrated_v5.version, CONFIG_VERSION);
+        assert!(migrated_v5.locked_paths[0].hidden_mode);
+        assert_eq!(
+            migrated_v5.locked_paths[0].relock_policy,
+            RelockPolicy::Minutes(5)
+        );
+        assert!(dir.join("config.bin.v5.bak").exists());
+
+        let mut bad_v6 = AppConfig {
+            locked_paths: vec![LockedPath {
+                path: r"C:\Users\Test\Bad".to_string(),
+                is_dir: true,
+                locked: true,
+                hidden_mode: false,
+                relock_policy: RelockPolicy::Never,
+                volume_serial: 0,
+                file_id: 0,
+                original_sddl: None,
+                original_owner: None,
+                original_attrs: None,
+            }],
+            ..AppConfig::default()
+        }
+        .encode()?;
+        let len = bad_v6.len();
+        bad_v6[len - 2..].copy_from_slice(&999_u16.to_le_bytes());
+        assert!(matches!(
+            AppConfig::decode(&bad_v6),
+            Err(CoreError::CorruptConfig)
+        ));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

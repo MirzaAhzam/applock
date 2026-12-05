@@ -18,15 +18,16 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ShowWindowAsync, TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MSG,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_GETTEXT, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const WM_PAINT_MSG: u32 = 0x000F;
@@ -394,6 +395,121 @@ pub fn is_file_explorer_window(hwnd: isize) -> bool {
         return false;
     };
     class_name == "CabinetWClass" || class_name == "ExploreWClass"
+}
+
+/// Snapshot of a visible File Explorer folder window (`CabinetWClass` or `ExploreWClass`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerWindowSnapshot {
+    /// Window handle (`HWND` as `isize`).
+    pub hwnd: isize,
+    /// Top-level Explorer window title.
+    pub title: String,
+    /// Filesystem paths extracted from child address controls, if exposed.
+    pub address_paths: Vec<String>,
+}
+
+/// Extracts a clean filesystem path (drive root `X:\...` or UNC `\\...`) from an Explorer
+/// address bar label such as `"Address: D:\\Private\\Tax"`.
+#[must_use]
+pub fn extract_address_path_from_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for (idx, _) in trimmed.char_indices() {
+        let rest = trimmed.get(idx..)?;
+        let mut chars = rest.chars();
+        let first = chars.next()?;
+        let second = chars.next()?;
+        let third = chars.next();
+        if first.is_ascii_alphabetic() && second == ':' && third == Some('\\') {
+            if rest.len() == 3 {
+                return Some(rest.to_string());
+            }
+            return Some(rest.trim_end_matches(['\\', '/']).to_string());
+        }
+        if first == '\\' && second == '\\' {
+            return Some(rest.trim_end_matches(['\\', '/']).to_string());
+        }
+    }
+    None
+}
+
+unsafe extern "system" fn collect_explorer_child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let paths = &mut *(lparam as *mut Vec<String>);
+    let mut class_buf = [0_u16; 64];
+    let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), 64);
+    let Ok(clen) = usize::try_from(class_len) else {
+        return 1;
+    };
+    let Some(class_slice) = class_buf.get(..clen).filter(|s| !s.is_empty()) else {
+        return 1;
+    };
+    let class_name = String::from_utf16_lossy(class_slice);
+    if class_name != "ToolbarWindow32" && class_name != "Edit" {
+        return 1;
+    }
+    let mut text_buf = [0_u16; 512];
+    let mut written: usize = 0;
+    let ok = SendMessageTimeoutW(
+        hwnd,
+        WM_GETTEXT,
+        text_buf.len(),
+        text_buf.as_mut_ptr() as isize,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        50,
+        &raw mut written,
+    );
+    if ok != 0 && written > 0 {
+        let end = written.min(text_buf.len());
+        if let Some(slice) = text_buf.get(..end) {
+            let text = String::from_utf16_lossy(slice);
+            if let Some(p) = extract_address_path_from_text(&text) {
+                if !paths
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&p))
+                {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    1
+}
+
+unsafe extern "system" fn collect_explorer_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let raw = hwnd as isize;
+    let Some((class_name, title)) = get_window_class_and_title(raw) else {
+        return 1;
+    };
+    if class_name != "CabinetWClass" && class_name != "ExploreWClass" {
+        return 1;
+    }
+    let mut address_paths = Vec::new();
+    let ptr = (&raw mut address_paths) as LPARAM;
+    let _ = EnumChildWindows(hwnd, Some(collect_explorer_child_cb), ptr);
+    let out = &mut *(lparam as *mut Vec<ExplorerWindowSnapshot>);
+    out.push(ExplorerWindowSnapshot {
+        hwnd: raw,
+        title,
+        address_paths,
+    });
+    1
+}
+
+/// Enumerates visible top-level File Explorer folder windows and their current folder paths.
+#[must_use]
+pub fn enumerate_explorer_windows() -> Vec<ExplorerWindowSnapshot> {
+    let mut out = Vec::new();
+    let ptr = (&raw mut out) as LPARAM;
+    // SAFETY: `collect_explorer_window_cb` reads `out` synchronously before `EnumWindows` returns.
+    unsafe {
+        let _ = EnumWindows(Some(collect_explorer_window_cb), ptr);
+    }
+    out
 }
 
 /// Invalidates the client region of `hwnd` without triggering a premature synchronous `WM_PAINT`
@@ -954,6 +1070,23 @@ mod tests {
             close_app_window_hwnd(hwnd);
         });
         assert!(ok);
+    }
+
+    #[test]
+    fn extract_address_path_handles_localized_prefixes_and_roots() {
+        assert_eq!(
+            extract_address_path_from_text(r"Address: D:\Private\Tax\").as_deref(),
+            Some(r"D:\Private\Tax")
+        );
+        assert_eq!(
+            extract_address_path_from_text(r"پتہ: C:\").as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            extract_address_path_from_text(r"Address: \\fileserver\team\docs\").as_deref(),
+            Some(r"\\fileserver\team\docs")
+        );
+        assert_eq!(extract_address_path_from_text("Quick access"), None);
     }
 
     #[test]

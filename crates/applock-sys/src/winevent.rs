@@ -10,9 +10,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumChildWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostQuitMessage,
-    TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    PostQuitMessage, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT,
     GWL_EXSTYLE, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
@@ -30,8 +30,10 @@ pub enum WindowEventKind {
     Shown,
     /// Window moved or resized.
     LocationChanged,
-    /// Window was hidden or closed.
+    /// Window was hidden.
     Hidden,
+    /// Top-level window was destroyed (`EVENT_OBJECT_DESTROY`).
+    Destroyed,
     /// Window started minimizing.
     Minimized,
     /// Desktop switched (Windows lock / UAC secure desktop).
@@ -322,7 +324,7 @@ unsafe extern "system" fn win_event_proc(
             }
             WindowEventKind::LocationChanged
         }
-        EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_OBJECT_CLOAKED => {
+        EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {
             if let Some(root) = uwp_core_window_root(hwnd) {
                 target_hwnd = root;
                 owner_override = direct_window_owner(hwnd);
@@ -331,16 +333,31 @@ unsafe extern "system" fn win_event_proc(
             }
             WindowEventKind::Hidden
         }
+        EVENT_OBJECT_DESTROY => {
+            if let Some(root) = uwp_core_window_root(hwnd) {
+                target_hwnd = root;
+                owner_override = direct_window_owner(hwnd);
+            } else if !is_root_window(hwnd) && unsafe { IsWindow(hwnd) } != 0 {
+                // Skip live child controls; allow torn-down handles through so agent cleans up.
+                return;
+            }
+            WindowEventKind::Destroyed
+        }
         EVENT_SYSTEM_MINIMIZESTART => WindowEventKind::Minimized,
         _ => return,
     };
 
-    let Some((pid, image_path)) = owner_override.or_else(|| resolve_window_owner(target_hwnd))
+    let Some((pid, image_path)) = owner_override
+        .or_else(|| resolve_window_owner(target_hwnd))
+        .or_else(|| (kind == WindowEventKind::Destroyed).then(|| (0, String::new())))
     else {
         return;
     };
     let raw_hwnd = target_hwnd as isize;
-    let bounds = if kind == WindowEventKind::Hidden || kind == WindowEventKind::Minimized {
+    let bounds = if kind == WindowEventKind::Hidden
+        || kind == WindowEventKind::Destroyed
+        || kind == WindowEventKind::Minimized
+    {
         None
     } else {
         get_window_bounds(raw_hwnd)
