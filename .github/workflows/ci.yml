@@ -54,7 +54,7 @@ jobs:
           .\target\release\applock-e2e.exe
           $e2eExit = $LASTEXITCODE
           $crashes = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $e2eStart } -ErrorAction SilentlyContinue |
-            Where-Object { $_.Message -match 'applock-|notepad\.exe|mspaint\.exe' }
+            Where-Object { $_.Message -match 'applock-|dummy-target|notepad\.exe|mspaint\.exe' }
           if ($crashes) {
             Write-Host "=== Application Error (Event ID 1000) Detected ==="
             $crashes | Format-List TimeCreated, Id, Message

@@ -189,7 +189,7 @@ fn run_single_and_relock_test(testapp: &Path, rx: &Receiver<(u32, String)>) -> R
         .args(["--mode", "single", "--pipe", &p1])
         .spawn()
         .map_err(|e| format!("spawn single failed: {e}"))?;
-    let pid1 = wait_lock_event(rx, "applock-testapp.exe")?;
+    let pid1 = wait_lock_event(rx, "dummy-target.exe")?;
     if ping_testapp(&p1, b"PING").is_some() {
         let _ = c1.kill();
         return Err("single mode answered PING while still locked/suspended".to_string());
@@ -202,7 +202,7 @@ fn run_single_and_relock_test(testapp: &Path, rx: &Receiver<(u32, String)>) -> R
     let nonce = new_nonce()?;
     let _ = send_ipc(&Request::RelockInstance {
         nonce,
-        app_id: "applock-testapp.exe".to_string(),
+        app_id: "dummy-target.exe".to_string(),
         pid: pid1,
     })?;
     let p_cancel = format!(r"\\.\pipe\E2ECancel_{}", std::process::id());
@@ -210,7 +210,7 @@ fn run_single_and_relock_test(testapp: &Path, rx: &Receiver<(u32, String)>) -> R
         .args(["--mode", "single", "--pipe", &p_cancel])
         .spawn()
         .map_err(|e| format!("spawn relock test failed: {e}"))?;
-    let pid_c = wait_lock_event(rx, "applock-testapp.exe")?;
+    let pid_c = wait_lock_event(rx, "dummy-target.exe")?;
     let cnonce = new_nonce()?;
     let _ = send_ipc(&Request::CancelLock {
         nonce: cnonce,
@@ -235,7 +235,7 @@ fn run_multi_test(testapp: &Path, rx: &Receiver<(u32, String)>) -> Result<(), St
         .args(["--mode", "multi", "--pipe", &p2])
         .spawn()
         .map_err(|e| format!("spawn multi failed: {e}"))?;
-    let pid2 = wait_lock_event(rx, "applock-testapp.exe")?;
+    let pid2 = wait_lock_event(rx, "dummy-target.exe")?;
     if ping_testapp(&p2, b"PING").is_some() {
         let _ = child.kill();
         return Err("multi mode answered PING before unlock".to_string());
@@ -262,7 +262,7 @@ fn run_single_instance_and_deferred_tests(
         .args(["--mode", "single-instance", "--pipe", &p3, "--tag", &tag])
         .spawn()
         .map_err(|e| format!("spawn primary single-instance failed: {e}"))?;
-    let pid3 = wait_lock_event(rx, "applock-testapp.exe")?;
+    let pid3 = wait_lock_event(rx, "dummy-target.exe")?;
     verify_credential(pid3, b"1234")?;
     let p3_ready = ping_testapp(&p3, b"PING");
     if p3_ready.is_none() {
@@ -290,7 +290,7 @@ fn run_single_instance_and_deferred_tests(
         .args(["--mode", "deferred", "--delay-ms", "400", "--pipe", &p4])
         .spawn()
         .map_err(|e| format!("spawn deferred failed: {e}"))?;
-    let pid4 = wait_lock_event(rx, "applock-testapp.exe")?;
+    let pid4 = wait_lock_event(rx, "dummy-target.exe")?;
     verify_credential(pid4, b"1234")?;
     verify_ping_for_15s(&p4, pid4, "PONG")?;
     close_testapp_cleanly(&p4, &mut c4)?;
@@ -338,7 +338,7 @@ fn run_agent_lockui_smoke(
     svc: &mut ServiceHarness,
 ) -> Result<(), String> {
     let agent_exe = bin_dir.join("applock-agent.exe");
-    let testapp_exe = bin_dir.join("applock-testapp.exe");
+    let testapp_exe = bin_dir.join("dummy-target.exe");
     // Drop old event pipe reader before restarting service cleanly so agent claims EVENT_PIPE_NAME.
     let _ = svc.child.kill();
     let _ = svc.child.wait();
@@ -354,7 +354,7 @@ fn run_agent_lockui_smoke(
         .spawn()
         .map_err(|e| format!("restart service failed: {e}"))?;
     wait_service_ready()?;
-    let _ = set_app_locked("applock-testapp.exe", true)?;
+    let _ = set_app_locked("dummy-target.exe", true)?;
 
     let mut agent = Command::new(agent_exe)
         .spawn()
@@ -447,12 +447,12 @@ fn run_all() -> Result<(), String> {
         return Err("svchost.exe should have been refused by SetAppLocked".to_string());
     }
     println!("[PASS] Critical system process svchost.exe refused");
-    if !set_app_locked("applock-testapp.exe", true)? {
+    if !set_app_locked("dummy-target.exe", true)? {
         dump_logs(&diag_dir);
-        return Err("failed to lock applock-testapp.exe".to_string());
+        return Err("failed to lock dummy-target.exe".to_string());
     }
 
-    let testapp = bin_dir.join("applock-testapp.exe");
+    let testapp = bin_dir.join("dummy-target.exe");
     let res = run_single_and_relock_test(&testapp, &rx)
         .and_then(|()| run_multi_test(&testapp, &rx))
         .and_then(|()| run_single_instance_and_deferred_tests(&testapp, &rx));

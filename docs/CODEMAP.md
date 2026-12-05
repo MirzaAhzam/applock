@@ -15,7 +15,7 @@
 - `crates/applock-manager`: Software-rendered Slint Manager UI (`ui/manager/manager.slint`).
 - `crates/applock-i18n`: Localization loader (`locales/en.toml`, `locales/ur.toml`, RTL helpers).
 - `xtask` & `tests/perf/budgets.toml`: Build, budget verification, and packaging helpers.
-- `tests/applock-testapp`: Dev-only multi-mode test target (`applock-testapp`) and CI E2E runner (`applock-e2e`).
+- `tests/applock-testapp`: Dev-only multi-mode test target (`dummy-target`) and CI E2E runner (`applock-e2e`).
 - `.github/workflows/`: `ci.yml`, `release.yml`, `pr-title.yml`, `security.yml`.
 
 ## Key Subsystems
