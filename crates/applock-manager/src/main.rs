@@ -23,7 +23,9 @@ use applock_sys::vault_acl::{
     browse_any_file_dialog, browse_folder_dialog, is_onedrive_or_sync_path,
     register_explorer_context_menu,
 };
-use applock_sys::window::{find_own_window_hwnd, force_window_repaint, install_opaque_window_guard};
+use applock_sys::window::{
+    find_own_window_hwnd, force_window_repaint, install_opaque_window_guard,
+};
 use applock_sys::winevent::OwnFocusRepaintHook;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 

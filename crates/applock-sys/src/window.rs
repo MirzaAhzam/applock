@@ -1,9 +1,9 @@
 //! Safe Win32/DWM window bounds and topmost overlay positioning helpers.
 
+use std::cell::RefCell;
 use std::mem::zeroed;
 use std::ptr;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::OnceLock;
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -35,7 +35,12 @@ const SIZE_MINIMIZED_STATE: usize = 1;
 
 static OPAQUE_ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
 static OPAQUE_GUARDED_HWND: AtomicIsize = AtomicIsize::new(0);
-static OPAQUE_REPAINT_CB: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+type RepaintCb = Box<dyn FnMut()>;
+
+thread_local! {
+    static OPAQUE_REPAINT_CB: RefCell<Option<RepaintCb>> = const { RefCell::new(None) };
+}
 
 use crate::to_wide_null;
 use crate::vault_acl::{get_root_window_hwnd, get_window_class_and_title};
@@ -357,6 +362,7 @@ pub fn force_window_repaint(hwnd: isize) {
 }
 
 /// Ensures `hwnd` is strictly opaque (`WS_EX_LAYERED` and `WS_EX_TRANSPARENT` cleared).
+#[must_use]
 pub fn ensure_opaque_window(hwnd: isize) -> bool {
     if hwnd == 0 {
         return false;
@@ -402,9 +408,13 @@ unsafe extern "system" fn opaque_subclass_proc(
         _ => false,
     };
     if notify {
-        if let Some(cb) = OPAQUE_REPAINT_CB.get() {
-            cb();
-        }
+        OPAQUE_REPAINT_CB.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(cb) = guard.as_mut() {
+                    cb();
+                }
+            }
+        });
     }
     let orig = OPAQUE_ORIG_PROC.load(Ordering::Acquire);
     if msg == WM_DESTROY && OPAQUE_GUARDED_HWND.load(Ordering::Acquire) == hwnd as isize {
@@ -413,6 +423,11 @@ unsafe extern "system" fn opaque_subclass_proc(
         }
         OPAQUE_ORIG_PROC.store(0, Ordering::Release);
         OPAQUE_GUARDED_HWND.store(0, Ordering::Release);
+        OPAQUE_REPAINT_CB.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                *guard = None;
+            }
+        });
     }
     if orig != 0 {
         // SAFETY: `orig` was returned by `SetWindowLongPtrW(GWLP_WNDPROC)` for this `hwnd`.
@@ -425,14 +440,19 @@ unsafe extern "system" fn opaque_subclass_proc(
 
 /// Strips transparent/layered styles from `hwnd` and installs a Win32 subclass that swallows
 /// `WM_ERASEBKGND` and invokes `on_repaint` on restore, resize, focus, display, and theme changes.
+#[must_use]
 pub fn install_opaque_window_guard<F>(hwnd: isize, on_repaint: F) -> bool
 where
-    F: Fn() + Send + Sync + 'static,
+    F: FnMut() + 'static,
 {
     if !ensure_opaque_window(hwnd) {
         return false;
     }
-    let _ = OPAQUE_REPAINT_CB.set(Box::new(on_repaint));
+    OPAQUE_REPAINT_CB.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = Some(Box::new(on_repaint));
+        }
+    });
     if OPAQUE_GUARDED_HWND.load(Ordering::Acquire) == hwnd {
         return true;
     }
