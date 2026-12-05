@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::mem::zeroed;
 use std::ptr;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -12,29 +12,77 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    CreateSolidBrush, DeleteObject, FillRect, GetDC, GetMonitorInfoW, InvalidateRect,
+    MonitorFromPoint, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGBQUAD,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
+const WM_PAINT_MSG: u32 = 0x000F;
+const WM_SHOWWINDOW_MSG: u32 = 0x0018;
 const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
 const WM_SYSCOLORCHANGE_MSG: u32 = 0x0015;
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
+const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_THEMECHANGED_MSG: u32 = 0x031A;
+const WM_DWMCOMPOSITIONCHANGED_MSG: u32 = 0x031E;
+const PBT_APMRESUMESUSPEND_WPARAM: usize = 7;
+const PBT_APMRESUMEAUTOMATIC_WPARAM: usize = 18;
 const SIZE_MINIMIZED_STATE: usize = 1;
+const EX_STYLE_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
+const DWM_USE_HOSTBACKDROPBRUSH_ATTR: u32 = 17;
+const DWM_SYSTEMBACKDROP_TYPE_ATTR: u32 = 38;
+const DWM_BACKDROP_NONE: u32 = 1;
 
 static OPAQUE_ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
 static OPAQUE_GUARDED_HWND: AtomicIsize = AtomicIsize::new(0);
+static OPAQUE_MODE: AtomicU8 = AtomicU8::new(0);
+static OPAQUE_DARK_THEME: AtomicBool = AtomicBool::new(false);
+static GDI_PAINT_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Rendering diagnostic mode selected for `applock-manager` (`--render-mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderMode {
+    /// Baseline guard: strip layered/transparent flags and queue repaint on focus/size/theme.
+    #[default]
+    Default,
+    /// Strict Win32/DWM opaqueness: disable Win11 backdrop, paint solid theme brush on erase, and handle DPI/DWM/sleep/session events.
+    Opaque,
+    /// Strict `Opaque` guard plus forced `WM_PAINT` wakeup and explicit Win32 GDI `SetDIBitsToDevice` pixel blitting.
+    GdiFallback,
+}
+
+impl RenderMode {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Opaque => 1,
+            Self::GdiFallback => 2,
+        }
+    }
+}
+
+/// Updates the solid GDI background brush color used on `WM_ERASEBKGND` in `Opaque`/`GdiFallback` modes.
+pub fn set_opaque_window_theme_dark(dark: bool) {
+    OPAQUE_DARK_THEME.store(dark, Ordering::Release);
+}
+
+/// Clears the coalesced `WM_PAINT` pending flag once an async repaint completes.
+pub fn clear_gdi_paint_pending() {
+    GDI_PAINT_PENDING.store(false, Ordering::Release);
+}
 
 type RepaintCb = Box<dyn FnMut()>;
 
@@ -364,6 +412,13 @@ pub fn force_window_repaint(hwnd: isize) {
 /// Ensures `hwnd` is strictly opaque (`WS_EX_LAYERED` and `WS_EX_TRANSPARENT` cleared).
 #[must_use]
 pub fn ensure_opaque_window(hwnd: isize) -> bool {
+    ensure_opaque_window_with_mode(hwnd, false)
+}
+
+/// Ensures `hwnd` is strictly opaque, optionally stripping `WS_EX_NOREDIRECTIONBITMAP`
+/// and disabling Windows 11 DWM backdrop attributes when `strict_dwm` is `true`.
+#[must_use]
+pub fn ensure_opaque_window_with_mode(hwnd: isize, strict_dwm: bool) -> bool {
     if hwnd == 0 {
         return false;
     }
@@ -374,7 +429,11 @@ pub fn ensure_opaque_window(hwnd: isize) -> bool {
             return false;
         }
         let ex_style = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
-        let disallowed = isize::try_from(WS_EX_LAYERED | WS_EX_TRANSPARENT).unwrap_or(0x0008_0020);
+        let mut mask = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        if strict_dwm {
+            mask |= EX_STYLE_NOREDIRECTIONBITMAP;
+        }
+        let disallowed = isize::try_from(mask).unwrap_or(0x0028_0020);
         let cleaned = ex_style & !disallowed;
         if cleaned != ex_style {
             SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, cleaned);
@@ -388,7 +447,65 @@ pub fn ensure_opaque_window(hwnd: isize) -> bool {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
+        if strict_dwm {
+            let host_backdrop: u32 = 0;
+            let backdrop_none: u32 = DWM_BACKDROP_NONE;
+            let sz = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWM_USE_HOSTBACKDROPBRUSH_ATTR,
+                (&raw const host_backdrop).cast(),
+                sz,
+            );
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWM_SYSTEMBACKDROP_TYPE_ATTR,
+                (&raw const backdrop_none).cast(),
+                sz,
+            );
+        }
         true
+    }
+}
+
+unsafe fn paint_solid_erase_background(hwnd: HWND, wparam: WPARAM) {
+    let hdc = wparam as HDC;
+    if hdc.is_null() {
+        return;
+    }
+    let mut rc: RECT = zeroed();
+    if GetClientRect(hwnd, &raw mut rc) == 0 {
+        return;
+    }
+    // Win32 COLORREF is `0x00BBGGRR`: `#121413` (dark) vs `#F6F5F2` (light).
+    let color = if OPAQUE_DARK_THEME.load(Ordering::Acquire) {
+        0x0013_1412_u32
+    } else {
+        0x00F2_F5F6_u32
+    };
+    let brush = CreateSolidBrush(color);
+    if !brush.is_null() {
+        let _ = FillRect(hdc, &raw const rc, brush);
+        let _ = DeleteObject(brush.cast());
+    }
+}
+
+fn should_notify_for_message(mode: u8, msg: u32, wparam: WPARAM) -> bool {
+    match msg {
+        WM_ACTIVATE => (wparam & 0xFFFF) != 0,
+        WM_SIZE => wparam != SIZE_MINIMIZED_STATE,
+        WM_SETFOCUS | WM_DISPLAYCHANGE_MSG | WM_SYSCOLORCHANGE_MSG | WM_THEMECHANGED_MSG => true,
+        WM_DPICHANGED_MSG | WM_DWMCOMPOSITIONCHANGED_MSG | WM_WTSSESSION_CHANGE_MSG => mode >= 1,
+        WM_SHOWWINDOW_MSG => mode >= 1 && wparam != 0,
+        WM_POWERBROADCAST_MSG => {
+            mode >= 1
+                && matches!(
+                    wparam,
+                    PBT_APMRESUMESUSPEND_WPARAM | PBT_APMRESUMEAUTOMATIC_WPARAM
+                )
+        }
+        WM_PAINT_MSG => mode >= 2 && !GDI_PAINT_PENDING.swap(true, Ordering::AcqRel),
+        _ => false,
     }
 }
 
@@ -398,16 +515,14 @@ unsafe extern "system" fn opaque_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let mode = OPAQUE_MODE.load(Ordering::Acquire);
     if msg == WM_ERASEBKGND {
+        if mode >= 1 {
+            paint_solid_erase_background(hwnd, wparam);
+        }
         return 1;
     }
-    let notify = match msg {
-        WM_ACTIVATE => (wparam & 0xFFFF) != 0,
-        WM_SIZE => wparam != SIZE_MINIMIZED_STATE,
-        WM_SETFOCUS | WM_DISPLAYCHANGE_MSG | WM_SYSCOLORCHANGE_MSG | WM_THEMECHANGED_MSG => true,
-        _ => false,
-    };
-    if notify {
+    if should_notify_for_message(mode, msg, wparam) {
         OPAQUE_REPAINT_CB.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut() {
                 if let Some(cb) = guard.as_mut() {
@@ -438,16 +553,31 @@ unsafe extern "system" fn opaque_subclass_proc(
     }
 }
 
-/// Strips transparent/layered styles from `hwnd` and installs a Win32 subclass that swallows
-/// `WM_ERASEBKGND` and invokes `on_repaint` on restore, resize, focus, display, and theme changes.
+/// Strips transparent/layered styles from `hwnd` and installs the baseline Win32 subclass guard.
 #[must_use]
 pub fn install_opaque_window_guard<F>(hwnd: isize, on_repaint: F) -> bool
 where
     F: FnMut() + 'static,
 {
-    if !ensure_opaque_window(hwnd) {
+    install_opaque_window_guard_with_mode(hwnd, RenderMode::Default, on_repaint)
+}
+
+/// Strips transparent/layered styles (plus DWM backdrop attributes when not `Default`) and
+/// installs the Win32 subclass guard configured for `mode`.
+#[must_use]
+pub fn install_opaque_window_guard_with_mode<F>(
+    hwnd: isize,
+    mode: RenderMode,
+    on_repaint: F,
+) -> bool
+where
+    F: FnMut() + 'static,
+{
+    let strict_dwm = !matches!(mode, RenderMode::Default);
+    if !ensure_opaque_window_with_mode(hwnd, strict_dwm) {
         return false;
     }
+    OPAQUE_MODE.store(mode.as_u8(), Ordering::Release);
     OPAQUE_REPAINT_CB.with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             *guard = Some(Box::new(on_repaint));
@@ -468,6 +598,84 @@ where
     OPAQUE_ORIG_PROC.store(orig, Ordering::Release);
     OPAQUE_GUARDED_HWND.store(hwnd, Ordering::Release);
     true
+}
+
+/// Blits an RGBA8 frame directly onto `hwnd`'s client DC using Win32 `SetDIBitsToDevice`,
+/// forcing every pixel's alpha byte to `0xFF` so DWM never treats any pixel as transparent.
+#[must_use]
+pub fn blit_rgba_opaque_gdi(hwnd: isize, width: u32, height: u32, rgba: &[u8]) -> bool {
+    if hwnd == 0 || width == 0 || height == 0 {
+        return false;
+    }
+    let Some(pixel_count) = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+    else {
+        return false;
+    };
+    if pixel_count.checked_mul(4) != Some(rgba.len()) {
+        return false;
+    }
+    let (Ok(bi_width), Ok(bi_height)) = (i32::try_from(width), i32::try_from(height)) else {
+        return false;
+    };
+    let mut bgra: Vec<u32> = Vec::with_capacity(pixel_count);
+    for px in rgba.chunks_exact(4) {
+        if let [r, g, b, _] = px {
+            let word =
+                (0xFF_u32 << 24) | (u32::from(*r) << 16) | (u32::from(*g) << 8) | u32::from(*b);
+            bgra.push(word);
+        }
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+            biWidth: bi_width,
+            biHeight: 0_i32.saturating_sub(bi_height),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
+    };
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: `raw_hwnd` is validated with `IsWindow`; `bgra` holds `width * height` `u32` pixels
+    // and `ReleaseDC` always pairs with `GetDC`.
+    unsafe {
+        if IsWindow(raw_hwnd) == 0 {
+            return false;
+        }
+        let hdc = GetDC(raw_hwnd);
+        if hdc.is_null() {
+            return false;
+        }
+        let scanlines = SetDIBitsToDevice(
+            hdc,
+            0,
+            0,
+            width,
+            height,
+            0,
+            0,
+            0,
+            height,
+            bgra.as_ptr().cast(),
+            &raw const bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = ReleaseDC(raw_hwnd, hdc);
+        scanlines > 0
+    }
 }
 
 /// Restores `hwnd` and brings it to the foreground.
@@ -742,6 +950,31 @@ mod tests {
                     0,
                 );
                 assert_eq!(erased, 1);
+            }
+            close_app_window_hwnd(hwnd);
+        });
+        assert!(ok);
+    }
+
+    #[test]
+    fn strict_opaque_mode_and_gdi_fallback_blit_succeed_on_hwnd() {
+        let ok = run_basic_test_window("AppLock Strict GDI Test Window", |hwnd| {
+            // SAFETY: Valid `hwnd` created on this thread inside `run_basic_test_window`.
+            unsafe {
+                let raw = hwnd as HWND;
+                let noredir = isize::try_from(EX_STYLE_NOREDIRECTIONBITMAP).unwrap_or(0x0020_0000);
+                let cur = GetWindowLongPtrW(raw, GWL_EXSTYLE);
+                let _ = SetWindowLongPtrW(raw, GWL_EXSTYLE, cur | noredir);
+                let noop = || {};
+                assert!(install_opaque_window_guard_with_mode(
+                    hwnd,
+                    RenderMode::GdiFallback,
+                    noop
+                ));
+                assert_eq!(GetWindowLongPtrW(raw, GWL_EXSTYLE) & noredir, 0);
+                let rgba = vec![0x20_u8; 4 * 4 * 4];
+                assert!(blit_rgba_opaque_gdi(hwnd, 4, 4, &rgba));
+                assert!(!blit_rgba_opaque_gdi(hwnd, 0, 4, &rgba));
             }
             close_app_window_hwnd(hwnd);
         });

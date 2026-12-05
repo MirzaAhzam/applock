@@ -24,7 +24,8 @@ use applock_sys::vault_acl::{
     register_explorer_context_menu,
 };
 use applock_sys::window::{
-    find_own_window_hwnd, force_window_repaint, install_opaque_window_guard,
+    blit_rgba_opaque_gdi, clear_gdi_paint_pending, find_own_window_hwnd, force_window_repaint,
+    install_opaque_window_guard_with_mode, set_opaque_window_theme_dark, RenderMode,
 };
 use applock_sys::winevent::OwnFocusRepaintHook;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
@@ -48,6 +49,17 @@ use slint_generated::{ActivityRow, AppEntry, FolderEntry, ManagerWindow, Tokens}
 struct CliArgs {
     lang: Language,
     dark: bool,
+    render_mode: RenderMode,
+}
+
+fn parse_render_mode_value(val: &str) -> RenderMode {
+    if val.eq_ignore_ascii_case("opaque") {
+        RenderMode::Opaque
+    } else if val.eq_ignore_ascii_case("gdi-fallback") || val.eq_ignore_ascii_case("gdi") {
+        RenderMode::GdiFallback
+    } else {
+        RenderMode::Default
+    }
 }
 
 fn parse_args<I>(iter: I) -> CliArgs
@@ -56,8 +68,13 @@ where
 {
     let mut lang = Language::En;
     let mut dark = false;
+    let mut render_mode = RenderMode::Default;
     let mut it = iter.into_iter();
     while let Some(flag) = it.next() {
+        if let Some(val) = flag.strip_prefix("--render-mode=") {
+            render_mode = parse_render_mode_value(val);
+            continue;
+        }
         match flag.as_str() {
             "--lang" => {
                 if let Some(val) = it.next() {
@@ -69,10 +86,19 @@ where
                 }
             }
             "--dark" => dark = true,
+            "--render-mode" => {
+                if let Some(val) = it.next() {
+                    render_mode = parse_render_mode_value(val.as_str());
+                }
+            }
             _ => {}
         }
     }
-    CliArgs { lang, dark }
+    CliArgs {
+        lang,
+        dark,
+        render_mode,
+    }
 }
 
 fn send_ipc(req: &Request) -> Option<Response> {
@@ -113,6 +139,8 @@ impl AppRowState {
 thread_local! {
     static DISCOVERED_APPS: RefCell<Vec<AppRowState>> = const { RefCell::new(Vec::new()) };
     static SEARCH_DEBOUNCE_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+    static GDI_BLIT_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+    static ACTIVE_RENDER_MODE: Cell<RenderMode> = const { Cell::new(RenderMode::Default) };
 }
 
 fn rgba_to_slint_image(rgba: Option<(u32, u32, Vec<u8>)>) -> Option<Image> {
@@ -294,6 +322,33 @@ fn trigger_full_repaint(w: &ManagerWindow) {
     if let Some(hwnd) = find_own_window_hwnd() {
         force_window_repaint(hwnd);
     }
+    clear_gdi_paint_pending();
+    if matches!(ACTIVE_RENDER_MODE.with(Cell::get), RenderMode::GdiFallback) {
+        schedule_gdi_snapshot_blit(w);
+    }
+}
+
+fn schedule_gdi_snapshot_blit(w: &ManagerWindow) {
+    let weak = w.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::SingleShot,
+        std::time::Duration::from_millis(18),
+        move || {
+            let Some(win) = weak.upgrade() else {
+                return;
+            };
+            let Some(hwnd) = find_own_window_hwnd() else {
+                return;
+            };
+            if let Ok(buf) = win.window().take_snapshot() {
+                let _ = blit_rgba_opaque_gdi(hwnd, buf.width(), buf.height(), buf.as_bytes());
+            }
+        },
+    );
+    GDI_BLIT_TIMER.with(|cell| {
+        *cell.borrow_mut() = Some(timer);
+    });
 }
 
 fn schedule_async_full_repaint(weak: &slint::Weak<ManagerWindow>) {
@@ -753,6 +808,7 @@ fn wire_security_callbacks(
         };
         let next = !theme_cell.get();
         theme_cell.set(next);
+        set_opaque_window_theme_dark(next);
         w.global::<Tokens>().set_dark_mode(next);
         trigger_full_repaint(&w);
     });
@@ -1379,6 +1435,8 @@ fn main() -> ExitCode {
     }
     ensure_agent_running();
     let args = parse_args(raw_args);
+    ACTIVE_RENDER_MODE.with(|cell| cell.set(args.render_mode));
+    set_opaque_window_theme_dark(args.dark);
     let Ok(window) = ManagerWindow::new() else {
         return ExitCode::FAILURE;
     };
@@ -1417,18 +1475,22 @@ fn main() -> ExitCode {
     });
 
     let _ = window.show();
+    let render_mode = args.render_mode;
     let weak_guard = window.as_weak();
     if let Some(hwnd) = find_own_window_hwnd() {
-        let _ = install_opaque_window_guard(hwnd, move || {
+        let _ = install_opaque_window_guard_with_mode(hwnd, render_mode, move || {
             schedule_async_full_repaint(&weak_guard);
         });
+    }
+    if matches!(render_mode, RenderMode::GdiFallback) {
+        trigger_full_repaint(&window);
     }
 
     let weak_focus = window.as_weak();
     let _focus_repaint_hook = OwnFocusRepaintHook::install(move |hwnd| {
         let weak_cb = weak_focus.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            let _ = install_opaque_window_guard(hwnd, {
+            let _ = install_opaque_window_guard_with_mode(hwnd, render_mode, {
                 let w2 = weak_cb.clone();
                 move || schedule_async_full_repaint(&w2)
             });
@@ -1507,6 +1569,22 @@ mod tests {
         let parsed = parse_args(["--lang".to_string(), "ur".to_string(), "--dark".to_string()]);
         assert_eq!(parsed.lang, Language::Ur);
         assert!(parsed.dark);
+        assert_eq!(parsed.render_mode, RenderMode::Default);
+    }
+
+    #[test]
+    fn parse_args_handles_render_modes() {
+        let eq_opaque = parse_args(["--render-mode=opaque".to_string()]);
+        assert_eq!(eq_opaque.render_mode, RenderMode::Opaque);
+
+        let eq_gdi = parse_args(["--render-mode=gdi-fallback".to_string()]);
+        assert_eq!(eq_gdi.render_mode, RenderMode::GdiFallback);
+
+        let spaced = parse_args(["--render-mode".to_string(), "gdi-fallback".to_string()]);
+        assert_eq!(spaced.render_mode, RenderMode::GdiFallback);
+
+        let invalid = parse_args(["--render-mode=unknown".to_string()]);
+        assert_eq!(invalid.render_mode, RenderMode::Default);
     }
 
     #[test]
