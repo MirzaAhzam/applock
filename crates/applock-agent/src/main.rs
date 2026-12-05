@@ -6,18 +6,24 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use applock_core::rules::uwp_package_prefix_from_path;
+use applock_core::diagnostics::{now_unix_ms, DiagnosticLog, DiagnosticRecord};
+use applock_core::rules::{
+    classify_app, is_critical_system_app, uwp_package_prefix_from_path, AppCategory,
+};
 use applock_ipc::{OverlayUpdate, Request, Response, WindowRect, WindowVisibility};
 use applock_sys::crypto::fill_random;
 use applock_sys::notifications::NotificationPrivacyGuard;
 use applock_sys::pipe::{PipeClient, EVENT_PIPE_NAME, PIPE_NAME};
 use applock_sys::process::{
-    current_cpu_time_100ns, current_private_memory_bytes, hide_process_windows, query_image_path,
-    resume_process, show_process_windows, terminate_process, try_acquire_singleton,
+    current_cpu_time_100ns, current_private_memory_bytes, graceful_close_then_terminate,
+    hide_process_windows, is_process_alive, query_image_path, query_process_start_key,
+    resume_process, show_process_windows, show_user_notice, terminate_process,
+    try_acquire_singleton,
 };
 use applock_sys::vault_acl::{
     close_window_hwnd, get_root_window_hwnd, get_window_class_and_title,
@@ -46,6 +52,7 @@ type WindowOwnerMap = Arc<Mutex<HashMap<isize, WindowOwnerRecord>>>;
 
 #[derive(Debug, Clone)]
 struct UnlockedApp {
+    start_key: u64,
     hwnds: HashSet<isize>,
     keys: Vec<String>,
 }
@@ -58,6 +65,17 @@ struct UnlockedTracker {
 
 impl UnlockedTracker {
     fn mark_unlocked(&mut self, pid: u32, is_explorer: bool, hwnds: &[isize], keys: Vec<String>) {
+        self.mark_unlocked_with_key(pid, 0, is_explorer, hwnds, keys);
+    }
+
+    fn mark_unlocked_with_key(
+        &mut self,
+        pid: u32,
+        start_key: u64,
+        is_explorer: bool,
+        hwnds: &[isize],
+        keys: Vec<String>,
+    ) {
         if is_explorer {
             for &h in hwnds {
                 if h != 0 {
@@ -66,10 +84,21 @@ impl UnlockedTracker {
             }
             return;
         }
+        let reset_reused = self
+            .pids
+            .get(&pid)
+            .is_some_and(|e| e.start_key != 0 && start_key != 0 && e.start_key != start_key);
+        if reset_reused {
+            self.pids.remove(&pid);
+        }
         let entry = self.pids.entry(pid).or_insert_with(|| UnlockedApp {
+            start_key,
             hwnds: HashSet::new(),
             keys: Vec::new(),
         });
+        if entry.start_key == 0 && start_key != 0 {
+            entry.start_key = start_key;
+        }
         for &h in hwnds {
             if h != 0 {
                 entry.hwnds.insert(h);
@@ -83,10 +112,24 @@ impl UnlockedTracker {
     }
 
     fn is_unlocked(&mut self, pid: u32, hwnd: isize, is_explorer: bool) -> bool {
+        self.is_unlocked_with_key(pid, 0, hwnd, is_explorer)
+    }
+
+    fn is_unlocked_with_key(
+        &mut self,
+        pid: u32,
+        start_key: u64,
+        hwnd: isize,
+        is_explorer: bool,
+    ) -> bool {
         if is_explorer {
             return self.explorer_hwnds.contains(&hwnd);
         }
         if let Some(entry) = self.pids.get_mut(&pid) {
+            if entry.start_key != 0 && start_key != 0 && entry.start_key != start_key {
+                self.pids.remove(&pid);
+                return false;
+            }
             if hwnd > 0 {
                 entry.hwnds.insert(hwnd);
             }
@@ -119,7 +162,16 @@ impl UnlockedTracker {
         None
     }
 
-    fn prune_invisible<F, P>(&mut self, mut is_visible: F, mut is_alive_pid: P) -> Vec<Vec<String>>
+    fn invalidate_all(&mut self) -> Vec<Vec<String>> {
+        self.explorer_hwnds.clear();
+        self.pids.drain().map(|(_, app)| app.keys).collect()
+    }
+
+    fn prune_invisible<F, P>(
+        &mut self,
+        mut is_visible: F,
+        mut is_alive_pid: P,
+    ) -> Vec<(u32, Vec<String>)>
     where
         F: FnMut(isize) -> bool,
         P: FnMut(u32) -> bool,
@@ -141,11 +193,183 @@ impl UnlockedTracker {
         }
         for pid in to_remove {
             if let Some(app) = self.pids.remove(&pid) {
-                expired.push(app.keys);
+                expired.push((pid, app.keys));
             }
         }
         expired
     }
+}
+
+enum AgentBgTask {
+    DiagLine(String),
+    InvalidateLocks,
+    RelockInstance { app_id: String, pid: u32 },
+}
+
+static AGENT_BG: OnceLock<SyncSender<AgentBgTask>> = OnceLock::new();
+
+fn default_agent_diag_path() -> PathBuf {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    base.join("AppLock").join("logs").join("agent-diag.jsonl")
+}
+
+fn init_agent_background_worker() {
+    let (tx, rx) = mpsc::sync_channel::<AgentBgTask>(256);
+    if AGENT_BG.set(tx).is_err() {
+        return;
+    }
+    let diag_log = DiagnosticLog::new(default_agent_diag_path());
+    let _ = thread::Builder::new()
+        .name("applock-agent-bg".to_string())
+        .spawn(move || {
+            for task in rx {
+                match task {
+                    AgentBgTask::DiagLine(line) => {
+                        diag_log.append_raw_line(&line);
+                        send_service_diag_line(&line);
+                    }
+                    AgentBgTask::InvalidateLocks => {
+                        send_service_invalidate_locks();
+                    }
+                    AgentBgTask::RelockInstance { app_id, pid } => {
+                        send_service_relock_instance(&app_id, pid);
+                    }
+                }
+            }
+        });
+}
+
+fn strategy_name(exe_name: &str) -> &'static str {
+    match classify_app(exe_name, None) {
+        AppCategory::CriticalSystem => "critical_refused",
+        AppCategory::Explorer => "explorer_window_gate",
+        AppCategory::UwpStore => "uwp_window_gate",
+        AppCategory::MultiProcess => "tree_window_gate",
+        AppCategory::ClassicSingleProcess => "classic_suspend",
+    }
+}
+
+fn emit_agent_diag(
+    event: &str,
+    pid: u32,
+    exe: &str,
+    pkg: Option<&str>,
+    strategy: &str,
+    result: &str,
+    win32_error: u32,
+) {
+    let Some(tx) = AGENT_BG.get() else {
+        return;
+    };
+    let line = DiagnosticRecord {
+        time_ms: now_unix_ms(),
+        source: "agent".to_string(),
+        event: event.to_string(),
+        pid,
+        exe: exe.to_string(),
+        package_family: pkg.map(str::to_string),
+        strategy: strategy.to_string(),
+        suspend_count: None,
+        result: result.to_string(),
+        win32_error,
+    }
+    .to_json_line();
+    let _ = tx.try_send(AgentBgTask::DiagLine(line));
+}
+
+fn queue_service_invalidate_locks() {
+    if let Some(tx) = AGENT_BG.get() {
+        let _ = tx.try_send(AgentBgTask::InvalidateLocks);
+    }
+}
+
+fn queue_service_relock(pid: u32, keys: &[String]) {
+    let Some(tx) = AGENT_BG.get() else {
+        return;
+    };
+    for key in keys {
+        let _ = tx.try_send(AgentBgTask::RelockInstance {
+            app_id: key.clone(),
+            pid,
+        });
+    }
+}
+
+fn send_service_diag_line(line: &str) {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return;
+    }
+    let Ok(frame) = (Request::LogDiagnostic {
+        nonce,
+        entry_json: line.to_string(),
+    })
+    .encode() else {
+        return;
+    };
+    if let Ok(client) = PipeClient::connect(PIPE_NAME, 150) {
+        let _ = client.write_frame(&frame);
+        let _ = client.read_frame();
+    }
+}
+
+fn send_service_invalidate_locks() {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return;
+    }
+    let Ok(frame) = (Request::InvalidateLocks { nonce }).encode() else {
+        return;
+    };
+    if let Ok(client) = PipeClient::connect(PIPE_NAME, 250) {
+        let _ = client.write_frame(&frame);
+        let _ = client.read_frame();
+    }
+}
+
+fn send_service_relock_instance(app_id: &str, pid: u32) {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return;
+    }
+    let Ok(frame) = (Request::RelockInstance {
+        nonce,
+        app_id: app_id.to_string(),
+        pid,
+    })
+    .encode() else {
+        return;
+    };
+    if let Ok(client) = PipeClient::connect(PIPE_NAME, 200) {
+        let _ = client.write_frame(&frame);
+        let _ = client.read_frame();
+    }
+}
+
+fn query_service_pid_alive(pid: u32) -> bool {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return false;
+    }
+    let Ok(frame) = (Request::QueryPidAlive { nonce, pid }).encode() else {
+        return false;
+    };
+    let Ok(client) = PipeClient::connect(PIPE_NAME, 200) else {
+        return false;
+    };
+    if client.write_frame(&frame).is_err() {
+        return false;
+    }
+    let Ok(resp) = client.read_frame() else {
+        return false;
+    };
+    matches!(Response::decode(&resp), Ok(Response::Ack { nonce: r, ok }) if r == nonce && ok)
+}
+
+fn is_pid_alive_any(pid: u32) -> bool {
+    is_process_alive(pid) || query_service_pid_alive(pid)
 }
 
 #[derive(Debug, Clone)]
@@ -160,17 +384,7 @@ struct ActiveOverlay {
 }
 
 fn should_skip_exe(exe_name: &str) -> bool {
-    exe_name.eq_ignore_ascii_case("applock-lockui.exe")
-        || exe_name.eq_ignore_ascii_case("applock-agent.exe")
-        || exe_name.eq_ignore_ascii_case("applock-manager.exe")
-        || exe_name.eq_ignore_ascii_case("applock-service.exe")
-        || exe_name.eq_ignore_ascii_case("applicationframehost.exe")
-        || exe_name.eq_ignore_ascii_case("shellexperiencehost.exe")
-        || exe_name.eq_ignore_ascii_case("startmenuexperiencehost.exe")
-        || exe_name.eq_ignore_ascii_case("searchhost.exe")
-        || exe_name.eq_ignore_ascii_case("lockapp.exe")
-        || exe_name.eq_ignore_ascii_case("dwm.exe")
-        || exe_name.eq_ignore_ascii_case("csrss.exe")
+    exe_name.to_ascii_lowercase().starts_with("applock-") || is_critical_system_app(exe_name)
 }
 
 fn should_skip_event(exe_name: &str, hwnd: isize) -> bool {
@@ -192,7 +406,7 @@ fn is_protected_shell_pid(pid: u32) -> bool {
         .and_then(|n| n.to_str())
         .unwrap_or("");
     exe.eq_ignore_ascii_case("explorer.exe")
-        || exe.eq_ignore_ascii_case("applicationframehost.exe")
+        || is_critical_system_app(exe)
         || exe.to_ascii_lowercase().starts_with("applock-")
 }
 
@@ -342,6 +556,7 @@ fn main() -> ExitCode {
     let Some(_singleton) = try_acquire_singleton("Local\\AppLockAgentSingleton") else {
         return ExitCode::SUCCESS;
     };
+    init_agent_background_worker();
     register_explorer_context_menu(&resolve_lockui_path());
 
     let active_overlays: Arc<Mutex<HashMap<isize, ActiveOverlay>>> =
@@ -464,18 +679,39 @@ fn launch_prewindow_lock_prompt(
     exe_name: &str,
 ) {
     if exe_name.eq_ignore_ascii_case("explorer.exe")
-        || exe_name.eq_ignore_ascii_case("applicationframehost.exe")
+        || is_critical_system_app(exe_name)
         || exe_name.to_ascii_lowercase().starts_with("applock-")
     {
         return;
     }
-    if unlocked_tracker
-        .lock()
-        .is_ok_and(|u| u.pids.contains_key(&pid))
-    {
+    let start_key = query_process_start_key(pid).unwrap_or(0);
+    if unlocked_tracker.lock().is_ok_and(|u| {
+        u.pids
+            .get(&pid)
+            .is_some_and(|e| e.start_key == 0 || start_key == 0 || e.start_key == start_key)
+    }) {
         let _ = resume_process(pid);
+        emit_agent_diag(
+            "etw_lock_event",
+            pid,
+            exe_name,
+            None,
+            strategy_name(exe_name),
+            "already_unlocked_resumed",
+            0,
+        );
         return;
     }
+
+    emit_agent_diag(
+        "etw_lock_event",
+        pid,
+        exe_name,
+        None,
+        strategy_name(exe_name),
+        "spawning_lockui",
+        0,
+    );
 
     let hidden_hwnds = hide_process_windows(pid);
     let key = -isize::try_from(pid).unwrap_or(1);
@@ -550,12 +786,22 @@ fn launch_prewindow_lock_prompt(
         })
         .is_err()
     {
-        if !is_protected_shell_pid(pid) {
-            let _ = terminate_process(pid);
-        }
+        emit_agent_diag(
+            "etw_prompt_thread",
+            pid,
+            exe_name,
+            None,
+            strategy_name(exe_name),
+            "thread_spawn_failed_kept_blocked",
+            0,
+        );
         if let Ok(mut guard) = active_overlays.lock() {
             guard.remove(&key);
         }
+        show_user_notice(
+            "AppLock",
+            "Could not start the lock prompt. The locked app stays blocked.",
+        );
     }
 }
 
@@ -595,19 +841,29 @@ fn reconcile_hidden_unlocked_apps(
     unlocked_tracker: &Arc<Mutex<UnlockedTracker>>,
     notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
 ) {
-    let expired_keys = unlocked_tracker
+    let expired = unlocked_tracker
         .lock()
-        .map(|mut t| {
-            t.prune_invisible(is_window_alive_and_visible, |p| query_image_path(p).is_ok())
-        })
+        .map(|mut t| t.prune_invisible(is_window_alive_and_visible, is_pid_alive_any))
         .unwrap_or_default();
-    if expired_keys.is_empty() {
+    if expired.is_empty() {
         return;
     }
-    if let Ok(mut g) = notif_guard.lock() {
-        for keys in expired_keys {
-            for key in keys {
-                g.mask_app(&key);
+    for (pid, keys) in expired {
+        queue_service_relock(pid, &keys);
+        if let Some(first) = keys.first() {
+            emit_agent_diag(
+                "reconcile_prune",
+                pid,
+                first,
+                None,
+                strategy_name(first),
+                "relocked",
+                0,
+            );
+        }
+        if let Ok(mut g) = notif_guard.lock() {
+            for key in &keys {
+                g.mask_app(key);
             }
         }
     }
@@ -657,6 +913,18 @@ fn relock_on_hide_event(
     if keys_to_mask.is_empty() {
         return;
     }
+    if !is_explorer_relock {
+        queue_service_relock(ev.pid, &keys_to_mask);
+        emit_agent_diag(
+            "hide_event",
+            ev.pid,
+            exe_name,
+            uwp_package_prefix_from_path(&ev.image_path).as_deref(),
+            strategy_name(exe_name),
+            "relocked",
+            0,
+        );
+    }
     if let Ok(mut g) = notif_guard.lock() {
         for key in &keys_to_mask {
             g.mask_app(key);
@@ -668,6 +936,33 @@ fn relock_on_hide_event(
             }
         }
     }
+}
+
+fn handle_session_lock(
+    unlocked_tracker: &Arc<Mutex<UnlockedTracker>>,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
+) {
+    let cleared_keys = unlocked_tracker
+        .lock()
+        .map(|mut t| t.invalidate_all())
+        .unwrap_or_default();
+    if let Ok(mut g) = notif_guard.lock() {
+        for keys in cleared_keys {
+            for k in keys {
+                g.mask_app(&k);
+            }
+        }
+    }
+    queue_service_invalidate_locks();
+    emit_agent_diag(
+        "session_lock",
+        0,
+        "*",
+        None,
+        "session",
+        "invalidated_all_unlocks",
+        0,
+    );
 }
 
 fn handle_window_event(
@@ -684,6 +979,10 @@ fn handle_window_event(
             g.restore_all();
         }
         handle_emergency_exit(active_overlays, active_lockuis);
+        return;
+    }
+    if ev.kind == WindowEventKind::SessionLock {
+        handle_session_lock(unlocked_tracker, notif_guard);
         return;
     }
     if ev.pid == 0 || ev.pid == self_pid {
@@ -747,7 +1046,7 @@ fn handle_window_event(
                 exe_name,
             );
         }
-        WindowEventKind::EmergencyExit => {}
+        WindowEventKind::SessionLock | WindowEventKind::EmergencyExit => {}
     }
 }
 
@@ -849,12 +1148,22 @@ fn handle_foreground_event(
         }
         return;
     }
+    let start_key = query_process_start_key(ev.pid).unwrap_or(0);
     if unlocked_tracker
         .lock()
-        .is_ok_and(|mut t| t.is_unlocked(ev.pid, ev.hwnd, is_explorer))
+        .is_ok_and(|mut t| t.is_unlocked_with_key(ev.pid, start_key, ev.hwnd, is_explorer))
     {
         return;
     }
+    emit_agent_diag(
+        "fg_window_lock",
+        ev.pid,
+        exe_name,
+        uwp_pkg.as_deref(),
+        strategy_name(exe_name),
+        "locking_window",
+        0,
+    );
 
     start_foreground_lock(
         active_overlays,
@@ -1039,6 +1348,88 @@ fn spawn_lockui_and_wait(
     Some(classify_lockui_exit(code))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockFinishAction {
+    Unlock,
+    UserCancelled,
+    LockUiUnavailable,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unlock_active_instance(
+    pid: u32,
+    primary_hwnd: isize,
+    is_explorer: bool,
+    matched_keys: &[String],
+    hidden_hwnds: &[isize],
+    extra_pids: &[u32],
+    unlocked_tracker: &Arc<Mutex<UnlockedTracker>>,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
+) {
+    let mut all_hwnds = hidden_hwnds.to_vec();
+    if primary_hwnd != 0 && !all_hwnds.contains(&primary_hwnd) {
+        all_hwnds.push(primary_hwnd);
+    }
+    let start_key = query_process_start_key(pid).unwrap_or(0);
+    if let Ok(mut tracker) = unlocked_tracker.lock() {
+        tracker.mark_unlocked_with_key(
+            pid,
+            start_key,
+            is_explorer,
+            &all_hwnds,
+            matched_keys.to_vec(),
+        );
+    }
+    if !is_explorer {
+        if let Ok(mut g) = notif_guard.lock() {
+            for key in matched_keys {
+                g.unmask_app(key);
+            }
+        }
+        let _ = resume_process(pid);
+        for &ep in extra_pids {
+            let _ = resume_process(ep);
+        }
+    }
+    show_process_windows(hidden_hwnds);
+    let focus_hwnd = if primary_hwnd != 0 {
+        primary_hwnd
+    } else {
+        hidden_hwnds.first().copied().unwrap_or(0)
+    };
+    if focus_hwnd != 0 {
+        show_and_focus_window(focus_hwnd);
+    }
+}
+
+fn cancel_active_instance(
+    pid: u32,
+    primary_hwnd: isize,
+    is_explorer: bool,
+    hidden_hwnds: Vec<isize>,
+    extra_pids: &[u32],
+) {
+    let mut all_hwnds = hidden_hwnds;
+    if primary_hwnd != 0 && !all_hwnds.contains(&primary_hwnd) {
+        all_hwnds.push(primary_hwnd);
+    }
+    if is_explorer {
+        for h in all_hwnds {
+            close_app_window_hwnd(h);
+        }
+        return;
+    }
+    notify_service_cancel(pid);
+    if !is_protected_shell_pid(pid) {
+        graceful_close_then_terminate(pid, &all_hwnds, 3000);
+    }
+    for &ep in extra_pids {
+        if !is_protected_shell_pid(ep) {
+            graceful_close_then_terminate(ep, &[], 0);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_active_lock(
     overlay_key: isize,
@@ -1046,7 +1437,7 @@ fn finish_active_lock(
     primary_hwnd: isize,
     is_explorer: bool,
     matched_keys: &[String],
-    unlocked: bool,
+    action: LockFinishAction,
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     unlocked_tracker: &Arc<Mutex<UnlockedTracker>>,
     notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
@@ -1058,61 +1449,117 @@ fn finish_active_lock(
     let (hidden_hwnds, extra_pids) = removed.map_or((Vec::new(), Vec::new()), |entry| {
         (entry.hidden_hwnds, entry.extra_pids)
     });
+    let primary_exe = matched_keys.first().map_or("<unknown>", String::as_str);
 
-    if unlocked {
-        let mut all_hwnds = hidden_hwnds.clone();
-        if primary_hwnd != 0 && !all_hwnds.contains(&primary_hwnd) {
-            all_hwnds.push(primary_hwnd);
+    match action {
+        LockFinishAction::Unlock => {
+            unlock_active_instance(
+                pid,
+                primary_hwnd,
+                is_explorer,
+                matched_keys,
+                &hidden_hwnds,
+                &extra_pids,
+                unlocked_tracker,
+                notif_guard,
+            );
+            emit_agent_diag(
+                "finish_lock",
+                pid,
+                primary_exe,
+                None,
+                strategy_name(primary_exe),
+                "unlocked",
+                0,
+            );
         }
-        if let Ok(mut tracker) = unlocked_tracker.lock() {
-            tracker.mark_unlocked(pid, is_explorer, &all_hwnds, matched_keys.to_vec());
+        LockFinishAction::LockUiUnavailable => {
+            emit_agent_diag(
+                "lockui_spawn_failed",
+                pid,
+                primary_exe,
+                None,
+                strategy_name(primary_exe),
+                "kept_blocked_notified",
+                0,
+            );
+            show_user_notice(
+                "AppLock",
+                "Lock screen failed to open after 3 retries. The app remains blocked.",
+            );
         }
-        if !is_explorer {
-            if let Ok(mut g) = notif_guard.lock() {
-                for key in matched_keys {
-                    g.unmask_app(key);
+        LockFinishAction::UserCancelled => {
+            emit_agent_diag(
+                "finish_lock",
+                pid,
+                primary_exe,
+                None,
+                strategy_name(primary_exe),
+                "cancelled_closing",
+                0,
+            );
+            cancel_active_instance(pid, primary_hwnd, is_explorer, hidden_hwnds, &extra_pids);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_lockui_retry_loop(
+    pid: u32,
+    overlay_key: isize,
+    primary_hwnd: isize,
+    is_explorer: bool,
+    display_name: &str,
+    matched_keys: &[String],
+    rect: Option<WindowRect>,
+    pipe_name: &str,
+    active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
+    active_lockuis: &Arc<Mutex<Vec<u32>>>,
+    unlocked_tracker: &Arc<Mutex<UnlockedTracker>>,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
+) {
+    let mut rapid_failures = 0_u8;
+    let finish = |action| {
+        finish_active_lock(
+            overlay_key,
+            pid,
+            primary_hwnd,
+            is_explorer,
+            matched_keys,
+            action,
+            active_overlays,
+            unlocked_tracker,
+            notif_guard,
+        );
+    };
+    loop {
+        let started = Instant::now();
+        let outcome = spawn_lockui_and_wait(pid, display_name, rect, pipe_name, active_lockuis);
+        match outcome {
+            Some(LockUiOutcome::Unlocked) => {
+                finish(LockFinishAction::Unlock);
+                return;
+            }
+            Some(LockUiOutcome::Cancelled) => {
+                finish(LockFinishAction::UserCancelled);
+                return;
+            }
+            None | Some(LockUiOutcome::UnexpectedExit) => {
+                if !is_explorer && !is_pid_alive_any(pid) {
+                    let _ = active_overlays.lock().map(|mut g| g.remove(&overlay_key));
+                    return;
                 }
+                if outcome.is_none() || started.elapsed() < Duration::from_millis(50) {
+                    rapid_failures = rapid_failures.saturating_add(1);
+                    if rapid_failures >= 3 {
+                        finish(LockFinishAction::LockUiUnavailable);
+                        return;
+                    }
+                } else {
+                    rapid_failures = 0;
+                }
+                thread::sleep(Duration::from_millis(100));
             }
-            let _ = resume_process(pid);
-            for ep in extra_pids {
-                let _ = resume_process(ep);
-            }
-        }
-        show_process_windows(&hidden_hwnds);
-        let focus_hwnd = if primary_hwnd != 0 {
-            primary_hwnd
-        } else {
-            hidden_hwnds.first().copied().unwrap_or(0)
-        };
-        if focus_hwnd != 0 {
-            show_and_focus_window(focus_hwnd);
-        }
-        return;
-    }
-
-    if is_explorer {
-        if primary_hwnd != 0 {
-            close_app_window_hwnd(primary_hwnd);
-        }
-        for h in hidden_hwnds {
-            close_app_window_hwnd(h);
-        }
-        return;
-    }
-
-    notify_service_cancel(pid);
-    if primary_hwnd != 0 {
-        close_app_window_hwnd(primary_hwnd);
-    }
-    for h in hidden_hwnds {
-        close_app_window_hwnd(h);
-    }
-    if !is_protected_shell_pid(pid) {
-        let _ = terminate_process(pid);
-    }
-    for ep in extra_pids {
-        if !is_protected_shell_pid(ep) {
-            let _ = terminate_process(ep);
         }
     }
 }
@@ -1130,92 +1577,20 @@ fn handle_background_window_lock(
     unlocked_tracker: &Arc<Mutex<UnlockedTracker>>,
     notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
 ) {
-    let mut rapid_failures = 0_u8;
-    loop {
-        let started = Instant::now();
-        let Some(outcome) =
-            spawn_lockui_and_wait(pid, display_name, None, pipe_name, active_lockuis)
-        else {
-            if !is_explorer && query_image_path(pid).is_err() {
-                let _ = active_overlays.lock().map(|mut g| g.remove(&hwnd));
-                return;
-            }
-            rapid_failures = rapid_failures.saturating_add(1);
-            if rapid_failures >= 3 {
-                finish_active_lock(
-                    hwnd,
-                    pid,
-                    hwnd,
-                    is_explorer,
-                    matched_keys,
-                    false,
-                    active_overlays,
-                    unlocked_tracker,
-                    notif_guard,
-                );
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
-            continue;
-        };
-
-        match outcome {
-            LockUiOutcome::Unlocked => {
-                finish_active_lock(
-                    hwnd,
-                    pid,
-                    hwnd,
-                    is_explorer,
-                    matched_keys,
-                    true,
-                    active_overlays,
-                    unlocked_tracker,
-                    notif_guard,
-                );
-                return;
-            }
-            LockUiOutcome::Cancelled => {
-                finish_active_lock(
-                    hwnd,
-                    pid,
-                    hwnd,
-                    is_explorer,
-                    matched_keys,
-                    false,
-                    active_overlays,
-                    unlocked_tracker,
-                    notif_guard,
-                );
-                return;
-            }
-            LockUiOutcome::UnexpectedExit => {
-                if !is_explorer && query_image_path(pid).is_err() {
-                    let _ = active_overlays.lock().map(|mut g| g.remove(&hwnd));
-                    return;
-                }
-                if started.elapsed() < Duration::from_millis(50) {
-                    rapid_failures = rapid_failures.saturating_add(1);
-                    if rapid_failures >= 3 {
-                        finish_active_lock(
-                            hwnd,
-                            pid,
-                            hwnd,
-                            is_explorer,
-                            matched_keys,
-                            false,
-                            active_overlays,
-                            unlocked_tracker,
-                            notif_guard,
-                        );
-                        return;
-                    }
-                } else {
-                    rapid_failures = 0;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
+    run_lockui_retry_loop(
+        pid,
+        hwnd,
+        hwnd,
+        is_explorer,
+        display_name,
+        matched_keys,
+        None,
+        pipe_name,
+        active_overlays,
+        active_lockuis,
+        unlocked_tracker,
+        notif_guard,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1231,92 +1606,20 @@ fn handle_locked_process(
     unlocked_tracker: &Arc<Mutex<UnlockedTracker>>,
     notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
 ) {
-    let mut rapid_failures = 0_u8;
-    loop {
-        let started = Instant::now();
-        let Some(outcome) =
-            spawn_lockui_and_wait(pid, display_name, rect, pipe_name, active_lockuis)
-        else {
-            if query_image_path(pid).is_err() {
-                let _ = active_overlays.lock().map(|mut g| g.remove(&overlay_key));
-                return;
-            }
-            rapid_failures = rapid_failures.saturating_add(1);
-            if rapid_failures >= 3 {
-                finish_active_lock(
-                    overlay_key,
-                    pid,
-                    0,
-                    false,
-                    matched_keys,
-                    false,
-                    active_overlays,
-                    unlocked_tracker,
-                    notif_guard,
-                );
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
-            continue;
-        };
-
-        match outcome {
-            LockUiOutcome::Unlocked => {
-                finish_active_lock(
-                    overlay_key,
-                    pid,
-                    0,
-                    false,
-                    matched_keys,
-                    true,
-                    active_overlays,
-                    unlocked_tracker,
-                    notif_guard,
-                );
-                return;
-            }
-            LockUiOutcome::Cancelled => {
-                finish_active_lock(
-                    overlay_key,
-                    pid,
-                    0,
-                    false,
-                    matched_keys,
-                    false,
-                    active_overlays,
-                    unlocked_tracker,
-                    notif_guard,
-                );
-                return;
-            }
-            LockUiOutcome::UnexpectedExit => {
-                if query_image_path(pid).is_err() {
-                    let _ = active_overlays.lock().map(|mut g| g.remove(&overlay_key));
-                    return;
-                }
-                if started.elapsed() < Duration::from_millis(50) {
-                    rapid_failures = rapid_failures.saturating_add(1);
-                    if rapid_failures >= 3 {
-                        finish_active_lock(
-                            overlay_key,
-                            pid,
-                            0,
-                            false,
-                            matched_keys,
-                            false,
-                            active_overlays,
-                            unlocked_tracker,
-                            notif_guard,
-                        );
-                        return;
-                    }
-                } else {
-                    rapid_failures = 0;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
+    run_lockui_retry_loop(
+        pid,
+        overlay_key,
+        0,
+        false,
+        display_name,
+        matched_keys,
+        rect,
+        pipe_name,
+        active_overlays,
+        active_lockuis,
+        unlocked_tracker,
+        notif_guard,
+    );
 }
 
 fn notify_service_cancel(target_pid: u32) {
@@ -1421,7 +1724,7 @@ mod tests {
 
         // Simulate window 10 (WhatsApp) and Explorer window 30 being hidden/cloaked.
         let expired = tracker.prune_invisible(|h| h == 20 || h == 31, |_| true);
-        assert_eq!(expired, vec![vec!["whatsapp.exe".to_string()]]);
+        assert_eq!(expired, vec![(111, vec!["whatsapp.exe".to_string()])]);
         assert!(!tracker.is_unlocked(111, 10, false));
         assert!(tracker.is_unlocked(222, 20, false));
         assert!(!tracker.is_unlocked(333, 30, true));
@@ -1429,10 +1732,27 @@ mod tests {
     }
 
     #[test]
+    fn start_key_prevents_pid_reuse_unlock_leak_and_session_lock_clears_all() {
+        let mut tracker = UnlockedTracker::default();
+        tracker.mark_unlocked_with_key(4040, 100_001, false, &[10], vec!["notepad.exe".into()]);
+        assert!(tracker.is_unlocked_with_key(4040, 100_001, 10, false));
+        // Same PID reused with a different creation timestamp must NOT stay unlocked.
+        assert!(!tracker.is_unlocked_with_key(4040, 200_002, 11, false));
+
+        tracker.mark_unlocked_with_key(5050, 300_003, false, &[20], vec!["mspaint.exe".into()]);
+        let cleared = tracker.invalidate_all();
+        assert_eq!(cleared.len(), 1);
+        assert!(!tracker.is_unlocked_with_key(5050, 300_003, 20, false));
+    }
+
+    #[test]
     fn should_skip_exe_protects_shell_and_self_only() {
         assert!(should_skip_exe("applock-lockui.exe"));
         assert!(should_skip_exe("applock-manager.exe"));
         assert!(should_skip_exe("ApplicationFrameHost.exe"));
+        assert!(should_skip_exe("svchost.exe"));
+        assert!(should_skip_exe("RuntimeBroker.exe"));
+        assert!(should_skip_exe("TextInputHost.exe"));
         assert!(!should_skip_exe("explorer.exe"));
         assert!(!should_skip_exe("whatsapp.exe"));
         assert!(!should_skip_exe("notepad.exe"));

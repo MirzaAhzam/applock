@@ -243,6 +243,8 @@ pub struct ManagerStrings {
     pub err_service_offline: String,
     /// Warning shown for OneDrive-synced items.
     pub onedrive_warning: String,
+    /// Badge shown for critical system processes that must not be locked.
+    pub unsafe_app_label: String,
 }
 
 impl ManagerStrings {
@@ -312,6 +314,7 @@ impl ManagerStrings {
                 "mgr_limits_disk",
                 "Reading files directly from the drive if BitLocker is turned off.",
             ),
+            unsafe_app_label: get("mgr_unsafe_app_label", "Not safe to lock"),
             ..Self::default()
         };
         s.load_folder_strings(&map);

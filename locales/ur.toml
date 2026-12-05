@@ -83,3 +83,4 @@ mgr_err_verify_failed = "اجازت کی تبدیلی کی تصدیق نہ ہو 
 mgr_err_io = "فولڈر کی اجازتیں تبدیل نہیں کی جا سکیں۔"
 mgr_err_service_offline = "AppLock سروس نہیں چل رہی۔ بطور Administrator شروع کریں اور دوبارہ کوشش کریں۔"
 mgr_onedrive_warning = "ون ڈرائیو آئٹم لاک رہنے تک سنک ایرر دکھا سکتا ہے۔"
+mgr_unsafe_app_label = "اس ایپ کو لاک کرنا محفوظ نہیں"

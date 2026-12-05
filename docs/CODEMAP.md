@@ -1,7 +1,7 @@
 # AppLock Codemap
 
 ## Crates & Key Files
-- `crates/applock-core`: Rules, DPAPI config, Argon2id auth, lockout, activity log.
+- `crates/applock-core`: Rules, DPAPI config, Argon2id auth, lockout, activity & diagnostic logs (`diagnostics.rs`, `rules.rs`).
   - `auth.rs`: Argon2id password/PIN hashing and constant-time comparison.
   - `config.rs`: Atomic DPAPI config storage with last-known-good fallback (`FR-TAMP-04`).
   - `lockout.rs`: Escalating wrong-attempt lockout state machine (`FR-AUTH-04`).
@@ -15,6 +15,7 @@
 - `crates/applock-manager`: Software-rendered Slint Manager UI (`ui/manager/manager.slint`).
 - `crates/applock-i18n`: Localization loader (`locales/en.toml`, `locales/ur.toml`, RTL helpers).
 - `xtask` & `tests/perf/budgets.toml`: Build, budget verification, and packaging helpers.
+- `tests/applock-testapp`: Dev-only multi-mode test target (`applock-testapp`) and CI E2E runner (`applock-e2e`).
 - `.github/workflows/`: `ci.yml`, `release.yml`, `pr-title.yml`, `security.yml`.
 
 ## Key Subsystems
@@ -22,6 +23,7 @@
 - **Credential system:** `crates/applock-core/src/auth.rs` (Argon2id + `subtle` constant-time verify), `crates/applock-core/src/lockout.rs` (lockout), `crates/applock-core/src/config.rs` (DPAPI storage), verified solely in `crates/applock-service/src/main.rs`.
 
 ## Recent Work
+- App-locking stability: JSON-lines diagnostics (`1 MiB x 3`), `AppCategory` strategies, `(pid, start_key)` instance state machine, critical-app refusal, 3-retry LockUI safety, `WM_CLOSE`+3s cancel, and real-process E2E harness.
 - Added remote-build (section 12) & lean mode (section 13) in `AGENTS.md` and created `docs/CODEMAP.md` ([PR #56](https://github.com/MirzaAhzam/applock/pull/56)).
 - `0.5.0` (#55): Release PR; separate visible lock-only folders and dedicated hidden tab (#54).
 - `0.4.3` (#53): Lock and unlock folders reliably without locking out the service (#52).

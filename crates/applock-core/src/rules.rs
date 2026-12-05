@@ -72,6 +72,124 @@ impl RuleEngine {
     }
 }
 
+/// Locking strategy category determined for an application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppCategory {
+    /// Standard desktop executable where process freeze before first window is safe.
+    ClassicSingleProcess,
+    /// Multi-process / Electron / Chromium / WebView2 app where child IPC breaks if frozen alone.
+    MultiProcess,
+    /// Packaged UWP/Store app (`WindowsApps` / `SystemApps`) gated via window visibility & overlay.
+    UwpStore,
+    /// Windows File Explorer folder windows (`CabinetWClass` / `ExploreWClass`), never process-killed.
+    Explorer,
+    /// Critical Windows shell/system/self process that must never be locked or suspended.
+    CriticalSystem,
+}
+
+impl AppCategory {
+    /// Stable diagnostic strategy name logged for lock decisions.
+    #[must_use]
+    pub const fn strategy_name(self) -> &'static str {
+        match self {
+            Self::ClassicSingleProcess => "classic_suspend",
+            Self::MultiProcess => "multi_window_gate",
+            Self::UwpStore => "uwp_window_gate",
+            Self::Explorer => "explorer_window",
+            Self::CriticalSystem => "critical_refused",
+        }
+    }
+}
+
+const CRITICAL_SYSTEM_EXES: &[&str] = &[
+    "svchost.exe",
+    "runtimebroker.exe",
+    "applicationframehost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "searchapp.exe",
+    "sihost.exe",
+    "dwm.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "lsass.exe",
+    "services.exe",
+    "fontdrvhost.exe",
+    "textinputhost.exe",
+    "smss.exe",
+    "winlogon.exe",
+    "conhost.exe",
+    "ctfmon.exe",
+    "taskhostw.exe",
+    "audiodg.exe",
+    "spoolsv.exe",
+    "dllhost.exe",
+    "consent.exe",
+    "smartscreen.exe",
+    "securityhealthsystray.exe",
+];
+
+const MULTI_PROCESS_EXES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "discord.exe",
+    "teams.exe",
+    "ms-teams.exe",
+    "slack.exe",
+    "code.exe",
+    "spotify.exe",
+    "telegram.exe",
+    "whatsapp.exe",
+    "whatsapp.root.exe",
+    "notion.exe",
+    "obsidian.exe",
+    "figma.exe",
+    "postman.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "epicgameslauncher.exe",
+];
+
+/// Returns `true` if `app_id` is a critical Windows system/host/self executable
+/// that is unsafe to lock or suspend.
+#[must_use]
+pub fn is_critical_system_app(app_id: &str) -> bool {
+    let norm = app_id.trim().to_ascii_lowercase();
+    let file = norm.rsplit(['\\', '/']).next().unwrap_or(&norm);
+    file.starts_with("applock-")
+        || CRITICAL_SYSTEM_EXES.contains(&file)
+        || file == "microsoft.windows.shellexperiencehost"
+        || file == "microsoft.windows.startmenuexperiencehost"
+        || file == "microsoft.windows.search"
+        || file == "microsoftwindows.client.cbs"
+}
+
+/// Classifies an application by `app_id` and optional full `image_path` into its locking strategy.
+#[must_use]
+pub fn classify_app(app_id: &str, image_path: Option<&str>) -> AppCategory {
+    let norm = app_id.trim().to_ascii_lowercase();
+    let file = norm.rsplit(['\\', '/']).next().unwrap_or(&norm);
+    if is_critical_system_app(file) {
+        return AppCategory::CriticalSystem;
+    }
+    if file == "explorer.exe" {
+        return AppCategory::Explorer;
+    }
+    if image_path.is_some_and(|p| uwp_package_prefix_from_path(p).is_some()) {
+        return AppCategory::UwpStore;
+    }
+    if MULTI_PROCESS_EXES.contains(&file) {
+        return AppCategory::MultiProcess;
+    }
+    AppCategory::ClassicSingleProcess
+}
+
 /// Extracts a lowercase UWP/Store package name prefix from a `WindowsApps` or `SystemApps`
 /// executable path (for example `5319275a.whatsappdesktop` from
 /// `C:\Program Files\WindowsApps\5319275a.WhatsAppDesktop_2.2448.2.0_x64__cv1g1gvanyjgm\WhatsApp.exe`).
@@ -147,6 +265,42 @@ mod tests {
         assert_eq!(
             uwp_package_prefix_from_path(r"C:\Windows\System32\notepad.exe"),
             None
+        );
+    }
+
+    #[test]
+    fn classify_app_separates_critical_explorer_uwp_multiprocess_and_classic() {
+        assert_eq!(
+            classify_app("svchost.exe", None),
+            AppCategory::CriticalSystem
+        );
+        assert_eq!(
+            classify_app("RuntimeBroker.exe", None),
+            AppCategory::CriticalSystem
+        );
+        assert_eq!(
+            classify_app("TextInputHost.exe", None),
+            AppCategory::CriticalSystem
+        );
+        assert_eq!(
+            classify_app("applock-manager.exe", None),
+            AppCategory::CriticalSystem
+        );
+        assert_eq!(classify_app("explorer.exe", None), AppCategory::Explorer);
+        assert_eq!(
+            classify_app("msedge.exe", None),
+            AppCategory::MultiProcess
+        );
+        assert_eq!(
+            classify_app(
+                "Notepad.exe",
+                Some(r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe")
+            ),
+            AppCategory::UwpStore
+        );
+        assert_eq!(
+            classify_app("notepad.exe", Some(r"C:\Windows\System32\notepad.exe")),
+            AppCategory::ClassicSingleProcess
         );
     }
 }

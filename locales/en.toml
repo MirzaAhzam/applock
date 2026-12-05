@@ -83,3 +83,4 @@ mgr_err_verify_failed = "Permission change could not be verified. Run Repair loc
 mgr_err_io = "Could not change folder permissions."
 mgr_err_service_offline = "AppLock service is not running. Start AppLockService as Administrator and retry."
 mgr_onedrive_warning = "OneDrive sync may report an error while a synced item is locked."
+mgr_unsafe_app_label = "Not safe to lock"

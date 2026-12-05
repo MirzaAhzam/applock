@@ -13,9 +13,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostQuitMessage,
     TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
-    EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GWL_EXSTYLE, MSG,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT,
+    GWL_EXSTYLE, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WS_EX_TOOLWINDOW,
 };
 
 use crate::window::{force_window_repaint, get_window_bounds, is_window_cloaked, WindowBounds};
@@ -34,6 +34,8 @@ pub enum WindowEventKind {
     Hidden,
     /// Window started minimizing.
     Minimized,
+    /// Desktop switched (Windows lock / UAC secure desktop).
+    SessionLock,
     /// Global emergency exit shortcut (`Ctrl+Shift+Alt+Q`) pressed.
     EmergencyExit,
 }
@@ -189,6 +191,7 @@ where
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CLOAKED),
         (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
+        (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
     ];
 
     let mut hooks: Vec<HWINEVENTHOOK> = Vec::with_capacity(event_ranges.len());
@@ -269,6 +272,23 @@ unsafe extern "system" fn win_event_proc(
     _id_event_thread: u32,
     _event_time: u32,
 ) {
+    if event == EVENT_SYSTEM_DESKTOPSWITCH {
+        let ev = WindowEvent {
+            kind: WindowEventKind::SessionLock,
+            hwnd: 0,
+            pid: 0,
+            image_path: String::new(),
+            bounds: None,
+        };
+        HOOK_HANDLER.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(cb) = guard.as_mut() {
+                    cb(ev);
+                }
+            }
+        });
+        return;
+    }
     if hwnd.is_null() {
         return;
     }

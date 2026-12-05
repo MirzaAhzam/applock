@@ -323,6 +323,34 @@ pub enum Request {
         /// Plaintext credential bytes (redacted in `Debug`).
         secret: Vec<u8>,
     },
+    /// Append one sanitized diagnostic JSON line from `applock-agent`.
+    LogDiagnostic {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Single JSON-line diagnostic record (`<= 2048` bytes).
+        entry_json: String,
+    },
+    /// Clear all active unlocked app instances and grace windows (e.g. Windows lock or sleep).
+    InvalidateLocks {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+    },
+    /// Query from `applock-service` (as SYSTEM) whether `pid` is still alive.
+    QueryPidAlive {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target process ID.
+        pid: u32,
+    },
+    /// Notify `applock-service` that an unlocked app instance closed/minimized (`Always` mode).
+    RelockInstance {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Normalized app ID.
+        app_id: String,
+        /// Instance root PID (`0` to relock all instances of `app_id`).
+        pid: u32,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -471,6 +499,25 @@ fn fmt_vault_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("nonce", nonce)
             .field("hidden_mode", hidden_mode)
             .field("secret", &"[REDACTED]")
+            .finish(),
+        Request::LogDiagnostic { nonce, entry_json } => f
+            .debug_struct("LogDiagnostic")
+            .field("nonce", nonce)
+            .field("len", &entry_json.len())
+            .finish(),
+        Request::InvalidateLocks { nonce } => {
+            f.debug_struct("InvalidateLocks").field("nonce", nonce).finish()
+        }
+        Request::QueryPidAlive { nonce, pid } => f
+            .debug_struct("QueryPidAlive")
+            .field("nonce", nonce)
+            .field("pid", pid)
+            .finish(),
+        Request::RelockInstance { nonce, app_id, pid } => f
+            .debug_struct("RelockInstance")
+            .field("nonce", nonce)
+            .field("app_id", app_id)
+            .field("pid", pid)
             .finish(),
         _ => Ok(()),
     }
@@ -771,6 +818,29 @@ impl Request {
                 out.push(u8::from(*hidden_mode));
                 write_bytes(out, secret)?;
             }
+            Self::LogDiagnostic { nonce, entry_json } => {
+                if entry_json.len() > 2048 || entry_json.contains(['\r', '\n']) {
+                    return Err(IpcError::MalformedPayload);
+                }
+                out.push(25);
+                out.extend_from_slice(nonce);
+                write_bytes(out, entry_json.as_bytes())?;
+            }
+            Self::InvalidateLocks { nonce } => {
+                out.push(26);
+                out.extend_from_slice(nonce);
+            }
+            Self::QueryPidAlive { nonce, pid } => {
+                out.push(27);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(&pid.to_le_bytes());
+            }
+            Self::RelockInstance { nonce, app_id, pid } => {
+                out.push(28);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(&pid.to_le_bytes());
+                write_bytes(out, app_id.as_bytes())?;
+            }
             _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
@@ -866,8 +936,62 @@ impl Request {
                 Ok(Self::CancelLock { nonce, target_pid })
             }
             14..=24 => decode_vault_request(kind, nonce, rest),
+            25..=28 => decode_diag_and_instance_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
+    }
+}
+
+fn decode_diag_and_instance_request(
+    kind: u8,
+    nonce: [u8; 16],
+    rest: &[u8],
+) -> Result<Request, IpcError> {
+    match kind {
+        25 => {
+            let (raw, tail) = read_bytes(rest)?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            if raw.len() > 2048 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let entry_json = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            if entry_json.contains(['\r', '\n']) {
+                return Err(IpcError::MalformedPayload);
+            }
+            Ok(Request::LogDiagnostic { nonce, entry_json })
+        }
+        26 => {
+            if !rest.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::InvalidateLocks { nonce })
+        }
+        27 => {
+            if rest.len() != 4 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            Ok(Request::QueryPidAlive { nonce, pid })
+        }
+        28 => {
+            if rest.len() < 4 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let (raw, tail) = read_bytes(&rest[4..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let app_id = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::RelockInstance { nonce, app_id, pid })
+        }
+        _ => Err(IpcError::UnknownKind(kind)),
     }
 }
 
@@ -1765,6 +1889,34 @@ mod tests {
             *flag = 2;
         }
         assert_eq!(Response::decode(&bad_bool), Err(IpcError::MalformedPayload));
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_and_instance_requests_roundtrip_and_reject_malformed() -> Result<(), IpcError> {
+        let nonce = [9_u8; 16];
+        let reqs = [
+            Request::LogDiagnostic {
+                nonce,
+                entry_json: r#"{"event":"test","pid":42}"#.to_string(),
+            },
+            Request::InvalidateLocks { nonce },
+            Request::QueryPidAlive { nonce, pid: 1234 },
+            Request::RelockInstance {
+                nonce,
+                app_id: "whatsapp.exe".to_string(),
+                pid: 555,
+            },
+        ];
+        for req in &reqs {
+            let enc = req.encode()?;
+            assert_eq!(&Request::decode(&enc)?, req);
+        }
+        let bad_diag = Request::LogDiagnostic {
+            nonce,
+            entry_json: "bad\nline".to_string(),
+        };
+        assert_eq!(bad_diag.encode(), Err(IpcError::MalformedPayload));
         Ok(())
     }
 }

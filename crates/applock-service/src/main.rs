@@ -1,6 +1,6 @@
 //! `AppLock` Windows service binary: ETW launch interception, named-pipe IPC, Argon2id auth, and DPAPI config.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,13 +14,18 @@ use applock_core::config::{
     append_tamper_event, clear_vault_journal, load_with_marker, read_vault_journal, save_atomic,
     write_vault_journal, AppConfig, ConfigLoadOutcome, LockedPath, VaultJournalOp,
 };
-use applock_core::rules::{uwp_package_prefix_from_path, LockMode, LockedApp, RuleEngine};
+use applock_core::diagnostics::{now_unix_ms, DiagnosticLog, DiagnosticRecord};
+use applock_core::rules::{
+    classify_app, is_critical_system_app, uwp_package_prefix_from_path, AppCategory, LockMode,
+    LockedApp, RuleEngine,
+};
 use applock_ipc::{Request, Response, VaultPathInfo};
 use applock_sys::crypto::fill_random;
 use applock_sys::etw::EtwSession;
 use applock_sys::pipe::{PipeServer, EVENT_PIPE_NAME, PIPE_NAME};
 use applock_sys::process::{
-    current_cpu_time_100ns, current_private_memory_bytes, launch_hidden_command, query_image_path,
+    collect_process_tree, current_cpu_time_100ns, current_private_memory_bytes, is_process_alive,
+    launch_hidden_command, query_image_path, query_parent_pid, query_process_start_key,
     resume_process, suspend_process, terminate_process, wait_process_exit,
 };
 use applock_sys::scm::{run_as_windows_service, ScmOutcome};
@@ -36,13 +41,31 @@ use applock_sys::vault_acl::{
     VaultAclError, VaultErrorKind,
 };
 
+#[derive(Debug, Clone)]
+struct PendingProcess {
+    pid: u32,
+    start_key: u64,
+    strategy: &'static str,
+}
+
+#[derive(Debug, Clone)]
+struct UnlockedInstance {
+    root_pid: u32,
+    start_key: u64,
+    tree_pids: HashSet<u32>,
+}
+
 struct ServiceState {
     config_path: PathBuf,
     config: AppConfig,
     rules: RuleEngine,
     activity: ActivityLog,
+    service_diag: DiagnosticLog,
+    agent_diag: DiagnosticLog,
     tamper_locked: bool,
-    pending_pids: HashMap<String, Vec<u32>>,
+    pending_pids: HashMap<String, Vec<PendingProcess>>,
+    suspend_counts: HashMap<u32, u32>,
+    unlocked_instances: HashMap<String, Vec<UnlockedInstance>>,
 }
 
 impl ServiceState {
@@ -51,10 +74,105 @@ impl ServiceState {
     }
 
     fn should_lock_app(&self, app_id: &str, now_unix: u64) -> bool {
-        if !self.is_configured() {
+        if !self.is_configured() || is_critical_system_app(app_id) {
             return false;
         }
         self.rules.should_lock(app_id, now_unix)
+    }
+
+    fn suspend_tracked(&mut self, pid: u32) -> Result<u32, u32> {
+        match suspend_process(pid) {
+            Ok(()) => {
+                let entry = self.suspend_counts.entry(pid).or_insert(0);
+                *entry = entry.saturating_add(1);
+                Ok(*entry)
+            }
+            Err(e) => Err(e.code),
+        }
+    }
+
+    fn resume_tracked_all(&mut self, pid: u32) -> (u32, u32) {
+        let count = self.suspend_counts.remove(&pid).unwrap_or(0);
+        if count == 0 {
+            return (0, 0);
+        }
+        let mut last_err = 0_u32;
+        for _ in 0..count {
+            if let Err(e) = resume_process(pid) {
+                last_err = e.code;
+                break;
+            }
+        }
+        (count, last_err)
+    }
+
+    fn has_unlocked_ancestor(&mut self, app_id: &str, pid: u32) -> bool {
+        let ppid = query_parent_pid(pid).unwrap_or(0);
+        let Some(list) = self.unlocked_instances.get_mut(app_id) else {
+            return false;
+        };
+        list.retain(|inst| {
+            let alive = is_process_alive(inst.root_pid)
+                && (inst.start_key == 0
+                    || query_process_start_key(inst.root_pid) == Some(inst.start_key));
+            alive
+        });
+        for inst in list.iter_mut() {
+            if pid == inst.root_pid
+                || inst.tree_pids.contains(&pid)
+                || (ppid != 0 && (ppid == inst.root_pid || inst.tree_pids.contains(&ppid)))
+            {
+                inst.tree_pids.insert(pid);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_unlocked_instance(&mut self, app_id: &str, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        let key = app_id.to_ascii_lowercase();
+        let start_key = query_process_start_key(pid).unwrap_or(0);
+        let mut tree_pids = HashSet::new();
+        for p in collect_process_tree(pid) {
+            tree_pids.insert(p);
+        }
+        tree_pids.insert(pid);
+        let list = self.unlocked_instances.entry(key).or_default();
+        list.retain(|inst| inst.root_pid != pid && is_process_alive(inst.root_pid));
+        list.push(UnlockedInstance {
+            root_pid: pid,
+            start_key,
+            tree_pids,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_diag(
+        &self,
+        event: &str,
+        pid: u32,
+        exe: &str,
+        package_family: Option<String>,
+        strategy: &str,
+        suspend_count: Option<u32>,
+        result: &str,
+        win32_error: u32,
+    ) {
+        self.service_diag.append(&DiagnosticRecord {
+            time_ms: now_unix_ms(),
+            source: "service".to_string(),
+            event: event.to_string(),
+            pid,
+            exe: exe.to_string(),
+            package_family,
+            strategy: strategy.to_string(),
+            suspend_count,
+            result: result.to_string(),
+            win32_error,
+        });
     }
 }
 
@@ -117,14 +235,11 @@ fn default_config_path() -> PathBuf {
     PathBuf::from("config.bin")
 }
 
-fn activity_log_path(config_path: &Path) -> PathBuf {
+fn diag_dir_from_config(config_path: &Path) -> PathBuf {
     config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(
-            || PathBuf::from("logs").join("activity.log"),
-            |p| p.join("logs").join("activity.log"),
-        )
+        .map_or_else(|| PathBuf::from("logs"), |p| p.join("logs"))
 }
 
 fn tamper_log_path(config_path: &Path) -> PathBuf {
@@ -323,7 +438,7 @@ fn spawn_pipe_server(state: &Arc<Mutex<ServiceState>>) {
 
 fn handle_set_app_locked(state: &Arc<Mutex<ServiceState>>, app_id: &str, locked: bool) -> bool {
     let normalized = app_id.trim().to_ascii_lowercase();
-    if normalized.is_empty() || normalized.starts_with("applock-") {
+    if normalized.is_empty() || (locked && is_critical_system_app(&normalized)) {
         return false;
     }
     let Ok(mut guard) = state.lock() else {
@@ -433,11 +548,23 @@ fn resolve_app_id(pid: u32) -> Option<String> {
     })
 }
 
+fn find_pending_app_id(state: &Arc<Mutex<ServiceState>>, pid: u32) -> Option<String> {
+    let guard = state.lock().ok()?;
+    for (app_id, list) in &guard.pending_pids {
+        if list.iter().any(|p| p.pid == pid) {
+            return Some(app_id.clone());
+        }
+    }
+    None
+}
+
 fn resolve_matching_app_id(state: &Arc<Mutex<ServiceState>>, pid: u32, now: u64) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    let path = query_image_path(pid).ok()?;
+    let Ok(path) = query_image_path(pid) else {
+        return find_pending_app_id(state, pid);
+    };
     let exe_name = Path::new(&path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -455,10 +582,12 @@ fn resolve_matching_app_id(state: &Arc<Mutex<ServiceState>>, pid: u32, now: u64)
             }
         }
     }
-    exe_name.or(uwp_prefix)
+    exe_name
+        .or(uwp_prefix)
+        .or_else(|| find_pending_app_id(state, pid))
 }
 
-fn drain_pending_pids(state: &Arc<Mutex<ServiceState>>, app_id: &str) -> Vec<u32> {
+fn drain_pending_pids(state: &Arc<Mutex<ServiceState>>, app_id: &str) -> Vec<PendingProcess> {
     state
         .lock()
         .ok()
@@ -476,13 +605,53 @@ fn handle_verify_credential(
     let (allowed, lockout_remaining_secs) =
         verify_and_update(state, secret, resolved_app.as_deref());
     if allowed && target_pid != 0 {
-        let _ = resume_process(target_pid);
+        let mut to_resume = vec![target_pid];
+        let mut strategy = "window_gate";
         if let Some(app_id) = resolved_app.as_deref() {
-            for extra_pid in drain_pending_pids(state, app_id) {
-                if extra_pid != target_pid {
-                    let _ = resume_process(extra_pid);
+            for pending in drain_pending_pids(state, app_id) {
+                strategy = pending.strategy;
+                if pending.pid != target_pid {
+                    to_resume.push(pending.pid);
                 }
             }
+        }
+        for tree_pid in collect_process_tree(target_pid) {
+            if !to_resume.contains(&tree_pid) {
+                to_resume.push(tree_pid);
+            }
+        }
+        if let Ok(mut guard) = state.lock() {
+            if let Some(app_id) = resolved_app.as_deref() {
+                guard.record_unlocked_instance(app_id, target_pid);
+            }
+            for &pid in &to_resume {
+                let (cnt, err) = guard.resume_tracked_all(pid);
+                if cnt > 0 || pid == target_pid {
+                    guard.log_diag(
+                        "unlock",
+                        pid,
+                        resolved_app.as_deref().unwrap_or("<unknown>"),
+                        None,
+                        strategy,
+                        Some(0),
+                        if err == 0 { "resumed" } else { "resume_error" },
+                        err,
+                    );
+                }
+            }
+        }
+    } else if !allowed && target_pid != 0 {
+        if let Ok(guard) = state.lock() {
+            guard.log_diag(
+                "unlock",
+                target_pid,
+                resolved_app.as_deref().unwrap_or("<unknown>"),
+                None,
+                "verify",
+                guard.suspend_counts.get(&target_pid).copied(),
+                "denied",
+                0,
+            );
         }
     }
     Response::CredentialResult {
@@ -496,29 +665,42 @@ fn is_protected_shell_process(pid: u32) -> bool {
     let Some(exe) = resolve_app_id(pid) else {
         return false;
     };
-    exe == "explorer.exe" || exe == "applicationframehost.exe" || exe.starts_with("applock-")
+    exe == "explorer.exe" || is_critical_system_app(&exe)
 }
 
 fn handle_cancel_lock(state: &Arc<Mutex<ServiceState>>, target_pid: u32) -> bool {
     if target_pid == 0 {
         return false;
     }
+    let mut pids = vec![target_pid];
     if let Some(app_id) = resolve_matching_app_id(state, target_pid, now_unix_secs()) {
-        for extra_pid in drain_pending_pids(state, &app_id) {
-            if extra_pid != target_pid && !is_protected_shell_process(extra_pid) {
-                let _ = terminate_process(extra_pid);
+        for p in drain_pending_pids(state, &app_id) {
+            if !pids.contains(&p.pid) {
+                pids.push(p.pid);
             }
         }
     }
     if let Some(app_id) = resolve_app_id(target_pid) {
-        for extra_pid in drain_pending_pids(state, &app_id) {
-            if extra_pid != target_pid && !is_protected_shell_process(extra_pid) {
-                let _ = terminate_process(extra_pid);
+        for p in drain_pending_pids(state, &app_id) {
+            if !pids.contains(&p.pid) {
+                pids.push(p.pid);
             }
         }
     }
-    if !is_protected_shell_process(target_pid) {
-        let _ = terminate_process(target_pid);
+    for tree_pid in collect_process_tree(target_pid) {
+        if !pids.contains(&tree_pid) {
+            pids.push(tree_pid);
+        }
+    }
+    for pid in pids {
+        if is_protected_shell_process(pid) {
+            continue;
+        }
+        if let Ok(mut guard) = state.lock() {
+            let _ = guard.resume_tracked_all(pid);
+            guard.log_diag("cancel", pid, "<target>", None, "cancel", Some(0), "terminated", 0);
+        }
+        let _ = terminate_process(pid);
     }
     true
 }
@@ -1362,6 +1544,10 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             nonce,
             ok: handle_cancel_lock(state, target_pid),
         },
+        Ok(req @ (Request::LogDiagnostic { .. }
+        | Request::InvalidateLocks { .. }
+        | Request::QueryPidAlive { .. }
+        | Request::RelockInstance { .. })) => handle_diag_or_instance_req(state, req),
         Ok(
             req @ (Request::ListLockedPaths { .. }
             | Request::LockPath { .. }
@@ -1376,6 +1562,48 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             | Request::RepairVaultMode { .. }),
         ) => handle_vault_request(state, req),
         Err(_) => Response::Error {
+            nonce: [0_u8; 16],
+            code: 400,
+        },
+    }
+}
+
+fn handle_diag_or_instance_req(state: &Arc<Mutex<ServiceState>>, req: Request) -> Response {
+    match req {
+        Request::LogDiagnostic { nonce, entry_json } => {
+            let ok = state.lock().is_ok_and(|g| {
+                g.agent_diag.append_raw_line(&entry_json);
+                true
+            });
+            Response::Ack { nonce, ok }
+        }
+        Request::InvalidateLocks { nonce } => {
+            let ok = state.lock().is_ok_and(|mut g| {
+                g.rules.invalidate_all();
+                g.unlocked_instances.clear();
+                g.log_diag("invalidate", 0, "*", None, "state_machine", None, "relocked_all", 0);
+                true
+            });
+            Response::Ack { nonce, ok }
+        }
+        Request::QueryPidAlive { nonce, pid } => Response::Ack {
+            nonce,
+            ok: is_process_alive(pid),
+        },
+        Request::RelockInstance { nonce, app_id, pid } => {
+            let ok = state.lock().is_ok_and(|mut g| {
+                let key = app_id.trim().to_ascii_lowercase();
+                if pid == 0 {
+                    g.unlocked_instances.remove(&key);
+                } else if let Some(list) = g.unlocked_instances.get_mut(&key) {
+                    list.retain(|inst| inst.root_pid != pid && !inst.tree_pids.contains(&pid));
+                }
+                g.log_diag("relock", pid, &key, None, "state_machine", None, "relocked", 0);
+                true
+            });
+            Response::Ack { nonce, ok }
+        }
+        _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
         },
@@ -1466,12 +1694,243 @@ fn handle_vault_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Respo
     }
 }
 
+fn parse_service_args(args: &[String]) -> (PathBuf, Option<PathBuf>, Vec<String>) {
+    let mut config_path = default_config_path();
+    let mut diag_dir = None;
+    let mut apps_override = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--config" => {
+                if let Some(val) = it.next() {
+                    config_path = PathBuf::from(val);
+                }
+            }
+            "--diag-dir" => {
+                if let Some(val) = it.next() {
+                    diag_dir = Some(PathBuf::from(val));
+                }
+            }
+            other => apps_override.push(other.to_ascii_lowercase()),
+        }
+    }
+    (config_path, diag_dir, apps_override)
+}
+
+fn handle_etw_process_start(
+    state_etw: &Arc<Mutex<ServiceState>>,
+    tx: &std::sync::mpsc::Sender<(u32, String)>,
+    pid: u32,
+    path: &str,
+) {
+    let exe_name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let uwp_prefix = uwp_package_prefix_from_path(path);
+    if exe_name.is_empty() && uwp_prefix.is_none() {
+        return;
+    }
+    if is_critical_system_app(&exe_name) || exe_name == "explorer.exe" {
+        return;
+    }
+
+    let now = now_unix_secs();
+    let Ok(mut guard) = state_etw.lock() else {
+        return;
+    };
+    let matched_id = if !exe_name.is_empty() && guard.should_lock_app(&exe_name, now) {
+        exe_name.clone()
+    } else if let Some(pkg) = uwp_prefix
+        .as_ref()
+        .filter(|p| guard.should_lock_app(p, now))
+    {
+        pkg.clone()
+    } else {
+        return;
+    };
+
+    if guard.has_unlocked_ancestor(&matched_id, pid) {
+        guard.log_diag(
+            "etw_start",
+            pid,
+            &exe_name,
+            uwp_prefix,
+            "inherit_unlock",
+            Some(0),
+            "allowed_child",
+            0,
+        );
+        return;
+    }
+
+    let category = classify_app(&exe_name, Some(path));
+    if matches!(category, AppCategory::UwpStore | AppCategory::MultiProcess) {
+        queue_window_gated_etw(
+            &mut guard,
+            tx,
+            pid,
+            &exe_name,
+            uwp_prefix,
+            &matched_id,
+            category.strategy_name(),
+        );
+        return;
+    }
+
+    suspend_classic_or_tree_etw(&mut guard, tx, pid, &exe_name, uwp_prefix, &matched_id);
+}
+
+fn queue_window_gated_etw(
+    guard: &mut ServiceState,
+    tx: &std::sync::mpsc::Sender<(u32, String)>,
+    pid: u32,
+    exe_name: &str,
+    uwp_prefix: Option<String>,
+    matched_id: &str,
+    strategy: &'static str,
+) {
+    let has_live_unlocked = guard
+        .unlocked_instances
+        .get(matched_id)
+        .is_some_and(|list| list.iter().any(|i| is_process_alive(i.root_pid)));
+    if has_live_unlocked {
+        guard.log_diag(
+            "etw_start",
+            pid,
+            exe_name,
+            uwp_prefix,
+            strategy,
+            Some(0),
+            "sibling_already_unlocked",
+            0,
+        );
+        return;
+    }
+    let start_key = query_process_start_key(pid).unwrap_or(0);
+    let list = guard
+        .pending_pids
+        .entry(matched_id.to_string())
+        .or_default();
+    list.retain(|p| is_process_alive(p.pid));
+    list.push(PendingProcess {
+        pid,
+        start_key,
+        strategy,
+    });
+    let should_prompt = list.len() == 1;
+    guard.log_diag(
+        "etw_start",
+        pid,
+        exe_name,
+        uwp_prefix,
+        strategy,
+        Some(0),
+        if should_prompt {
+            "prompt_queued"
+        } else {
+            "grouped_pending"
+        },
+        0,
+    );
+    if should_prompt {
+        let _ = tx.send((pid, matched_id.to_string()));
+    }
+}
+
+fn suspend_classic_or_tree_etw(
+    guard: &mut ServiceState,
+    tx: &std::sync::mpsc::Sender<(u32, String)>,
+    pid: u32,
+    exe_name: &str,
+    uwp_prefix: Option<String>,
+    matched_id: &str,
+) {
+    let ppid = query_parent_pid(pid).unwrap_or(0);
+    let parent_pending = ppid != 0
+        && guard
+            .pending_pids
+            .get(matched_id)
+            .is_some_and(|l| l.iter().any(|p| p.pid == ppid));
+
+    let tree = collect_process_tree(pid);
+    let mut strategy = if tree.len() > 1 {
+        "tree_suspend"
+    } else {
+        "classic_suspend"
+    };
+    let mut suspended_pids = Vec::new();
+    let mut err_code = 0_u32;
+    for target in tree {
+        match guard.suspend_tracked(target) {
+            Ok(_) => suspended_pids.push(target),
+            Err(code) => {
+                err_code = code;
+                for prev in suspended_pids.drain(..) {
+                    let _ = guard.resume_tracked_all(prev);
+                }
+                strategy = "window_gate_fallback";
+                break;
+            }
+        }
+    }
+
+    let start_key = query_process_start_key(pid).unwrap_or(0);
+    let sc = guard.suspend_counts.get(&pid).copied();
+    let list = guard
+        .pending_pids
+        .entry(matched_id.to_string())
+        .or_default();
+    list.retain(|p| is_process_alive(p.pid));
+    for sp in suspended_pids {
+        if !list.iter().any(|p| p.pid == sp) {
+            list.push(PendingProcess {
+                pid: sp,
+                start_key: query_process_start_key(sp).unwrap_or(0),
+                strategy,
+            });
+        }
+    }
+    if !list.iter().any(|p| p.pid == pid) {
+        list.push(PendingProcess {
+            pid,
+            start_key,
+            strategy,
+        });
+    }
+    let should_prompt = !parent_pending && list.len() == 1;
+    guard.log_diag(
+        "etw_start",
+        pid,
+        exe_name,
+        uwp_prefix,
+        strategy,
+        sc,
+        if err_code == 0 {
+            if should_prompt {
+                "suspended_prompt"
+            } else {
+                "suspended_grouped"
+            }
+        } else {
+            "suspend_failed_fallback"
+        },
+        err_code,
+    );
+    if should_prompt {
+        let _ = tx.send((pid, matched_id.to_string()));
+    }
+}
+
 fn run_service(args: &[String]) -> ExitCode {
-    let config_path = default_config_path();
-    let apps_override: Vec<String> = args.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let (config_path, diag_override, apps_override) = parse_service_args(args);
     let (config, tamper_locked) = load_or_init_config(&config_path, &apps_override);
     let rules = RuleEngine::from_apps(&config.locked_apps);
-    let activity = ActivityLog::new(activity_log_path(&config_path));
+    let diag_dir = diag_override.unwrap_or_else(|| diag_dir_from_config(&config_path));
+    let activity = ActivityLog::new(diag_dir.join("activity.log"));
+    let service_diag = DiagnosticLog::new(diag_dir.join("service-diag.jsonl"));
+    let agent_diag = DiagnosticLog::new(diag_dir.join("agent-diag.jsonl"));
 
     println!("AppLock Service running (ETW + DPAPI config + Argon2id + Named Pipe).");
     println!("Config: {}", config_path.display());
@@ -1481,8 +1940,12 @@ fn run_service(args: &[String]) -> ExitCode {
         config,
         rules,
         activity,
+        service_diag,
+        agent_diag,
         tamper_locked,
         pending_pids: HashMap::new(),
+        suspend_counts: HashMap::new(),
+        unlocked_instances: HashMap::new(),
     }));
     enable_vault_privileges();
     reconcile_vault_on_startup(&state);
@@ -1493,46 +1956,7 @@ fn run_service(args: &[String]) -> ExitCode {
     let state_etw = Arc::clone(&state);
 
     let _session = match EtwSession::start(move |pid, path| {
-        let exe_name = Path::new(path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if exe_name == "explorer.exe"
-            || exe_name == "applicationframehost.exe"
-            || exe_name.starts_with("applock-")
-        {
-            return;
-        }
-        let uwp_prefix = uwp_package_prefix_from_path(path);
-        if exe_name.is_empty() && uwp_prefix.is_none() {
-            return;
-        }
-        let now = now_unix_secs();
-        let Ok(mut guard) = state_etw.lock() else {
-            return;
-        };
-        let matched_id = if !exe_name.is_empty() && guard.should_lock_app(&exe_name, now) {
-            exe_name
-        } else if let Some(pkg) = uwp_prefix
-            .as_ref()
-            .filter(|p| guard.should_lock_app(p, now))
-        {
-            pkg.clone()
-        } else {
-            return;
-        };
-        // Packaged/UWP apps (WindowsApps / SystemApps) deadlock COM/PLM activation if
-        // suspended at ProcessStart; let the agent hide and lock their windows cleanly instead.
-        let is_packaged = uwp_prefix.is_some();
-        if is_packaged || suspend_process(pid).is_ok() {
-            let list = guard.pending_pids.entry(matched_id.clone()).or_default();
-            list.retain(|&p| query_image_path(p).is_ok());
-            list.push(pid);
-            if list.len() == 1 {
-                let _ = tx.send((pid, matched_id));
-            }
-        }
+        handle_etw_process_start(&state_etw, &tx, pid, path);
     }) {
         Ok(s) => s,
         Err(e) => {
@@ -1546,6 +1970,22 @@ fn run_service(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn resume_on_event_pipe_error(state: &Arc<Mutex<ServiceState>>, pid: u32, exe_name: &str) {
+    if let Ok(mut guard) = state.lock() {
+        let _ = guard.resume_tracked_all(pid);
+        guard.log_diag(
+            "event_pipe",
+            pid,
+            exe_name,
+            None,
+            "etw_dispatch",
+            Some(0),
+            "pipe_send_failed",
+            0,
+        );
+    }
+}
+
 fn dispatch_lock_events(
     rx: std::sync::mpsc::Receiver<(u32, String)>,
     state: &Arc<Mutex<ServiceState>>,
@@ -1554,9 +1994,9 @@ fn dispatch_lock_events(
         eprintln!("Warning: could not bind event pipe {EVENT_PIPE_NAME}");
         for (pid, exe_name) in rx {
             for extra in drain_pending_pids(state, &exe_name) {
-                let _ = terminate_process(extra);
+                resume_on_event_pipe_error(state, extra.pid, &exe_name);
             }
-            let _ = terminate_process(pid);
+            resume_on_event_pipe_error(state, pid, &exe_name);
         }
         return;
     };
@@ -1565,10 +2005,7 @@ fn dispatch_lock_events(
     for (pid, exe_name) in rx {
         let mut nonce = [0_u8; 16];
         if fill_random(&mut nonce).is_err() {
-            for extra in drain_pending_pids(state, &exe_name) {
-                let _ = terminate_process(extra);
-            }
-            let _ = terminate_process(pid);
+            resume_on_event_pipe_error(state, pid, &exe_name);
             continue;
         }
         let Ok(frame) = (Response::LockEvent {
@@ -1577,10 +2014,7 @@ fn dispatch_lock_events(
             app_id: exe_name.clone(),
         })
         .encode() else {
-            for extra in drain_pending_pids(state, &exe_name) {
-                let _ = terminate_process(extra);
-            }
-            let _ = terminate_process(pid);
+            resume_on_event_pipe_error(state, pid, &exe_name);
             continue;
         };
 
@@ -1595,10 +2029,7 @@ fn dispatch_lock_events(
         if !(connected && server.write_frame(&frame).is_ok()) {
             server.disconnect();
             connected = false;
-            for extra in drain_pending_pids(state, &exe_name) {
-                let _ = terminate_process(extra);
-            }
-            let _ = terminate_process(pid);
+            resume_on_event_pipe_error(state, pid, &exe_name);
         }
     }
 }
@@ -1715,12 +2146,18 @@ mod tests {
             ..Default::default()
         };
         let activity = ActivityLog::new(dir.join("activity.log"));
+        let service_diag = DiagnosticLog::new(dir.join("service-diag.jsonl"));
+        let agent_diag = DiagnosticLog::new(dir.join("agent-diag.jsonl"));
         let state = Arc::new(Mutex::new(ServiceState {
             config: cfg,
             config_path: cfg_path,
             rules: RuleEngine::from_apps(&[]),
             pending_pids: HashMap::new(),
+            suspend_counts: HashMap::new(),
+            unlocked_instances: HashMap::new(),
             activity,
+            service_diag,
+            agent_diag,
             tamper_locked: false,
         }));
         Some((state, dir))
@@ -2322,6 +2759,83 @@ mod tests {
             Some(Response::CredentialResult { allowed: true, .. })
         ));
         assert!(std::fs::read_dir(&visible_folder).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn critical_system_apps_are_refused_and_state_machine_handles_relock() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let nonce = [5_u8; 16];
+
+        // Critical system processes must be refused by SetAppLocked and never locked.
+        for critical in ["svchost.exe", "RuntimeBroker.exe", "dwm.exe", "TextInputHost.exe"] {
+            assert!(matches!(
+                send_test_req(
+                    &state,
+                    &Request::SetAppLocked {
+                        nonce,
+                        app_id: critical.to_string(),
+                        locked: true,
+                    }
+                ),
+                Some(Response::Ack { ok: false, .. })
+            ));
+            assert!(matches!(
+                send_test_req(
+                    &state,
+                    &Request::QueryAppLocked {
+                        nonce,
+                        app_id: critical.to_string(),
+                    }
+                ),
+                Some(Response::AppLockStatus { locked: false, .. })
+            ));
+        }
+
+        // LogDiagnostic, QueryPidAlive, RelockInstance, InvalidateLocks all succeed cleanly.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::LogDiagnostic {
+                    nonce,
+                    entry_json: r#"{"event":"test","pid":1}"#.to_string(),
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(dir.join("agent-diag.jsonl").exists());
+
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::QueryPidAlive {
+                    nonce,
+                    pid: std::process::id(),
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::InvalidateLocks { nonce }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::RelockInstance {
+                    nonce,
+                    app_id: "whatsapp.exe".to_string(),
+                    pid: 0,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

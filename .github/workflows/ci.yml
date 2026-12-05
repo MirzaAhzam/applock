@@ -43,6 +43,24 @@ jobs:
       - name: Check budgets
         run: cargo xtask check-budgets
 
+      - name: Run real-process E2E locking test and check Application Error (ID 1000)
+        shell: pwsh
+        run: |
+          $e2eStart = (Get-Date).AddSeconds(-2)
+          .\target\release\applock-e2e.exe
+          $e2eExit = $LASTEXITCODE
+          $crashes = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $e2eStart } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'applock-|notepad\.exe|mspaint\.exe' }
+          if ($crashes) {
+            Write-Host "=== Application Error (Event ID 1000) Detected ==="
+            $crashes | Format-List TimeCreated, Id, Message
+            exit 1
+          }
+          if ($e2eExit -ne 0) {
+            exit $e2eExit
+          }
+          Write-Host "Event Log check clean: zero Application Error (ID 1000) events."
+
       - name: Package installer and verify 10 MiB budget
         run: cargo xtask package --version 0.1.0
 
