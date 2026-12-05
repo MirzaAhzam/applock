@@ -1871,6 +1871,37 @@ fn queue_window_gated_etw(
     }
 }
 
+fn record_pending_tree(
+    guard: &mut ServiceState,
+    matched_id: &str,
+    pid: u32,
+    suspended_pids: &[u32],
+    strategy: &'static str,
+) {
+    let start_key = query_process_start_key(pid).unwrap_or(0);
+    let list = guard
+        .pending_pids
+        .entry(matched_id.to_string())
+        .or_default();
+    list.retain(|p| is_process_alive(p.pid));
+    for &sp in suspended_pids {
+        if !list.iter().any(|p| p.pid == sp) {
+            list.push(PendingProcess {
+                pid: sp,
+                start_key: query_process_start_key(sp).unwrap_or(0),
+                strategy,
+            });
+        }
+    }
+    if !list.iter().any(|p| p.pid == pid) {
+        list.push(PendingProcess {
+            pid,
+            start_key,
+            strategy,
+        });
+    }
+}
+
 fn suspend_classic_or_tree_etw(
     guard: &mut ServiceState,
     tx: &std::sync::mpsc::Sender<(u32, String)>,
@@ -1879,14 +1910,42 @@ fn suspend_classic_or_tree_etw(
     uwp_prefix: Option<String>,
     matched_id: &str,
 ) {
+    if !is_process_alive(pid) {
+        return;
+    }
+    let already_pending = guard
+        .pending_pids
+        .get(matched_id)
+        .is_some_and(|l| l.iter().any(|p| p.pid == pid && is_process_alive(p.pid)));
+    if already_pending {
+        guard.log_diag(
+            "etw_start",
+            pid,
+            exe_name,
+            uwp_prefix,
+            "pending_skip",
+            guard.suspend_counts.get(&pid).copied(),
+            "already_pending",
+            0,
+        );
+        return;
+    }
+
     let parent_pid = query_parent_pid(pid).unwrap_or(0);
     let parent_pending = parent_pid != 0
         && guard
             .pending_pids
             .get(matched_id)
             .is_some_and(|l| l.iter().any(|p| p.pid == parent_pid));
+    let had_live_pending = guard
+        .pending_pids
+        .get(matched_id)
+        .is_some_and(|l| l.iter().any(|p| is_process_alive(p.pid)));
 
-    let tree = collect_process_tree(pid);
+    let tree: Vec<u32> = collect_process_tree(pid)
+        .into_iter()
+        .filter(|&target| target == pid || !is_protected_shell_process(target))
+        .collect();
     let mut strategy = if tree.len() > 1 {
         "tree_suspend"
     } else {
@@ -1908,30 +1967,9 @@ fn suspend_classic_or_tree_etw(
         }
     }
 
-    let start_key = query_process_start_key(pid).unwrap_or(0);
+    record_pending_tree(guard, matched_id, pid, &suspended_pids, strategy);
     let sc = guard.suspend_counts.get(&pid).copied();
-    let list = guard
-        .pending_pids
-        .entry(matched_id.to_string())
-        .or_default();
-    list.retain(|p| is_process_alive(p.pid));
-    for sp in suspended_pids {
-        if !list.iter().any(|p| p.pid == sp) {
-            list.push(PendingProcess {
-                pid: sp,
-                start_key: query_process_start_key(sp).unwrap_or(0),
-                strategy,
-            });
-        }
-    }
-    if !list.iter().any(|p| p.pid == pid) {
-        list.push(PendingProcess {
-            pid,
-            start_key,
-            strategy,
-        });
-    }
-    let should_prompt = !parent_pending && list.len() == 1;
+    let should_prompt = !had_live_pending && !parent_pending;
     guard.log_diag(
         "etw_start",
         pid,
