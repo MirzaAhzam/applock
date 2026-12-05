@@ -826,6 +826,7 @@ fn to_folder_entry(
     is_dir: bool,
     locked: bool,
     relock_code: u16,
+    relock_error: &str,
     mgr_s: &ManagerStrings,
 ) -> FolderEntry {
     let name = Path::new(&path)
@@ -834,6 +835,11 @@ fn to_folder_entry(
         .filter(|s| !s.is_empty())
         .unwrap_or(&path)
         .to_string();
+    let error_text = if relock_error.is_empty() {
+        String::new()
+    } else {
+        format_vault_error(mgr_s, relock_error, 0)
+    };
     FolderEntry {
         path: path.into(),
         name: name.into(),
@@ -841,6 +847,7 @@ fn to_folder_entry(
         locked,
         relock_code: i32::from(relock_code),
         relock_label: mgr_s.relock_label_for_code(relock_code).into(),
+        error_text: error_text.into(),
     }
 }
 
@@ -863,6 +870,7 @@ fn fetch_vault_entries(lang: Language) -> (Vec<FolderEntry>, Vec<FolderEntry>) {
                     item.is_dir,
                     item.locked,
                     item.relock_code,
+                    &item.relock_error,
                     &mgr_s,
                 );
                 if item.hidden_mode {
@@ -1618,17 +1626,27 @@ mod tests {
     fn to_folder_entry_formats_relock_labels_in_en_and_ur() {
         for (lang, expect_default) in [(Language::En, "5 minutes"), (Language::Ur, "5 منٹ")] {
             let mgr_s = ManagerStrings::load(lang);
-            let row = to_folder_entry(r"D:\Vault\Notes".to_string(), true, true, 5, &mgr_s);
+            let row = to_folder_entry(r"D:\Vault\Notes".to_string(), true, true, 5, "", &mgr_s);
             assert_eq!(row.relock_code, 5);
             assert_eq!(row.relock_label.as_str(), expect_default);
-            let wc = to_folder_entry(r"D:\Vault\Notes".to_string(), true, false, 0, &mgr_s);
+            assert!(row.error_text.is_empty());
+            let wc = to_folder_entry(
+                r"D:\Vault\Notes".to_string(),
+                true,
+                false,
+                0,
+                "not_found",
+                &mgr_s,
+            );
             assert_eq!(wc.relock_code, 0);
             assert_eq!(wc.relock_label.as_str(), mgr_s.relock_win_close);
+            assert!(!wc.error_text.is_empty());
             let never = to_folder_entry(
                 r"D:\Vault\clip.mp4".to_string(),
                 false,
                 true,
                 u16::MAX,
+                "",
                 &mgr_s,
             );
             assert_eq!(never.relock_code, i32::from(u16::MAX));

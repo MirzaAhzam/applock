@@ -884,11 +884,37 @@ mod tests {
             RelockPolicy::Minutes(5)
         );
 
-        // Build synthetic v5 payload (with hidden_mode, before relock_policy) and verify v5 -> v6 backup & migration.
-        let mut v5 = v4;
-        v5[4..6].copy_from_slice(&5_u16.to_le_bytes());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v5_config_migrates_to_v6_with_backup_and_rejects_bad_policy() -> Result<(), CoreError> {
+        let dir = std::env::temp_dir().join(format!("applock_migrate_v5_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let mut v5 = Vec::new();
+        v5.extend_from_slice(CONFIG_MAGIC);
+        v5.extend_from_slice(&5_u16.to_le_bytes());
+        v5.push(0); // password_hash None
+        v5.push(0); // pin_hash None
+        v5.extend_from_slice(&0_u32.to_le_bytes()); // failed_count
+        v5.push(0); // locked_until None
+        v5.extend_from_slice(&0_u32.to_le_bytes()); // app_count
+        v5.extend_from_slice(&1_u32.to_le_bytes()); // path_count
+        write_str(&mut v5, r"C:\Users\Test\V5HiddenDir")?;
+        v5.push(1); // is_dir
+        v5.push(1); // locked
+        v5.extend_from_slice(&99_u32.to_le_bytes()); // volume_serial
+        v5.extend_from_slice(&100_u64.to_le_bytes()); // file_id
+        write_opt_str(&mut v5, Some("D:AI(A;OICI;FA;;;SY)"))?;
+        write_opt_str(&mut v5, Some("O:BA"))?;
+        v5.push(1);
+        v5.extend_from_slice(&0x10_u32.to_le_bytes());
         v5.push(1); // hidden_mode = true
-        let v5_cfg_path = dir.join("v5_config.bin");
+
+        let v5_cfg_path = dir.join("config.bin");
         let sealed_v5 = dpapi_protect_machine(&v5)?;
         write_synced(&v5_cfg_path, &sealed_v5)?;
         let ConfigLoadOutcome::Loaded(migrated_v5) = load_with_marker(&v5_cfg_path, true)? else {
@@ -900,9 +926,8 @@ mod tests {
             migrated_v5.locked_paths[0].relock_policy,
             RelockPolicy::Minutes(5)
         );
-        assert!(dir.join("v5_config.bin.v5.bak").exists());
+        assert!(dir.join("config.bin.v5.bak").exists());
 
-        // Invalid relock policy code in v6 fails closed.
         let mut bad_v6 = AppConfig {
             locked_paths: vec![LockedPath {
                 path: r"C:\Users\Test\Bad".to_string(),

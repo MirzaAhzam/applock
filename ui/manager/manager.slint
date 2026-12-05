@@ -28,6 +28,7 @@ export struct FolderEntry {
     locked: bool,
     relock-code: int,
     relock-label: string,
+    error-text: string,
 }
 
 export struct RelockOption {
@@ -328,12 +329,12 @@ component VaultPane inherits Rectangle {
         min-height: 120px;
 
         for f in root.rows: Rectangle {
-            height: 60px;
+            height: f.error-text != "" ? 76px : 60px;
             background: transparent;
 
             Rectangle {
                 width: parent.width;
-                height: 56px;
+                height: f.error-text != "" ? 72px : 56px;
                 y: 2px;
                 background: Tokens.surface;
                 border-color: Tokens.border;
@@ -380,6 +381,14 @@ component VaultPane inherits Rectangle {
                         Text {
                             text: f.path;
                             color: Tokens.text-muted;
+                            font-size: Tokens.font-caption;
+                            horizontal-alignment: Tokens.rtl ? right : left;
+                            overflow: elide;
+                        }
+
+                        if f.error-text != "": Text {
+                            text: f.error-text;
+                            color: Tokens.danger;
                             font-size: Tokens.font-caption;
                             horizontal-alignment: Tokens.rtl ? right : left;
                             overflow: elide;

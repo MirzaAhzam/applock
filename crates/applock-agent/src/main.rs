@@ -1321,7 +1321,13 @@ fn handle_window_event(
         return;
     }
     if ev.kind == WindowEventKind::Destroyed {
-        handle_destroyed_window_event(active_overlays, unlocked_tracker, hwnd_to_pid, notif_guard, ev);
+        handle_destroyed_window_event(
+            active_overlays,
+            unlocked_tracker,
+            hwnd_to_pid,
+            notif_guard,
+            ev,
+        );
         return;
     }
     if ev.pid == 0 || ev.pid == self_pid {
@@ -2158,6 +2164,7 @@ mod tests {
                 locked: false,
                 hidden_mode: false,
                 relock_code: 0,
+                relock_error: String::new(),
             },
             VaultPathInfo {
                 path: r"D:\Vault\movie.mp4".to_string(),
@@ -2165,6 +2172,7 @@ mod tests {
                 locked: false,
                 hidden_mode: false,
                 relock_code: 5,
+                relock_error: String::new(),
             },
         ];
         let win_root = ExplorerWindowSnapshot {

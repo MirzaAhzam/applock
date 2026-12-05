@@ -365,7 +365,7 @@ impl ManagerStrings {
         self.tab_folders = get("mgr_tab_folders", "Folders");
         self.folders_note = get(
             "mgr_folders_note",
-            "Quick Lock blocks normal access while keeping items visible in place. Already-open files keep working until closed because Windows checks permissions on open. It does not encrypt them, and a Windows Administrator can bypass it.",
+            "Quick Lock blocks normal access while keeping items visible in place. Already-open files keep working until closed because Windows checks permissions on open, and editors that save by replacing files may fail after auto-relock. Does not encrypt, and a Windows Administrator can bypass it.",
         );
         self.relock_label = get("mgr_relock_label", "Auto-relock");
         self.relock_win_close = get("mgr_relock_win_close", "When window closes");

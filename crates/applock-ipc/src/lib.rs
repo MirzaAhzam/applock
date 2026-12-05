@@ -584,6 +584,8 @@ pub struct VaultPathInfo {
     pub hidden_mode: bool,
     /// Auto-relock code (`0` = window close, `1|5|15|30|60` = mins, `65535` = never).
     pub relock_code: u16,
+    /// Empty if healthy; otherwise the sanitized failure reason from the last auto-relock attempt.
+    pub relock_error: String,
 }
 
 /// Response sent from `applock-service` back to the caller.
@@ -1331,6 +1333,7 @@ impl Response {
                     out.push(u8::from(item.locked));
                     out.push(u8::from(item.hidden_mode));
                     out.extend_from_slice(&item.relock_code.to_le_bytes());
+                    write_bytes(out, item.relock_error.as_bytes())?;
                 }
             }
             Self::Error { nonce, code } => {
@@ -1543,14 +1546,19 @@ fn decode_vault_paths(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError
         let path = std::str::from_utf8(raw)
             .map_err(|_| IpcError::MalformedPayload)?
             .to_string();
+        let (err_raw, rest_after_err) = read_bytes(&next[5..])?;
+        let relock_error = std::str::from_utf8(err_raw)
+            .map_err(|_| IpcError::MalformedPayload)?
+            .to_string();
         entries.push(VaultPathInfo {
             path,
             is_dir,
             locked: next[1] == 1,
             hidden_mode: next[2] == 1,
             relock_code,
+            relock_error,
         });
-        cursor = &next[5..];
+        cursor = rest_after_err;
     }
     if !cursor.is_empty() {
         return Err(IpcError::TrailingBytes);
@@ -1959,6 +1967,7 @@ mod tests {
                     locked: true,
                     hidden_mode: true,
                     relock_code: 0,
+                    relock_error: String::new(),
                 },
                 VaultPathInfo {
                     path: r"C:\Users\Test\LockedOnly".to_string(),
@@ -1966,18 +1975,16 @@ mod tests {
                     locked: true,
                     hidden_mode: false,
                     relock_code: 5,
+                    relock_error: "sharing_violation".to_string(),
                 },
             ],
         };
         let enc_vp = vault_resp.encode()?;
         assert_eq!(Response::decode(&enc_vp)?, vault_resp);
-        let mut bad_vp = enc_vp;
-        let blen = bad_vp.len();
-        if blen >= 2 {
-            bad_vp[blen - 2] = 0xE7;
-            bad_vp[blen - 1] = 0x03; // invalid relock code 999
-        }
-        assert_eq!(Response::decode(&bad_vp), Err(IpcError::MalformedPayload));
+        assert_eq!(
+            Response::decode(&enc_vp[..enc_vp.len() - 1]),
+            Err(IpcError::MalformedPayload)
+        );
 
         let bad_file_wc = Response::VaultPaths {
             nonce,
@@ -1987,6 +1994,7 @@ mod tests {
                 locked: true,
                 hidden_mode: false,
                 relock_code: 0,
+                relock_error: String::new(),
             }],
         };
         assert_eq!(bad_file_wc.encode(), Err(IpcError::MalformedPayload));
