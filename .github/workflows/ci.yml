@@ -51,7 +51,7 @@ jobs:
         shell: pwsh
         run: |
           $e2eStart = (Get-Date).AddSeconds(-2)
-          $e2eOut = .\target\release\applock-e2e.exe 2>&1 | Tee-Object -Variable e2eLines
+          .\target\release\applock-e2e.exe
           $e2eExit = $LASTEXITCODE
           $crashes = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $e2eStart } -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match 'applock-|notepad\.exe|mspaint\.exe' }

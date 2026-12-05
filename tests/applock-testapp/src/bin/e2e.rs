@@ -91,11 +91,18 @@ fn wait_lock_event(rx: &Receiver<(u32, String)>, target: &str) -> Result<u32, St
     Err(format!("timed out waiting for LockEvent({target})"))
 }
 
-fn ping_testapp(pipe: &str, cmd: &[u8]) -> Option<String> {
-    let client = PipeClient::connect(pipe, 350).ok()?;
-    client.write_frame(cmd).ok()?;
-    let bytes = client.read_frame().ok()?;
-    String::from_utf8(bytes).ok()
+fn ping_testapp(pipe: &str, cmd: &'static [u8]) -> Option<String> {
+    let pipe_owned = pipe.to_string();
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::spawn(move || {
+        let reply = PipeClient::connect(&pipe_owned, 250).ok().and_then(|c| {
+            c.write_frame(cmd).ok()?;
+            let bytes = c.read_frame().ok()?;
+            String::from_utf8(bytes).ok()
+        });
+        let _ = tx.send(reply);
+    });
+    rx.recv_timeout(Duration::from_millis(500)).ok().flatten()
 }
 
 fn verify_credential(pid: u32, secret: &[u8]) -> Result<(), String> {
@@ -326,6 +333,7 @@ fn run_system_app_smoke_test(rx: &Receiver<(u32, String)>, exe_path: &str) {
 
 fn run_agent_lockui_smoke(
     bin_dir: &Path,
+    cfg_path: &Path,
     diag_dir: &Path,
     svc: &mut ServiceHarness,
 ) -> Result<(), String> {
@@ -334,7 +342,6 @@ fn run_agent_lockui_smoke(
     // Drop old event pipe reader before restarting service cleanly so agent claims EVENT_PIPE_NAME.
     let _ = svc.child.kill();
     let _ = svc.child.wait();
-    let cfg_path = diag_dir.with_file_name("config-agent.bin");
     svc.child = Command::new(bin_dir.join("applock-service.exe"))
         .args([
             "--config",
@@ -347,11 +354,6 @@ fn run_agent_lockui_smoke(
         .spawn()
         .map_err(|e| format!("restart service failed: {e}"))?;
     wait_service_ready()?;
-    let n1 = new_nonce()?;
-    let _ = send_ipc(&Request::SetupInitialCredential {
-        nonce: n1,
-        secret: b"1234".to_vec(),
-    })?;
     let _ = set_app_locked("applock-testapp.exe", true)?;
 
     let mut agent = Command::new(agent_exe)
@@ -425,19 +427,28 @@ fn run_all() -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("spawn service failed: {e}"))?,
     };
+    println!("[STEP] Waiting for applock-service readiness...");
     wait_service_ready()?;
 
     let rx = start_event_pipe_reader();
     let nonce = new_nonce()?;
-    let _ = send_ipc(&Request::SetupInitialCredential {
+    println!("[STEP] Configuring initial test credential...");
+    match send_ipc(&Request::SetupInitialCredential {
         nonce,
         secret: b"1234".to_vec(),
-    })?;
+    })? {
+        Response::Ack { nonce: r, ok: true } if r == nonce => {}
+        other => {
+            dump_logs(&diag_dir);
+            return Err(format!("SetupInitialCredential failed: {other:?}"));
+        }
+    }
     if set_app_locked("svchost.exe", true)? {
         return Err("svchost.exe should have been refused by SetAppLocked".to_string());
     }
     println!("[PASS] Critical system process svchost.exe refused");
     if !set_app_locked("applock-testapp.exe", true)? {
+        dump_logs(&diag_dir);
         return Err("failed to lock applock-testapp.exe".to_string());
     }
 
@@ -449,7 +460,7 @@ fn run_all() -> Result<(), String> {
         run_system_app_smoke_test(&rx, r"C:\Windows\System32\notepad.exe");
         run_system_app_smoke_test(&rx, r"C:\Windows\System32\mspaint.exe");
         drop(rx);
-        let _ = run_agent_lockui_smoke(&bin_dir, &diag_dir, &mut svc);
+        let _ = run_agent_lockui_smoke(&bin_dir, &cfg_path, &diag_dir, &mut svc);
     }
     dump_logs(&diag_dir);
     drop(svc);
