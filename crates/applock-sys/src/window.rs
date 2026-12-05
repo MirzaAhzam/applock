@@ -25,8 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETTEXT, WM_SETFOCUS,
-    WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
@@ -417,7 +417,10 @@ unsafe extern "system" fn collect_explorer_child_cb(hwnd: HWND, lparam: LPARAM) 
         if let Some(slice) = text_buf.get(..end) {
             let text = String::from_utf16_lossy(slice);
             if let Some(p) = extract_address_path_from_text(&text) {
-                if !paths.iter().any(|existing| existing.eq_ignore_ascii_case(&p)) {
+                if !paths
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&p))
+                {
                     paths.push(p);
                 }
             }
@@ -438,7 +441,7 @@ unsafe extern "system" fn collect_explorer_window_cb(hwnd: HWND, lparam: LPARAM)
         return 1;
     }
     let mut address_paths = Vec::new();
-    let ptr = (&raw mut address_paths) as *mut Vec<String> as LPARAM;
+    let ptr = (&raw mut address_paths) as LPARAM;
     let _ = EnumChildWindows(hwnd, Some(collect_explorer_child_cb), ptr);
     let out = &mut *(lparam as *mut Vec<ExplorerWindowSnapshot>);
     out.push(ExplorerWindowSnapshot {
@@ -453,7 +456,7 @@ unsafe extern "system" fn collect_explorer_window_cb(hwnd: HWND, lparam: LPARAM)
 #[must_use]
 pub fn enumerate_explorer_windows() -> Vec<ExplorerWindowSnapshot> {
     let mut out = Vec::new();
-    let ptr = (&raw mut out) as *mut Vec<ExplorerWindowSnapshot> as LPARAM;
+    let ptr = (&raw mut out) as LPARAM;
     // SAFETY: `collect_explorer_window_cb` reads `out` synchronously before `EnumWindows` returns.
     unsafe {
         let _ = EnumWindows(Some(collect_explorer_window_cb), ptr);

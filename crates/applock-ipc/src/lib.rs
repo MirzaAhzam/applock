@@ -516,6 +516,12 @@ fn fmt_vault_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("hidden_mode", hidden_mode)
             .field("secret", &"[REDACTED]")
             .finish(),
+        other => fmt_extra_request(other, f),
+    }
+}
+
+fn fmt_extra_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match req {
         Request::LogDiagnostic { nonce, entry_json } => f
             .debug_struct("LogDiagnostic")
             .field("nonce", nonce)

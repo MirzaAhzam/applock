@@ -1380,7 +1380,13 @@ fn handle_remove_locked_path(
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     let ok = save_atomic(&path_clone, &cfg_clone).is_ok();
-    hub.schedule_or_clear(&stored_path, false, RelockPolicy::Never, true, Instant::now());
+    hub.schedule_or_clear(
+        &stored_path,
+        false,
+        RelockPolicy::Never,
+        true,
+        Instant::now(),
+    );
     guard.activity.append(&ActivityEntry {
         timestamp_unix_secs: now_unix_secs(),
         kind: "folder_remove".to_string(),
@@ -1939,7 +1945,9 @@ fn relock_unlocked_entry_now(
             lp.path.clone(),
             lp.hidden_mode,
             lp.is_dir,
-            lp.original_sddl.clone().filter(|s| !is_applock_deny_sddl(s)),
+            lp.original_sddl
+                .clone()
+                .filter(|s| !is_applock_deny_sddl(s)),
             lp.original_owner.clone(),
             lp.original_attrs,
         )
@@ -1982,13 +1990,23 @@ fn relock_unlocked_entry_now(
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     let saved = save_atomic(&path_clone, &cfg_clone).is_ok();
-    hub.schedule_or_clear(&canonical, is_dir, RelockPolicy::Never, true, Instant::now());
+    hub.schedule_or_clear(
+        &canonical,
+        is_dir,
+        RelockPolicy::Never,
+        true,
+        Instant::now(),
+    );
     guard.activity.append(&ActivityEntry {
         timestamp_unix_secs: now_unix_secs(),
         kind: activity_kind.to_string(),
         target: canonical,
         result: if saved {
-            if hidden_mode { "hidden" } else { "locked" }
+            if hidden_mode {
+                "hidden"
+            } else {
+                "locked"
+            }
         } else {
             "io_error"
         }

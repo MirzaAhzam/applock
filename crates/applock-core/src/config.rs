@@ -921,7 +921,10 @@ mod tests {
         .encode()?;
         let len = bad_v6.len();
         bad_v6[len - 2..].copy_from_slice(&999_u16.to_le_bytes());
-        assert_eq!(AppConfig::decode(&bad_v6), Err(CoreError::CorruptConfig));
+        assert!(matches!(
+            AppConfig::decode(&bad_v6),
+            Err(CoreError::CorruptConfig)
+        ));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

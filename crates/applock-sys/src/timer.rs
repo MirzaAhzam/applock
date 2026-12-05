@@ -63,6 +63,7 @@ impl SyncEvent {
     }
 
     /// Blocks efficiently (`INFINITE`) until `signal()` is called.
+    #[must_use]
     pub fn wait_forever(&self) -> bool {
         // SAFETY: `self.handle` stays valid for the lifetime of `SyncEvent`.
         let res = unsafe { WaitForSingleObject(self.handle, INFINITE) };
@@ -110,13 +111,12 @@ impl WaitableTimer {
     /// # Errors
     /// Returns `WinError` if `SetWaitableTimer` fails.
     pub fn set_once(&self, delay: Duration) -> Result<(), WinError> {
-        let ticks_100ns = u128::from(delay.as_millis()).max(1).saturating_mul(10_000);
+        let ticks_100ns = delay.as_millis().max(1).saturating_mul(10_000);
         let positive = i64::try_from(ticks_100ns).unwrap_or(i64::MAX / 2);
         let due_time: i64 = -positive;
         // SAFETY: `due_time` points to a valid stack `i64`; no APC routine is passed.
-        let ok = unsafe {
-            SetWaitableTimer(self.handle, &raw const due_time, 0, None, ptr::null(), 0)
-        };
+        let ok =
+            unsafe { SetWaitableTimer(self.handle, &raw const due_time, 0, None, ptr::null(), 0) };
         if ok == 0 {
             // SAFETY: Reads thread-local last error immediately after `SetWaitableTimer` failure.
             let code = unsafe { GetLastError() };

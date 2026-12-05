@@ -620,8 +620,10 @@ impl ExplorerFolderTracker {
                 watchable.insert(normalize_cmp_path(&item.path), item.path.clone());
             }
         }
-        self.seen_open_folders.retain(|k, _| watchable.contains_key(k));
-        self.pending_relocks.retain(|k, _| watchable.contains_key(k));
+        self.seen_open_folders
+            .retain(|k, _| watchable.contains_key(k));
+        self.pending_relocks
+            .retain(|k, _| watchable.contains_key(k));
 
         let mut currently_open: HashSet<String> = HashSet::new();
         for (key, canonical) in &watchable {
@@ -1253,6 +1255,50 @@ fn handle_session_lock(
     );
 }
 
+fn handle_destroyed_window_event(
+    active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
+    unlocked_tracker: &Arc<Mutex<UnlockedTracker>>,
+    hwnd_to_pid: &WindowOwnerMap,
+    notif_guard: &Arc<Mutex<NotificationPrivacyGuard>>,
+    ev: &applock_sys::winevent::WindowEvent,
+) {
+    let maybe_pipe = active_overlays.lock().ok().and_then(|map| {
+        map.get(&ev.hwnd)
+            .map(|e| (e.pipe_name.clone(), e.last_rect))
+    });
+    if let Some((pipe_name, rect)) = maybe_pipe {
+        send_overlay_update(&pipe_name, rect, WindowVisibility::Hidden);
+    }
+    let resolved_exe = if ev.image_path.is_empty() {
+        hwnd_to_pid
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&ev.hwnd).map(|r| r.exe_name.clone()))
+            .unwrap_or_default()
+    } else {
+        Path::new(&ev.image_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let exe_for_relock = if resolved_exe.is_empty() {
+        "<unknown>"
+    } else {
+        resolved_exe.as_str()
+    };
+    relock_on_hide_event(
+        unlocked_tracker,
+        hwnd_to_pid,
+        notif_guard,
+        ev,
+        exe_for_relock,
+    );
+    if resolved_exe.is_empty() || resolved_exe.eq_ignore_ascii_case("explorer.exe") {
+        trigger_explorer_reconcile();
+    }
+}
+
 fn handle_window_event(
     active_overlays: &Arc<Mutex<HashMap<isize, ActiveOverlay>>>,
     active_lockuis: &Arc<Mutex<Vec<u32>>>,
@@ -1275,41 +1321,7 @@ fn handle_window_event(
         return;
     }
     if ev.kind == WindowEventKind::Destroyed {
-        let maybe_pipe = active_overlays.lock().ok().and_then(|map| {
-            map.get(&ev.hwnd)
-                .map(|e| (e.pipe_name.clone(), e.last_rect))
-        });
-        if let Some((pipe_name, rect)) = maybe_pipe {
-            send_overlay_update(&pipe_name, rect, WindowVisibility::Hidden);
-        }
-        let resolved_exe = if ev.image_path.is_empty() {
-            hwnd_to_pid
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&ev.hwnd).map(|r| r.exe_name.clone()))
-                .unwrap_or_default()
-        } else {
-            Path::new(&ev.image_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string()
-        };
-        let exe_for_relock = if resolved_exe.is_empty() {
-            "<unknown>"
-        } else {
-            resolved_exe.as_str()
-        };
-        relock_on_hide_event(
-            unlocked_tracker,
-            hwnd_to_pid,
-            notif_guard,
-            ev,
-            exe_for_relock,
-        );
-        if resolved_exe.is_empty() || resolved_exe.eq_ignore_ascii_case("explorer.exe") {
-            trigger_explorer_reconcile();
-        }
+        handle_destroyed_window_event(active_overlays, unlocked_tracker, hwnd_to_pid, notif_guard, ev);
         return;
     }
     if ev.pid == 0 || ev.pid == self_pid {
@@ -2173,7 +2185,10 @@ mod tests {
             tracker.reconcile(&[win_root, win_sub.clone()], &vault, t0),
             None
         );
-        assert_eq!(tracker.reconcile(&[win_sub], &vault, t0 + Duration::from_secs(1)), None);
+        assert_eq!(
+            tracker.reconcile(&[win_sub], &vault, t0 + Duration::from_secs(1)),
+            None
+        );
 
         // Last window closes -> arms 3s relock countdown.
         let delay = tracker.reconcile(&[], &vault, t0 + Duration::from_secs(2));
