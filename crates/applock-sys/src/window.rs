@@ -499,7 +499,10 @@ fn should_notify_for_message(mode: u8, msg: u32, wparam: WPARAM) -> bool {
         WM_SHOWWINDOW_MSG => mode >= 1 && wparam != 0,
         WM_POWERBROADCAST_MSG => {
             mode >= 1
-                && matches!(wparam, PBT_APMRESUMESUSPEND_WPARAM | PBT_APMRESUMEAUTOMATIC_WPARAM)
+                && matches!(
+                    wparam,
+                    PBT_APMRESUMESUSPEND_WPARAM | PBT_APMRESUMEAUTOMATIC_WPARAM
+                )
         }
         WM_PAINT_MSG => mode >= 2 && !GDI_PAINT_PENDING.swap(true, Ordering::AcqRel),
         _ => false,
@@ -963,7 +966,11 @@ mod tests {
                 let cur = GetWindowLongPtrW(raw, GWL_EXSTYLE);
                 let _ = SetWindowLongPtrW(raw, GWL_EXSTYLE, cur | noredir);
                 let noop = || {};
-                assert!(install_opaque_window_guard_with_mode(hwnd, RenderMode::GdiFallback, noop));
+                assert!(install_opaque_window_guard_with_mode(
+                    hwnd,
+                    RenderMode::GdiFallback,
+                    noop
+                ));
                 assert_eq!(GetWindowLongPtrW(raw, GWL_EXSTYLE) & noredir, 0);
                 let rgba = vec![0x20_u8; 4 * 4 * 4];
                 assert!(blit_rgba_opaque_gdi(hwnd, 4, 4, &rgba));
