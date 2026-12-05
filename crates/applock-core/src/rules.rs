@@ -77,7 +77,7 @@ impl RuleEngine {
 pub enum AppCategory {
     /// Standard desktop executable where process freeze before first window is safe.
     ClassicSingleProcess,
-    /// Multi-process / Electron / Chromium / WebView2 app where child IPC breaks if frozen alone.
+    /// Multi-process / Electron / Chromium / `WebView2` app where child IPC breaks if frozen alone.
     MultiProcess,
     /// Packaged UWP/Store app (`WindowsApps` / `SystemApps`) gated via window visibility & overlay.
     UwpStore,

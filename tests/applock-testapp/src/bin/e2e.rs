@@ -98,12 +98,12 @@ fn ping_testapp(pipe: &str, cmd: &[u8]) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn verify_credential(pid: u32, pin: &[u8]) -> Result<(), String> {
+fn verify_credential(pid: u32, secret: &[u8]) -> Result<(), String> {
     let nonce = new_nonce()?;
     match send_ipc(&Request::VerifyCredential {
         nonce,
         target_pid: pid,
-        secret: pin.to_vec(),
+        secret: secret.to_vec(),
     })? {
         Response::CredentialResult {
             nonce: r,

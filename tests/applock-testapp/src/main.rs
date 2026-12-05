@@ -110,29 +110,26 @@ fn run_multi_child(hb_pipe: &str) -> ExitCode {
     let start = Instant::now();
     let mut last_ok = Instant::now();
     loop {
-        match PipeClient::connect(hb_pipe, 1000) {
-            Ok(client) => {
-                if client.write_frame(b"HB").is_ok()
-                    && client.read_frame().is_ok_and(|r| r == b"HB_OK")
-                {
-                    connected_once = true;
-                    last_ok = Instant::now();
-                } else if connected_once && last_ok.elapsed() > Duration::from_millis(3000) {
-                    return ExitCode::from(42);
-                }
+        if let Ok(client) = PipeClient::connect(hb_pipe, 1000) {
+            if client.write_frame(b"HB").is_ok()
+                && client.read_frame().is_ok_and(|r| r == b"HB_OK")
+            {
+                connected_once = true;
+                last_ok = Instant::now();
+            } else if connected_once && last_ok.elapsed() > Duration::from_millis(3000) {
+                return ExitCode::from(42);
             }
-            Err(_) => {
-                let limit = if connected_once {
-                    Duration::from_millis(3000)
-                } else {
-                    Duration::from_millis(5000)
-                };
-                if connected_once && last_ok.elapsed() > limit {
-                    return ExitCode::from(42);
-                }
-                if !connected_once && start.elapsed() > limit {
-                    return ExitCode::from(42);
-                }
+        } else {
+            let limit = if connected_once {
+                Duration::from_millis(3000)
+            } else {
+                Duration::from_millis(5000)
+            };
+            if connected_once && last_ok.elapsed() > limit {
+                return ExitCode::from(42);
+            }
+            if !connected_once && start.elapsed() > limit {
+                return ExitCode::from(42);
             }
         }
         thread::sleep(Duration::from_millis(250));
