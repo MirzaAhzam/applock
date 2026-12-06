@@ -265,7 +265,7 @@ pub fn is_hello_blocked_for_path(config: &AppConfig, path: &str) -> bool {
     config
         .locked_paths
         .iter()
-        .any(|p| p.require_password_only && p.path.eq_ignore_ascii_case(target))
+        .any(|p| p.unlock_policy.is_password_only() && p.path.eq_ignore_ascii_case(target))
 }
 
 /// Evaluates an authentication result through the single lockout, grace, and target-policy pipeline.

@@ -89,6 +89,34 @@ impl RelockPolicy {
     }
 }
 
+/// Per-item unlock policy for a locked folder or file (`v9+`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PathUnlockPolicy {
+    /// Windows Hello (if configured) or password/PIN may unlock this item.
+    #[default]
+    AllowHello,
+    /// Skip Windows Hello and require master password/PIN (`require_password_only`).
+    PasswordOnly,
+}
+
+impl PathUnlockPolicy {
+    /// Converts a boolean flag into a `PathUnlockPolicy`.
+    #[must_use]
+    pub const fn from_bool(password_only: bool) -> Self {
+        if password_only {
+            Self::PasswordOnly
+        } else {
+            Self::AllowHello
+        }
+    }
+
+    /// Returns `true` when Windows Hello is disabled for this item.
+    #[must_use]
+    pub const fn is_password_only(self) -> bool {
+        matches!(self, Self::PasswordOnly)
+    }
+}
+
 /// Persistent folder/file Quick Lock entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedPath {
@@ -102,8 +130,8 @@ pub struct LockedPath {
     pub hidden_mode: bool,
     /// Auto-relock policy (`5` minutes default).
     pub relock_policy: RelockPolicy,
-    /// When `true`, Windows Hello is skipped and master PIN/password is required (`v9+`).
-    pub require_password_only: bool,
+    /// Unlock policy (`AllowHello` default, `PasswordOnly` skips Windows Hello).
+    pub unlock_policy: PathUnlockPolicy,
     /// Volume serial number from `GetFileInformationByHandle` (`0` if unknown).
     pub volume_serial: u32,
     /// 64-bit NTFS file index (`0` if unknown).
@@ -217,7 +245,7 @@ impl AppConfig {
             out.push(u8::from(lp.hidden_mode));
             let policy_code = lp.relock_policy.normalize_for(lp.is_dir).to_code();
             out.extend_from_slice(&policy_code.to_le_bytes());
-            out.push(u8::from(lp.require_password_only));
+            out.push(u8::from(lp.unlock_policy.is_password_only()));
         }
         encode_hello_registrations(&mut out, &self.hello_registrations)?;
         out.push(u8::from(self.hello_auto_prompt));
@@ -259,54 +287,7 @@ impl AppConfig {
             }
             _ => return Err(CoreError::CorruptConfig),
         };
-        if cur.len() < 4 {
-            return Err(CoreError::CorruptConfig);
-        }
-        let app_count =
-            usize::try_from(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]])).unwrap_or(0);
-        cur = &cur[4..];
-        let mut locked_apps = Vec::with_capacity(app_count.min(4096));
-        for _ in 0..app_count {
-            let app_id = read_str(&mut cur)?;
-            if cur.is_empty() {
-                return Err(CoreError::CorruptConfig);
-            }
-            let mode_tag = cur[0];
-            cur = &cur[1..];
-            let mode = match mode_tag {
-                0 => LockMode::Always,
-                1 => {
-                    if cur.len() < 8 {
-                        return Err(CoreError::CorruptConfig);
-                    }
-                    let secs = u64::from_le_bytes([
-                        cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
-                    ]);
-                    cur = &cur[8..];
-                    LockMode::Grace { seconds: secs }
-                }
-                _ => return Err(CoreError::CorruptConfig),
-            };
-            let require_password_only = if version >= CONFIG_VERSION {
-                if cur.is_empty() {
-                    return Err(CoreError::CorruptConfig);
-                }
-                let flag = match cur[0] {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(CoreError::CorruptConfig),
-                };
-                cur = &cur[1..];
-                flag
-            } else {
-                false
-            };
-            locked_apps.push(LockedApp {
-                app_id,
-                mode,
-                require_password_only,
-            });
-        }
+        let locked_apps = decode_locked_apps(&mut cur, version)?;
         let locked_paths = if version >= CONFIG_VERSION_V2 {
             decode_locked_paths(&mut cur, version)?
         } else {
@@ -318,16 +299,7 @@ impl AppConfig {
             Vec::new()
         };
         let hello_auto_prompt = if version >= CONFIG_VERSION_V8 {
-            if cur.is_empty() {
-                return Err(CoreError::CorruptConfig);
-            }
-            let flag = match cur[0] {
-                0 => false,
-                1 => true,
-                _ => return Err(CoreError::CorruptConfig),
-            };
-            cur = &cur[1..];
-            flag
+            read_bool(&mut cur)?
         } else {
             true
         };
@@ -350,6 +322,103 @@ impl AppConfig {
     }
 }
 
+fn read_bool(cur: &mut &[u8]) -> Result<bool, CoreError> {
+    if cur.is_empty() {
+        return Err(CoreError::CorruptConfig);
+    }
+    let flag = match cur[0] {
+        0 => false,
+        1 => true,
+        _ => return Err(CoreError::CorruptConfig),
+    };
+    *cur = &cur[1..];
+    Ok(flag)
+}
+
+fn decode_locked_apps(cur: &mut &[u8], version: u16) -> Result<Vec<LockedApp>, CoreError> {
+    if cur.len() < 4 {
+        return Err(CoreError::CorruptConfig);
+    }
+    let app_count =
+        usize::try_from(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]])).unwrap_or(0);
+    *cur = &cur[4..];
+    let mut locked_apps = Vec::with_capacity(app_count.min(4096));
+    for _ in 0..app_count {
+        let app_id = read_str(cur)?;
+        if cur.is_empty() {
+            return Err(CoreError::CorruptConfig);
+        }
+        let mode_tag = cur[0];
+        *cur = &cur[1..];
+        let mode = match mode_tag {
+            0 => LockMode::Always,
+            1 => {
+                if cur.len() < 8 {
+                    return Err(CoreError::CorruptConfig);
+                }
+                let secs = u64::from_le_bytes([
+                    cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
+                ]);
+                *cur = &cur[8..];
+                LockMode::Grace { seconds: secs }
+            }
+            _ => return Err(CoreError::CorruptConfig),
+        };
+        let require_password_only = if version >= CONFIG_VERSION {
+            read_bool(cur)?
+        } else {
+            false
+        };
+        locked_apps.push(LockedApp {
+            app_id,
+            mode,
+            require_password_only,
+        });
+    }
+    Ok(locked_apps)
+}
+
+fn decode_path_metadata(
+    cur: &mut &[u8],
+    version: u16,
+) -> Result<(u32, u64, Option<String>, Option<String>, Option<u32>), CoreError> {
+    if version < CONFIG_VERSION_V3 {
+        return Ok((0, 0, None, None, None));
+    }
+    if cur.len() < 12 {
+        return Err(CoreError::CorruptConfig);
+    }
+    let vol = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+    let fid = u64::from_le_bytes([
+        cur[4], cur[5], cur[6], cur[7], cur[8], cur[9], cur[10], cur[11],
+    ]);
+    *cur = &cur[12..];
+    let sddl = read_opt_str(cur)?;
+    let owner = if version >= CONFIG_VERSION_V4 {
+        read_opt_str(cur)?
+    } else {
+        None
+    };
+    if cur.is_empty() {
+        return Err(CoreError::CorruptConfig);
+    }
+    let tag = cur[0];
+    *cur = &cur[1..];
+    let attrs = match tag {
+        0 => None,
+        1 => {
+            if cur.len() < 4 {
+                return Err(CoreError::CorruptConfig);
+            }
+            let a = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+            *cur = &cur[4..];
+            Some(a)
+        }
+        _ => return Err(CoreError::CorruptConfig),
+    };
+    Ok((vol, fid, sddl, owner, attrs))
+}
+
 fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>, CoreError> {
     if cur.len() < 4 {
         return Err(CoreError::CorruptConfig);
@@ -360,68 +429,12 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
     let mut locked_paths = Vec::with_capacity(path_count.min(4096));
     for _ in 0..path_count {
         let path = read_str(cur)?;
-        if cur.len() < 2 {
-            return Err(CoreError::CorruptConfig);
-        }
-        let is_dir = match cur[0] {
-            0 => false,
-            1 => true,
-            _ => return Err(CoreError::CorruptConfig),
-        };
-        let locked = match cur[1] {
-            0 => false,
-            1 => true,
-            _ => return Err(CoreError::CorruptConfig),
-        };
-        *cur = &cur[2..];
+        let is_dir = read_bool(cur)?;
+        let locked = read_bool(cur)?;
         let (volume_serial, file_id, original_sddl, original_owner, original_attrs) =
-            if version >= CONFIG_VERSION_V3 {
-                if cur.len() < 12 {
-                    return Err(CoreError::CorruptConfig);
-                }
-                let vol = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
-                let fid = u64::from_le_bytes([
-                    cur[4], cur[5], cur[6], cur[7], cur[8], cur[9], cur[10], cur[11],
-                ]);
-                *cur = &cur[12..];
-                let sddl = read_opt_str(cur)?;
-                let owner = if version >= CONFIG_VERSION_V4 {
-                    read_opt_str(cur)?
-                } else {
-                    None
-                };
-                if cur.is_empty() {
-                    return Err(CoreError::CorruptConfig);
-                }
-                let tag = cur[0];
-                *cur = &cur[1..];
-                let attrs = match tag {
-                    0 => None,
-                    1 => {
-                        if cur.len() < 4 {
-                            return Err(CoreError::CorruptConfig);
-                        }
-                        let a = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
-                        *cur = &cur[4..];
-                        Some(a)
-                    }
-                    _ => return Err(CoreError::CorruptConfig),
-                };
-                (vol, fid, sddl, owner, attrs)
-            } else {
-                (0, 0, None, None, None)
-            };
+            decode_path_metadata(cur, version)?;
         let hidden_mode = if version >= CONFIG_VERSION_V5 {
-            if cur.is_empty() {
-                return Err(CoreError::CorruptConfig);
-            }
-            let flag = match cur[0] {
-                0 => false,
-                1 => true,
-                _ => return Err(CoreError::CorruptConfig),
-            };
-            *cur = &cur[1..];
-            flag
+            read_bool(cur)?
         } else {
             false
         };
@@ -437,19 +450,10 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
         } else {
             RelockPolicy::default()
         };
-        let require_password_only = if version >= CONFIG_VERSION {
-            if cur.is_empty() {
-                return Err(CoreError::CorruptConfig);
-            }
-            let flag = match cur[0] {
-                0 => false,
-                1 => true,
-                _ => return Err(CoreError::CorruptConfig),
-            };
-            *cur = &cur[1..];
-            flag
+        let unlock_policy = if version >= CONFIG_VERSION {
+            PathUnlockPolicy::from_bool(read_bool(cur)?)
         } else {
-            false
+            PathUnlockPolicy::AllowHello
         };
         locked_paths.push(LockedPath {
             path,
@@ -457,7 +461,7 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
             locked,
             hidden_mode,
             relock_policy,
-            require_password_only,
+            unlock_policy,
             volume_serial,
             file_id,
             original_sddl,
@@ -843,7 +847,7 @@ mod tests {
                 locked: true,
                 hidden_mode: true,
                 relock_policy: RelockPolicy::OnWindowClose,
-                require_password_only: true,
+                unlock_policy: PathUnlockPolicy::PasswordOnly,
                 volume_serial: 0x1234_5678,
                 file_id: 42,
                 original_sddl: Some("D:AI(A;OICI;FA;;;SY)".to_string()),
@@ -1185,7 +1189,7 @@ mod tests {
         let kp = TestRsaKeyPair::generate_rsa2048()?;
         let regs = vec![HelloRegistration {
             sid: "S-1-5-21-1000-2000-3000-1001".to_string(),
-            public_key_blob: kp.public_blob,
+            public_key_blob: kp.public_blob.clone(),
             algorithm: HelloAlgorithm::RsaPssSha256,
             created_unix_secs: 1_700_000_123,
             status: HelloKeyStatus::Active,
@@ -1224,17 +1228,17 @@ mod tests {
         assert_eq!(migrated_v8.hello_registrations, regs);
         assert!(!migrated_v8.hello_auto_prompt);
         assert!(!migrated_v8.locked_apps[0].require_password_only);
-        assert!(!migrated_v8.locked_paths[0].require_password_only);
+        assert!(!migrated_v8.locked_paths[0].unlock_policy.is_password_only());
         assert!(dir.join("config.bin.v8.bak").exists());
 
         migrated_v8.locked_apps[0].require_password_only = true;
-        migrated_v8.locked_paths[0].require_password_only = true;
+        migrated_v8.locked_paths[0].unlock_policy = PathUnlockPolicy::PasswordOnly;
         save_atomic(&cfg_path, &migrated_v8)?;
         let ConfigLoadOutcome::Loaded(reloaded_v9) = load_with_marker(&cfg_path, true)? else {
             return Err(CoreError::CorruptConfig);
         };
         assert!(reloaded_v9.locked_apps[0].require_password_only);
-        assert!(reloaded_v9.locked_paths[0].require_password_only);
+        assert!(reloaded_v9.locked_paths[0].unlock_policy.is_password_only());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

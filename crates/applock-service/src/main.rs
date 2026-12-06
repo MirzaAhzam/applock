@@ -957,7 +957,7 @@ fn list_vault_paths_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) 
                     hidden_mode: p.hidden_mode,
                     relock_code: p.relock_policy.normalize_for(p.is_dir).to_code(),
                     unlock_policy: applock_ipc::VaultUnlockPolicy::from_bool(
-                        p.require_password_only,
+                        p.unlock_policy.is_password_only(),
                     ),
                     relock_error: g
                         .relock_errors
@@ -1187,7 +1187,7 @@ fn upsert_locked_path_entry(
             locked: true,
             hidden_mode,
             relock_policy: RelockPolicy::default(),
-            require_password_only: false,
+            unlock_policy: applock_core::config::PathUnlockPolicy::AllowHello,
             volume_serial: snap.volume_serial,
             file_id: snap.file_id,
             original_sddl: clean_sddl.map(str::to_string),
@@ -2349,7 +2349,7 @@ fn path_requires_password_only(config: &AppConfig, raw_path: &str) -> bool {
     let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
     find_locked_path_index(&config.locked_paths, &norm, volume_serial, file_id).map_or_else(
         || is_hello_blocked_for_path(config, &norm),
-        |idx| config.locked_paths[idx].require_password_only,
+        |idx| config.locked_paths[idx].unlock_policy.is_password_only(),
     )
 }
 
@@ -2484,7 +2484,7 @@ fn handle_set_path_require_password(
     };
     let canonical = {
         let lp = &mut guard.config.locked_paths[idx];
-        lp.require_password_only = require_password_only;
+        lp.unlock_policy = applock_core::config::PathUnlockPolicy::from_bool(require_password_only);
         lp.path.clone()
     };
     let cfg_clone = guard.config.clone();
@@ -4796,7 +4796,7 @@ mod tests {
                 locked: true,
                 hidden_mode: false,
                 relock_policy: RelockPolicy::default(),
-                require_password_only: false,
+                unlock_policy: applock_core::config::PathUnlockPolicy::AllowHello,
                 volume_serial: 0,
                 file_id: 0,
                 original_sddl: None,

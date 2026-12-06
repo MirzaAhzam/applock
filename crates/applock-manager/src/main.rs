@@ -322,7 +322,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_relock_60m_label(mgr_s.relock_60m.into());
     window.set_relock_never_label(mgr_s.relock_never.into());
     window.set_password_only_label(mgr_s.hello_require_password_item.into());
-    window.set_limits_hello(mgr_s.limits_hello.into());
+    window.set_limits_hello(mgr_s.limits_hello.clone().into());
     apply_hello_strings(window, &mgr_s);
 }
 
