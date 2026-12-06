@@ -56,7 +56,7 @@ pub struct ManagerHelloSnapshot {
     pub has_credential: bool,
     /// Service Hello registration info (`None` if service offline).
     pub service: Option<ServiceHelloState>,
-    /// Local WinRT & WinBio probe output.
+    /// Local `WinRT` & `WinBio` probe output.
     pub local_diag: HelloDiagReport,
     /// Silent check on `AppLock.WindowsHello.V1` key presence.
     pub key_presence: HelloKeyPresence,
@@ -230,7 +230,7 @@ impl ManagerHelloBackend for RealManagerHelloBackend {
             algorithm,
             public_key_blob: blob.to_vec(),
         };
-        parse_cred_result(send_ipc_manager(&req), nonce)
+        parse_cred_result(send_ipc_manager(&req).as_ref(), nonce)
     }
 
     fn revoke_service(&self, secret: &str) -> Result<(), HelloServiceErr> {
@@ -240,7 +240,7 @@ impl ManagerHelloBackend for RealManagerHelloBackend {
             nonce,
             secret: secret.as_bytes().to_vec(),
         };
-        parse_cred_result(send_ipc_manager(&req), nonce)
+        parse_cred_result(send_ipc_manager(&req).as_ref(), nonce)
     }
 
     fn delete_local_key(&self) {
@@ -255,12 +255,12 @@ impl ManagerHelloBackend for RealManagerHelloBackend {
             secret: secret.as_bytes().to_vec(),
             enabled,
         };
-        parse_cred_result(send_ipc_manager(&req), nonce)
+        parse_cred_result(send_ipc_manager(&req).as_ref(), nonce)
     }
 }
 
 fn parse_cred_result(
-    resp: Option<Response>,
+    resp: Option<&Response>,
     expected_nonce: [u8; 16],
 ) -> Result<(), HelloServiceErr> {
     match resp {
@@ -268,12 +268,12 @@ fn parse_cred_result(
             nonce,
             allowed: true,
             ..
-        }) if nonce == expected_nonce => Ok(()),
+        }) if *nonce == expected_nonce => Ok(()),
         Some(Response::CredentialResult {
             nonce,
             allowed: false,
             lockout_remaining_secs,
-        }) if nonce == expected_nonce => Err(HelloServiceErr::Denied(lockout_remaining_secs)),
+        }) if *nonce == expected_nonce => Err(HelloServiceErr::Denied(*lockout_remaining_secs)),
         _ => Err(HelloServiceErr::Offline),
     }
 }
@@ -298,7 +298,6 @@ pub fn compute_hello_ui_model(
                     (mgr_s.hello_hw_not_present.clone(), 2)
                 }
             }
-            Some(1) => (mgr_s.hello_hw_not_present.clone(), 2),
             Some(2) => (mgr_s.hello_hw_not_configured.clone(), 2),
             Some(3) => (mgr_s.hello_hw_disabled_policy.clone(), 2),
             Some(4) => (mgr_s.hello_hw_busy.clone(), 2),
@@ -426,7 +425,17 @@ pub fn execute_enable_or_reregister(
         }
     }
 
-    match backend.enroll_local(hwnd) {
+    map_enroll_outcome(backend.enroll_local(hwnd), secret, backend, mgr_s, lock_s)
+}
+
+fn map_enroll_outcome(
+    outcome: HelloEnrollOutcome,
+    secret: &str,
+    backend: &dyn ManagerHelloBackend,
+    mgr_s: &ManagerStrings,
+    lock_s: &LockStrings,
+) -> HelloActionOutcome {
+    match outcome {
         HelloEnrollOutcome::Enrolled {
             public_key_blob,
             algorithm,

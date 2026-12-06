@@ -1991,6 +1991,46 @@ fn log_hello_diag(
     }
 }
 
+fn issue_pending_hello_challenge(
+    guard: &mut ServiceState,
+    target_pid: u32,
+    caller_sid: &str,
+    challenge: [u8; 32],
+    now: u64,
+) {
+    guard
+        .hello_challenges
+        .retain(|_, ch| ch.expires_at_unix_secs > now);
+    if guard.hello_challenges.len() >= MAX_PENDING_HELLO_CHALLENGES {
+        if let Some(oldest_key) = guard
+            .hello_challenges
+            .iter()
+            .min_by_key(|(_, c)| c.expires_at_unix_secs)
+            .map(|(k, _)| *k)
+        {
+            guard.hello_challenges.remove(&oldest_key);
+        }
+    }
+    guard.hello_challenges.insert(
+        challenge,
+        PendingHelloChallenge {
+            sid: caller_sid.to_string(),
+            target_pid,
+            expires_at_unix_secs: now.saturating_add(HELLO_CHALLENGE_TTL_SECS),
+        },
+    );
+    guard.log_diag(
+        "hello_begin",
+        target_pid,
+        "hello",
+        None,
+        "windows_hello",
+        None,
+        "challenge_issued",
+        0,
+    );
+}
+
 fn handle_hello_begin_at(
     state: &Arc<Mutex<ServiceState>>,
     nonce: [u8; 16],
@@ -2069,37 +2109,7 @@ fn handle_hello_begin_at(
         );
         return Response::Error { nonce, code: 500 };
     }
-    guard
-        .hello_challenges
-        .retain(|_, ch| ch.expires_at_unix_secs > now);
-    if guard.hello_challenges.len() >= MAX_PENDING_HELLO_CHALLENGES {
-        if let Some(oldest_key) = guard
-            .hello_challenges
-            .iter()
-            .min_by_key(|(_, c)| c.expires_at_unix_secs)
-            .map(|(k, _)| *k)
-        {
-            guard.hello_challenges.remove(&oldest_key);
-        }
-    }
-    guard.hello_challenges.insert(
-        challenge,
-        PendingHelloChallenge {
-            sid: caller_sid.to_string(),
-            target_pid,
-            expires_at_unix_secs: now.saturating_add(HELLO_CHALLENGE_TTL_SECS),
-        },
-    );
-    guard.log_diag(
-        "hello_begin",
-        target_pid,
-        "hello",
-        None,
-        "windows_hello",
-        None,
-        "challenge_issued",
-        0,
-    );
+    issue_pending_hello_challenge(&mut guard, target_pid, caller_sid, challenge, now);
     Response::HelloChallenge {
         nonce,
         challenge,
