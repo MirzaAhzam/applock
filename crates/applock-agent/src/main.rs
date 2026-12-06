@@ -1859,6 +1859,25 @@ fn finish_active_lock(
     }
 }
 
+const LOCKUI_MAX_RAPID_FAILURES: u8 = 3;
+const LOCKUI_RAPID_FAIL_MS: u64 = 50;
+
+fn next_lockui_crash_action(
+    rapid_failures: &mut u8,
+    spawn_failed: bool,
+    elapsed: Duration,
+) -> Option<LockFinishAction> {
+    if spawn_failed || elapsed < Duration::from_millis(LOCKUI_RAPID_FAIL_MS) {
+        *rapid_failures = rapid_failures.saturating_add(1);
+        if *rapid_failures >= LOCKUI_MAX_RAPID_FAILURES {
+            return Some(LockFinishAction::LockUiUnavailable);
+        }
+    } else {
+        *rapid_failures = 0;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_lockui_retry_loop(
     pid: u32,
@@ -1905,14 +1924,13 @@ fn run_lockui_retry_loop(
                     let _ = active_overlays.lock().map(|mut g| g.remove(&overlay_key));
                     return;
                 }
-                if outcome.is_none() || started.elapsed() < Duration::from_millis(50) {
-                    rapid_failures = rapid_failures.saturating_add(1);
-                    if rapid_failures >= 3 {
-                        finish(LockFinishAction::LockUiUnavailable);
-                        return;
-                    }
-                } else {
-                    rapid_failures = 0;
+                if let Some(action) = next_lockui_crash_action(
+                    &mut rapid_failures,
+                    outcome.is_none(),
+                    started.elapsed(),
+                ) {
+                    finish(action);
+                    return;
                 }
                 thread::sleep(Duration::from_millis(100));
             }
@@ -2058,6 +2076,30 @@ mod tests {
         assert_eq!(classify_lockui_exit(Some(2)), LockUiOutcome::Cancelled);
         assert_eq!(classify_lockui_exit(Some(1)), LockUiOutcome::UnexpectedExit);
         assert_eq!(classify_lockui_exit(None), LockUiOutcome::UnexpectedExit);
+    }
+
+    #[test]
+    fn lockui_crash_recovery_retries_and_fails_closed_after_rapid_crashes() {
+        let mut rapid = 0_u8;
+        assert_eq!(
+            next_lockui_crash_action(&mut rapid, false, Duration::from_millis(10)),
+            None
+        );
+        assert_eq!(
+            next_lockui_crash_action(&mut rapid, false, Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(rapid, 0);
+        for _ in 0..2 {
+            assert_eq!(
+                next_lockui_crash_action(&mut rapid, true, Duration::from_millis(0)),
+                None
+            );
+        }
+        assert_eq!(
+            next_lockui_crash_action(&mut rapid, true, Duration::from_millis(0)),
+            Some(LockFinishAction::LockUiUnavailable)
+        );
     }
 
     #[test]

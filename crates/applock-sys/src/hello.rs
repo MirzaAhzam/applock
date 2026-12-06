@@ -6,6 +6,8 @@
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HMODULE, HWND};
@@ -13,7 +15,8 @@ use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    DispatchMessageW, GetSystemMetrics, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    SM_REMOTESESSION,
 };
 
 use crate::crypto::{
@@ -242,6 +245,8 @@ pub struct HelloDiagReport {
     pub winbio_fingerprint_units: u32,
     /// Number of enrolled finger sub-factors for the current user across detected units.
     pub winbio_enrolled_fingers: u32,
+    /// `true` when running inside a Remote Desktop (`SM_REMOTESESSION`) session.
+    pub remote_session: bool,
 }
 
 /// Dev-only report for testing real `KeyCredentialManager` key creation, open, sign, CNG verify, and delete.
@@ -329,10 +334,24 @@ struct WinBioUnitSchema {
 
 type FarProc = unsafe extern "system" fn() -> isize;
 
-/// Probes `KeyCredentialManager.IsSupportedAsync` and `UserConsentVerifier.CheckAvailabilityAsync`
-/// without loading `winbio.dll`, suitable for background lock-UI startup checks.
+/// Returns `true` when the current session is a Remote Desktop (`SM_REMOTESESSION`) session.
+#[must_use]
+pub fn is_remote_desktop_session() -> bool {
+    // SAFETY: `GetSystemMetrics(SM_REMOTESESSION)` is a side-effect-free OS metric query.
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+/// Fast startup capability probe for lock UI (skips `WinBio` and RDP Hello prompts).
 #[must_use]
 pub fn probe_hello_availability_fast() -> HelloFastCapability {
+    if is_remote_desktop_session() {
+        return HelloFastCapability {
+            key_credential_hr: 0,
+            key_credential_supported: Some(false),
+            consent_verifier_hr: 0,
+            consent_verifier_availability: Some(1),
+        };
+    }
     let com_guard = ComRuntimeGuard::init();
     if !com_guard.is_ready() {
         return HelloFastCapability {
@@ -356,8 +375,21 @@ pub fn probe_hello_availability_fast() -> HelloFastCapability {
 /// dedicated STA thread, attempting `IInitializeWithWindow` parenting when `hwnd != 0`.
 #[must_use]
 pub fn sign_hello_challenge_for_hwnd(hwnd: isize, challenge: &[u8]) -> HelloSignOutcome {
+    let never_cancel = Arc::new(AtomicBool::new(false));
+    sign_hello_challenge_for_hwnd_cancellable(hwnd, challenge, &never_cancel)
+}
+
+/// Cancellable variant of `sign_hello_challenge_for_hwnd`: if `cancel` flips to `true` while
+/// waiting on `OpenAsync` or `RequestSignAsync`, `IAsyncInfo::Cancel` is invoked immediately.
+#[must_use]
+pub fn sign_hello_challenge_for_hwnd_cancellable(
+    hwnd: isize,
+    challenge: &[u8],
+    cancel: &Arc<AtomicBool>,
+) -> HelloSignOutcome {
     let payload = challenge.to_vec();
-    std::thread::spawn(move || sign_hello_challenge_on_sta(hwnd, &payload))
+    let cancel_flag = Arc::clone(cancel);
+    std::thread::spawn(move || sign_hello_challenge_on_sta(hwnd, &payload, &cancel_flag))
         .join()
         .unwrap_or(HelloSignOutcome::Failed {
             status: None,
@@ -378,7 +410,19 @@ unsafe fn try_initialize_with_window(obj: *mut c_void, hwnd: isize) {
     }
 }
 
-fn sign_hello_challenge_on_sta(hwnd: isize, challenge: &[u8]) -> HelloSignOutcome {
+fn sign_hello_challenge_on_sta(
+    hwnd: isize,
+    challenge: &[u8],
+    cancel: &AtomicBool,
+) -> HelloSignOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return HelloSignOutcome::Cancelled {
+            hresult: -2_147_023_673,
+        };
+    }
+    if is_remote_desktop_session() {
+        return HelloSignOutcome::DeviceNotPresent { hresult: 0 };
+    }
     let com = ComRuntimeGuard::init_sta();
     if !com.is_ready() {
         return HelloSignOutcome::Failed {
@@ -388,7 +432,8 @@ fn sign_hello_challenge_on_sta(hwnd: isize, challenge: &[u8]) -> HelloSignOutcom
     }
     // SAFETY: STA COM is initialized for this thread and all WinRT pointers are released before return.
     unsafe {
-        let (o_hr, o_st, o_cred) = key_credential_open_for_hwnd(APPLOCK_HELLO_KEY_NAME, hwnd);
+        let (o_hr, o_st, o_cred) =
+            key_credential_open_for_hwnd_cancellable(APPLOCK_HELLO_KEY_NAME, hwnd, Some(cancel));
         if o_hr < 0 || o_st != Some(0) || o_cred.is_null() {
             if !o_cred.is_null() {
                 com_release(o_cred);
@@ -396,7 +441,7 @@ fn sign_hello_challenge_on_sta(hwnd: isize, challenge: &[u8]) -> HelloSignOutcom
             return classify_hello_sign_failure(o_st, o_hr, true);
         }
         try_initialize_with_window(o_cred, hwnd);
-        let out = key_credential_export_and_sign(o_cred, challenge);
+        let out = key_credential_export_and_sign_cancellable(o_cred, challenge, Some(cancel));
         com_release(o_cred);
         if out.sign_hr >= 0 && out.sign_status == Some(0) {
             if let Some(sig) = out.sig {
@@ -590,6 +635,14 @@ unsafe fn key_credential_open_for_hwnd(
     key_name: &str,
     hwnd: isize,
 ) -> (i32, Option<u32>, *mut c_void) {
+    key_credential_open_for_hwnd_cancellable(key_name, hwnd, None)
+}
+
+unsafe fn key_credential_open_for_hwnd_cancellable(
+    key_name: &str,
+    hwnd: isize,
+    cancel: Option<&AtomicBool>,
+) -> (i32, Option<u32>, *mut c_void) {
     type OpenFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
     let Ok(name_hstr) = OwnedHString::new(key_name) else {
         return (-1, None, ptr::null_mut());
@@ -610,7 +663,7 @@ unsafe fn key_credential_open_for_hwnd(
     if hr_call < 0 || op.is_null() {
         return (hr_call, None, ptr::null_mut());
     }
-    extract_key_credential_retrieval(op)
+    extract_key_credential_retrieval_cancellable(op, cancel)
 }
 
 fn detect_matching_alg(pub_blob: &[u8], challenge: &[u8], sig: &[u8]) -> Option<u8> {
@@ -689,6 +742,7 @@ pub fn probe_hello_environment() -> HelloDiagReport {
         (com_guard.init_hr, None)
     };
     let (winbio_hr, units, enrolled) = probe_winbio_fingerprints();
+    let remote_session = is_remote_desktop_session();
 
     HelloDiagReport {
         package_identity_code: pkg_code,
@@ -701,6 +755,7 @@ pub fn probe_hello_environment() -> HelloDiagReport {
         winbio_hr,
         winbio_fingerprint_units: units,
         winbio_enrolled_fingers: enrolled,
+        remote_session,
     }
 }
 
@@ -892,16 +947,34 @@ unsafe fn wait_async_op_completed(op: *mut c_void) -> i32 {
 }
 
 unsafe fn wait_async_op_with_limit(op: *mut c_void, max_iters: usize, pump_sta: bool) -> i32 {
+    wait_async_op_cancellable(op, max_iters, pump_sta, None)
+}
+
+unsafe fn wait_async_op_cancellable(
+    op: *mut c_void,
+    max_iters: usize,
+    pump_sta: bool,
+    cancel: Option<&AtomicBool>,
+) -> i32 {
+    const HRESULT_ERROR_CANCELLED: i32 = -2_147_023_673; // 0x800704C7
     type GetStatusFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
     type GetErrFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+    type CancelAsyncFn = unsafe extern "system" fn(*mut c_void) -> i32;
     let Ok(async_info) = com_query_interface(op, &IID_IASYNC_INFO) else {
         return -1;
     };
     let vtbl = *(async_info.cast::<*const usize>());
     let get_status = std::mem::transmute::<usize, GetStatusFn>(*vtbl.add(7));
     let get_err = std::mem::transmute::<usize, GetErrFn>(*vtbl.add(8));
+    let cancel_fn = std::mem::transmute::<usize, CancelAsyncFn>(*vtbl.add(9));
     let mut status = ASYNC_STATUS_STARTED;
+    let mut cancelled_by_caller = false;
     for _ in 0..max_iters {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let _ = cancel_fn(async_info);
+            cancelled_by_caller = true;
+            break;
+        }
         if get_status(async_info, &raw mut status) < 0 {
             com_release(async_info);
             return -1;
@@ -918,7 +991,9 @@ unsafe fn wait_async_op_with_limit(op: *mut c_void, max_iters: usize, pump_sta: 
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let final_hr = if status == ASYNC_STATUS_COMPLETED {
+    let final_hr = if cancelled_by_caller {
+        HRESULT_ERROR_CANCELLED
+    } else if status == ASYNC_STATUS_COMPLETED {
         S_OK
     } else if status == ASYNC_STATUS_STARTED {
         -2_147_023_436 // ERROR_TIMEOUT HRESULT 0x800705B4
@@ -1269,11 +1344,18 @@ unsafe fn ibuffer_to_vec(ibuf: *mut c_void) -> Result<Vec<u8>, i32> {
 }
 
 unsafe fn extract_key_credential_retrieval(op: *mut c_void) -> (i32, Option<u32>, *mut c_void) {
+    extract_key_credential_retrieval_cancellable(op, None)
+}
+
+unsafe fn extract_key_credential_retrieval_cancellable(
+    op: *mut c_void,
+    cancel: Option<&AtomicBool>,
+) -> (i32, Option<u32>, *mut c_void) {
     type GetResultsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
     type GetCredFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
     type GetStatusFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
 
-    let hr_wait = wait_async_op_with_limit(op, 6_000, true);
+    let hr_wait = wait_async_op_cancellable(op, 6_000, true, cancel);
     if hr_wait < 0 {
         com_release(op);
         return (hr_wait, None, ptr::null_mut());
@@ -1389,6 +1471,14 @@ unsafe fn key_credential_export_and_sign(
     cred: *mut c_void,
     challenge: &[u8],
 ) -> ExportAndSignOutput {
+    key_credential_export_and_sign_cancellable(cred, challenge, None)
+}
+
+unsafe fn key_credential_export_and_sign_cancellable(
+    cred: *mut c_void,
+    challenge: &[u8],
+    cancel: Option<&AtomicBool>,
+) -> ExportAndSignOutput {
     type RetrieveBlobFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
     type SignAsyncFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
     type GetResultsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
@@ -1429,7 +1519,7 @@ unsafe fn key_credential_export_and_sign(
             sig: None,
         };
     }
-    let hr_wait = wait_async_op_with_limit(op, 6_000, true);
+    let hr_wait = wait_async_op_cancellable(op, 6_000, true, cancel);
     if hr_wait < 0 {
         com_release(op);
         return ExportAndSignOutput {

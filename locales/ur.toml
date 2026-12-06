@@ -138,4 +138,7 @@ mgr_hello_hint_finger = "Fingerprint recognition کھول کر Add a finger سے
 mgr_hello_hint_face = "Facial recognition کھول کر Improve recognition سے دوسرا زاویہ یا چشمہ شامل کریں۔"
 mgr_hello_honest_note = "ونڈوز ہیلو پرامپٹ آپ کا ونڈوز پن بھی قبول کر سکتا ہے اور AppLock اسے صرف بائیومیٹرک تک محدود نہیں کر سکتا۔ اصل بھروسہ آپ کا AppLock پاس ورڈ یا پن ہی ہے؛ ہیلو سہولت اور سیکیورٹی کے درمیان ہے۔"
 mgr_hello_require_password_item = "صرف پاس ورڈ"
+mgr_hello_diag_btn = "ہیلو ڈائگناسٹک محفوظ کریں"
+mgr_hello_diag_saved = "ہیلو ڈائگناسٹک فائل محفوظ ہو گئی۔"
+mgr_hello_diag_failed = "ہیلو ڈائگناسٹک فائل محفوظ نہیں ہو سکی۔"
 mgr_limits_hello = "ونڈوز ہیلو سہولت اور سیکیورٹی کے درمیان ہے: ونڈوز اس پرامپٹ میں ونڈوز پن بھی قبول کر سکتا ہے اور AppLock اسے صرف بائیومیٹرک تک محدود نہیں رکھ سکتا۔ حساس ایپس اور فولڈرز کے لیے صرف پاس ورڈ منتخب کریں۔"

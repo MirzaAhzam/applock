@@ -1,5 +1,7 @@
 //! Windows Hello setup controller, status mapping, and testable backend trait for Manager.
 
+use std::fmt::Write as _;
+
 use applock_i18n::{LockStrings, ManagerStrings};
 use applock_ipc::{Request, Response};
 use applock_sys::crypto::fill_random;
@@ -130,6 +132,8 @@ pub trait ManagerHelloBackend: Send + Sync + 'static {
     fn delete_local_key(&self);
     /// Updates `hello_auto_prompt` in `applock-service`.
     fn set_auto_prompt(&self, secret: &str, enabled: bool) -> Result<(), HelloServiceErr>;
+    /// Queries sanitized recent Hello/IPC-auth diagnostic lines from `applock-service`.
+    fn query_service_hello_diag(&self) -> Vec<String>;
 }
 
 /// Real `Win32`/`WinRT` + named-pipe backend used by `applock-manager`.
@@ -256,6 +260,20 @@ impl ManagerHelloBackend for RealManagerHelloBackend {
             enabled,
         };
         parse_cred_result(send_ipc_manager(&req).as_ref(), nonce)
+    }
+
+    fn query_service_hello_diag(&self) -> Vec<String> {
+        let mut nonce = [0_u8; 16];
+        if fill_random(&mut nonce).is_err() {
+            return Vec::new();
+        }
+        match send_ipc_manager(&Request::ListHelloDiagnostics { nonce }) {
+            Some(Response::DiagnosticLines {
+                nonce: r_nonce,
+                lines,
+            }) if r_nonce == nonce => lines,
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -570,6 +588,79 @@ pub fn fetch_manager_hello_snapshot(backend: &dyn ManagerHelloBackend) -> Manage
     }
 }
 
+/// Builds a sanitized, human-readable Windows Hello diagnostic report with zero secrets.
+#[must_use]
+pub fn build_hello_diagnostic_report(backend: &dyn ManagerHelloBackend) -> String {
+    let snap = fetch_manager_hello_snapshot(backend);
+    let diag_lines = backend.query_service_hello_diag();
+    let d = &snap.local_diag;
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "AppLock Windows Hello Diagnostic Report");
+    let _ = writeln!(out, "=======================================");
+    let _ = writeln!(
+        out,
+        "Version                  : {}",
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(out, "Remote Desktop Session   : {}", d.remote_session);
+    let _ = writeln!(
+        out,
+        "Package Identity         : code={} name={}",
+        d.package_identity_code,
+        d.package_full_name.as_deref().unwrap_or("Unpackaged")
+    );
+    let _ = writeln!(
+        out,
+        "KeyCredentialManager     : supported={:?} hresult=0x{:08X}",
+        d.key_credential_supported, d.key_credential_hr
+    );
+    let _ = writeln!(
+        out,
+        "UserConsentVerifier      : {} code={:?} hresult=0x{:08X}",
+        d.consent_verifier_label, d.consent_verifier_availability, d.consent_verifier_hr
+    );
+    let _ = writeln!(
+        out,
+        "WinBio (Fingerprint WBF) : units={} enrolled_fingers={} hresult=0x{:08X}",
+        d.winbio_fingerprint_units, d.winbio_enrolled_fingers, d.winbio_hr
+    );
+    let _ = writeln!(out, "Hello Key Presence       : {:?}", snap.key_presence);
+    let _ = writeln!(out, "Master Credential Set    : {}", snap.has_credential);
+    match snap.service {
+        Some(svc) => {
+            let _ = writeln!(
+                out,
+                "Service Registration     : registered={} revoked={} auto_prompt={}",
+                svc.registered, svc.revoked, svc.auto_prompt
+            );
+        }
+        None => {
+            let _ = writeln!(out, "Service Registration     : service_offline");
+        }
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Recent Sanitized Hello & IPC Auth Events");
+    let _ = writeln!(out, "----------------------------------------");
+    let mut appended = 0_usize;
+    for line in diag_lines {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("secret")
+            || lower.contains("password")
+            || lower.contains("pin_hash")
+            || lower.contains("signature")
+            || lower.contains("public_key")
+        {
+            continue;
+        }
+        let _ = writeln!(out, "{line}");
+        appended += 1;
+    }
+    if appended == 0 {
+        let _ = writeln!(out, "(none recorded)");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -608,6 +699,7 @@ mod tests {
                     consent_verifier_hr: 0,
                     consent_verifier_availability: Some(0),
                     consent_verifier_label: "Available",
+                    remote_session: false,
                     winbio_hr: 0,
                     winbio_fingerprint_units: 1,
                     winbio_enrolled_fingers: 2,
@@ -661,6 +753,13 @@ mod tests {
         }
         fn set_auto_prompt(&self, _secret: &str, _enabled: bool) -> Result<(), HelloServiceErr> {
             Ok(())
+        }
+        fn query_service_hello_diag(&self) -> Vec<String> {
+            vec![
+                r#"{"time":10,"event":"hello_begin","result":"rate_limited","win32_error":429}"#
+                    .to_string(),
+                r#"{"time":11,"secret":"leak_attempt"}"#.to_string(),
+            ]
         }
     }
 
@@ -749,5 +848,15 @@ mod tests {
         assert_eq!(dis.message, mgr_s.hello_disabled_ok);
         assert!(good.revoke_called.load(Ordering::Acquire));
         assert!(good.delete_called.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn diagnostic_report_includes_hello_fields_and_filters_secrets() {
+        let mock = MockManagerBackend::available();
+        let report = build_hello_diagnostic_report(&mock);
+        assert!(report.contains("Remote Desktop Session   : false"));
+        assert!(report.contains("WinBio (Fingerprint WBF) : units=1 enrolled_fingers=2"));
+        assert!(report.contains("rate_limited"));
+        assert!(!report.contains("leak_attempt"));
     }
 }

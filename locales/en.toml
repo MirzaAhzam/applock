@@ -138,4 +138,7 @@ mgr_hello_hint_finger = "Expand Fingerprint recognition and click Add a finger t
 mgr_hello_hint_face = "Expand Facial recognition and click Improve recognition to add another look."
 mgr_hello_honest_note = "Windows Hello prompts may also accept your Windows PIN, and AppLock cannot restrict them to biometrics only. Your AppLock password or PIN stays the root of trust, between convenience and security."
 mgr_hello_require_password_item = "Password only"
+mgr_hello_diag_btn = "Save Hello diagnostic"
+mgr_hello_diag_saved = "Hello diagnostic saved."
+mgr_hello_diag_failed = "Could not save Hello diagnostic."
 mgr_limits_hello = "Windows Hello prompts are convenience between usability and security: Windows may accept your Windows PIN inside the prompt, and AppLock cannot restrict it to biometrics only. Use Password only on sensitive apps or folders."

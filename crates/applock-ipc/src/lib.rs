@@ -10,6 +10,8 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
 const MAGIC: &[u8; 4] = b"APLK";
 const HEADER_LEN: usize = 4 + 2 + 1 + 16; // magic + version + kind + nonce
+const MAX_DIAGNOSTIC_LINES: usize = 64;
+const RESP_DIAGNOSTIC_LINES: u8 = 115;
 
 /// Error returned when encoding or decoding an IPC frame fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,6 +470,11 @@ pub enum Request {
         /// Signature bytes (empty when cancelled/errored; redacted in `Debug`).
         signature: Vec<u8>,
     },
+    /// Request recent non-secret Windows Hello diagnostic records (`kind = 42`, replies `DiagnosticLines`).
+    ListHelloDiagnostics {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+    },
 }
 
 /// Outcome tag on `HelloComplete`: cryptographic signature submitted.
@@ -739,10 +746,6 @@ fn fmt_hello_and_policy_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fm
             .field("path", path)
             .field("require_password_only", require_password_only)
             .finish(),
-        Request::ListAppPasswordPolicies { nonce } => f
-            .debug_struct("ListAppPasswordPolicies")
-            .field("nonce", nonce)
-            .finish(),
         Request::CanHelloUnlock {
             nonce,
             target_pid,
@@ -767,6 +770,20 @@ fn fmt_hello_and_policy_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fm
             .field("algorithm", algorithm)
             .field("outcome_tag", outcome_tag)
             .field("signature_len", &signature.len())
+            .finish(),
+        other => fmt_hello_diag_request(other, f),
+    }
+}
+
+fn fmt_hello_diag_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match req {
+        Request::ListAppPasswordPolicies { nonce } => f
+            .debug_struct("ListAppPasswordPolicies")
+            .field("nonce", nonce)
+            .finish(),
+        Request::ListHelloDiagnostics { nonce } => f
+            .debug_struct("ListHelloDiagnostics")
+            .field("nonce", nonce)
             .finish(),
         _ => Ok(()),
     }
@@ -949,6 +966,13 @@ pub enum Response {
         algorithm: u8,
         /// Whether Windows Hello auto-starts when the lock popup opens (`v8+`).
         auto_prompt: bool,
+    },
+    /// Bounded non-secret recent diagnostic lines for Windows Hello (`kind = 115`).
+    DiagnosticLines {
+        /// Matching request nonce.
+        nonce: [u8; 16],
+        /// Sanitized diagnostic records (zero secrets).
+        lines: Vec<String>,
     },
     /// Generic protocol/validation error (never reveals internals).
     Error {
@@ -1358,7 +1382,7 @@ impl Request {
             14..=24 => decode_vault_request(kind, nonce, rest),
             25..=30 => decode_diag_and_instance_request(kind, nonce, rest),
             31..=36 => decode_hello_request(kind, nonce, rest),
-            37..=41 => decode_hello_policy_request(kind, nonce, rest),
+            37..=42 => decode_hello_policy_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -1574,6 +1598,10 @@ fn encode_hello_policy_body(req: &Request, out: &mut Vec<u8>) -> Result<(), IpcE
             out.push(*outcome_tag);
             write_bytes(out, signature)?;
         }
+        Request::ListHelloDiagnostics { nonce } => {
+            out.push(42);
+            out.extend_from_slice(nonce);
+        }
         _ => return Err(IpcError::MalformedPayload),
     }
     Ok(())
@@ -1644,6 +1672,12 @@ fn decode_hello_policy_request(
             })
         }
         41 => decode_hello_unlock_path(nonce, rest),
+        42 => {
+            if !rest.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::ListHelloDiagnostics { nonce })
+        }
         _ => Err(IpcError::UnknownKind(kind)),
     }
 }
@@ -1981,6 +2015,7 @@ impl Response {
                 out.push(*algorithm);
                 out.push(u8::from(*auto_prompt));
             }
+            Self::DiagnosticLines { nonce, lines } => encode_diagnostic_lines(out, *nonce, lines)?,
             Self::Error { nonce, code } => {
                 out.push(255);
                 out.extend_from_slice(nonce);
@@ -2072,6 +2107,7 @@ impl Response {
             112 => decode_vault_paths(nonce, rest),
             113 => decode_hello_challenge(nonce, rest),
             114 => decode_hello_status_info(nonce, rest),
+            115 => decode_diagnostic_lines(nonce, rest),
             255 => {
                 if rest.len() != 2 {
                     return Err(IpcError::MalformedPayload);
@@ -2164,6 +2200,48 @@ fn decode_hello_status_info(nonce: [u8; 16], rest: &[u8]) -> Result<Response, Ip
         algorithm,
         auto_prompt: rest[11] == 1,
     })
+}
+
+fn encode_diagnostic_lines(
+    out: &mut Vec<u8>,
+    nonce: [u8; 16],
+    lines: &[String],
+) -> Result<(), IpcError> {
+    if lines.len() > MAX_DIAGNOSTIC_LINES {
+        return Err(IpcError::MalformedPayload);
+    }
+    out.push(RESP_DIAGNOSTIC_LINES);
+    out.extend_from_slice(&nonce);
+    let count = u16::try_from(lines.len()).unwrap_or(0);
+    out.extend_from_slice(&count.to_le_bytes());
+    for line in lines {
+        write_bytes(out, line.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn decode_diagnostic_lines(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
+    if rest.len() < 2 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let count = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+    if count > MAX_DIAGNOSTIC_LINES {
+        return Err(IpcError::MalformedPayload);
+    }
+    let mut cursor = &rest[2..];
+    let mut lines = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (raw, next) = read_bytes(cursor)?;
+        let line = std::str::from_utf8(raw)
+            .map_err(|_| IpcError::MalformedPayload)?
+            .to_string();
+        lines.push(line);
+        cursor = next;
+    }
+    if !cursor.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    Ok(Response::DiagnosticLines { nonce, lines })
 }
 
 fn decode_path_and_secret(
@@ -2913,9 +2991,50 @@ mod tests {
                 outcome_tag: HELLO_OUTCOME_SIGNED,
                 signature: vec![9; 64],
             },
+            Request::ListHelloDiagnostics { nonce },
         ] {
             let enc = req.encode()?;
             assert_eq!(Request::decode(&enc)?, req);
+        }
+        let diag_resp = Response::DiagnosticLines {
+            nonce,
+            lines: vec![r#"{"time":1,"event":"hello_begin","result":"challenge_issued"}"#.into()],
+        };
+        assert_eq!(Response::decode(&diag_resp.encode()?)?, diag_resp);
+        Ok(())
+    }
+
+    #[test]
+    fn hello_diagnostics_ipc_rejects_malformed_and_fuzz_bytes() -> Result<(), IpcError> {
+        let nonce = [21_u8; 16];
+        let oversized_lines = Response::DiagnosticLines {
+            nonce,
+            lines: vec!["line".to_string(); MAX_DIAGNOSTIC_LINES + 1],
+        };
+        assert_eq!(oversized_lines.encode(), Err(IpcError::MalformedPayload));
+
+        let mut valid_req = Request::ListHelloDiagnostics { nonce }.encode()?;
+        valid_req.push(0xAA);
+        assert_eq!(Request::decode(&valid_req), Err(IpcError::TrailingBytes));
+
+        let mut valid_resp = Response::DiagnosticLines {
+            nonce,
+            lines: vec!["ok".to_string()],
+        }
+        .encode()?;
+        // Corrupt line count field to exceed MAX_DIAGNOSTIC_LINES.
+        if valid_resp.len() > HEADER_LEN {
+            valid_resp[HEADER_LEN] = u8::try_from(MAX_DIAGNOSTIC_LINES + 5).unwrap_or(u8::MAX);
+        }
+        assert_eq!(
+            Response::decode(&valid_resp),
+            Err(IpcError::MalformedPayload)
+        );
+
+        for len in 0..17 {
+            let mut probe = vec![RESP_DIAGNOSTIC_LINES; len + 1];
+            probe[0] = RESP_DIAGNOSTIC_LINES;
+            assert!(Response::decode(&probe).is_err());
         }
         Ok(())
     }
