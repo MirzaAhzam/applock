@@ -62,6 +62,17 @@ pub struct ManagerHelloSnapshot {
     pub key_presence: HelloKeyPresence,
 }
 
+/// Registration state shown in Manager Security -> Windows Hello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloRegistrationUi {
+    /// No active registration (never enabled or previously disabled).
+    Off,
+    /// Active key registered in config and present in Windows Hello.
+    Active,
+    /// Config has an active key, but Windows Hello no longer holds it.
+    ResetNeeded,
+}
+
 /// Rendered UI strings & flags for Manager Security -> Windows Hello.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerHelloUiModel {
@@ -69,16 +80,14 @@ pub struct ManagerHelloUiModel {
     pub hw_status: String,
     /// Severity for hardware line (`0 = neutral/muted, 1 = good/accent, 2 = warning/error`).
     pub hw_level: i32,
-    /// AppLock registration line (`Registered`, `Off`, `Re-setup required`, ...).
+    /// `AppLock` registration line (`Registered`, `Off`, `Re-setup required`, ...).
     pub reg_status: String,
     /// Severity for registration line (`0 = muted, 1 = good/accent, 2 = warning/error`).
     pub reg_level: i32,
-    /// Real WBF enrolled fingerprint count line (empty when no WBF unit or error).
+    /// Real `WinBio` enrolled fingerprint count line (empty when no `WinBio` unit or error).
     pub finger_count_text: String,
-    /// Active key in service config.
-    pub registered: bool,
-    /// Config says active, but Windows Hello key was removed/invalidated.
-    pub reset_needed: bool,
+    /// Combined registration / reset state in Manager UI.
+    pub reg_state: HelloRegistrationUi,
     /// Hardware & credential both allow enabling Hello.
     pub can_enable: bool,
     /// Current `hello_auto_prompt` toggle state.
@@ -102,14 +111,19 @@ pub trait ManagerHelloBackend: Send + Sync + 'static {
     fn has_credential(&self) -> Option<bool>;
     /// Queries service `HelloStatus`.
     fn query_service_hello(&self) -> Option<ServiceHelloState>;
-    /// Probes local WinRT + WinBio capabilities and `AppLock.WindowsHello.V1` presence.
+    /// Probes local `WinRT` + `WinBio` capabilities and `AppLock.WindowsHello.V1` presence.
     fn probe_local(&self) -> (HelloDiagReport, HelloKeyPresence);
     /// Verifies caller's master PIN/password before launching Hello enrollment.
     fn verify_password(&self, secret: &str) -> PasswordCheck;
     /// Prompts Windows Hello (`RequestCreateAsync`) and exports verified CNG key blob.
     fn enroll_local(&self, hwnd: isize) -> HelloEnrollOutcome;
     /// Sends `HelloRegister` to `applock-service`.
-    fn register_service(&self, secret: &str, algorithm: u8, blob: &[u8]) -> Result<(), HelloServiceErr>;
+    fn register_service(
+        &self,
+        secret: &str,
+        algorithm: u8,
+        blob: &[u8],
+    ) -> Result<(), HelloServiceErr>;
     /// Sends `HelloRevoke` to `applock-service`.
     fn revoke_service(&self, secret: &str) -> Result<(), HelloServiceErr>;
     /// Best-effort local deletion of `AppLock.WindowsHello.V1`.
@@ -118,7 +132,7 @@ pub trait ManagerHelloBackend: Send + Sync + 'static {
     fn set_auto_prompt(&self, secret: &str, enabled: bool) -> Result<(), HelloServiceErr>;
 }
 
-/// Real Win32/WinRT + named-pipe backend used by `applock-manager`.
+/// Real `Win32`/`WinRT` + named-pipe backend used by `applock-manager`.
 pub struct RealManagerHelloBackend;
 
 fn send_ipc_manager(req: &Request) -> Option<Response> {
@@ -245,7 +259,10 @@ impl ManagerHelloBackend for RealManagerHelloBackend {
     }
 }
 
-fn parse_cred_result(resp: Option<Response>, expected_nonce: [u8; 16]) -> Result<(), HelloServiceErr> {
+fn parse_cred_result(
+    resp: Option<Response>,
+    expected_nonce: [u8; 16],
+) -> Result<(), HelloServiceErr> {
     match resp {
         Some(Response::CredentialResult {
             nonce,
@@ -294,8 +311,8 @@ pub fn compute_hello_ui_model(
         None => (false, false, true),
     };
 
-    let reset_needed = registered
-        && (!hw_avail || matches!(snap.key_presence, HelloKeyPresence::NotFound));
+    let reset_needed =
+        registered && (!hw_avail || matches!(snap.key_presence, HelloKeyPresence::NotFound));
 
     let (reg_status, reg_level) = if snap.service.is_none() {
         (lock_s.service_offline.clone(), 2)
@@ -309,15 +326,22 @@ pub fn compute_hello_ui_model(
         (mgr_s.hello_reg_none.clone(), 0)
     };
 
-    let finger_count_text = if snap.local_diag.winbio_hr >= 0
-        && snap.local_diag.winbio_fingerprint_units > 0
-    {
-        format!(
-            "{} {}",
-            mgr_s.hello_finger_count_prefix, snap.local_diag.winbio_enrolled_fingers
-        )
+    let finger_count_text =
+        if snap.local_diag.winbio_hr >= 0 && snap.local_diag.winbio_fingerprint_units > 0 {
+            format!(
+                "{} {}",
+                mgr_s.hello_finger_count_prefix, snap.local_diag.winbio_enrolled_fingers
+            )
+        } else {
+            String::new()
+        };
+
+    let reg_state = if reset_needed {
+        HelloRegistrationUi::ResetNeeded
+    } else if registered {
+        HelloRegistrationUi::Active
     } else {
-        String::new()
+        HelloRegistrationUi::Off
     };
 
     ManagerHelloUiModel {
@@ -326,8 +350,7 @@ pub fn compute_hello_ui_model(
         reg_status,
         reg_level,
         finger_count_text,
-        registered,
-        reset_needed,
+        reg_state,
         can_enable: snap.has_credential && hw_avail && snap.service.is_some(),
         auto_prompt,
     }
@@ -611,7 +634,12 @@ mod tests {
             self.enroll_called.store(true, Ordering::Release);
             self.enroll_res.clone()
         }
-        fn register_service(&self, _secret: &str, _alg: u8, _blob: &[u8]) -> Result<(), HelloServiceErr> {
+        fn register_service(
+            &self,
+            _secret: &str,
+            _alg: u8,
+            _blob: &[u8],
+        ) -> Result<(), HelloServiceErr> {
             self.register_called.store(true, Ordering::Release);
             Ok(())
         }
@@ -636,9 +664,12 @@ mod tests {
         let ready = compute_hello_ui_model(&snap, &mgr_s, &lock_s);
         assert_eq!(ready.hw_status, mgr_s.hello_hw_available);
         assert_eq!(ready.reg_status, mgr_s.hello_reg_none);
-        assert_eq!(ready.finger_count_text, "Windows fingerprints registered: 2");
+        assert_eq!(
+            ready.finger_count_text,
+            "Windows fingerprints registered: 2"
+        );
         assert!(ready.can_enable);
-        assert!(!ready.reset_needed);
+        assert_eq!(ready.reg_state, HelloRegistrationUi::Off);
 
         // When no WBF fingerprint unit exists or WinBio failed, count must be omitted.
         snap.local_diag.winbio_fingerprint_units = 0;
@@ -653,7 +684,7 @@ mod tests {
         });
         snap.key_presence = HelloKeyPresence::NotFound;
         let reset = compute_hello_ui_model(&snap, &mgr_s, &lock_s);
-        assert!(reset.reset_needed);
+        assert_eq!(reset.reg_state, HelloRegistrationUi::ResetNeeded);
         assert_eq!(reset.reg_status, mgr_s.hello_reg_reset_needed);
 
         for (code, expected) in [

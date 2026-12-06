@@ -667,6 +667,12 @@ fn fmt_extra_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("nonce", nonce)
             .field("path", path)
             .finish(),
+        other => fmt_hello_and_policy_request(other, f),
+    }
+}
+
+fn fmt_hello_and_policy_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match req {
         Request::HelloBegin { nonce, target_pid } => f
             .debug_struct("HelloBegin")
             .field("nonce", nonce)
@@ -776,6 +782,34 @@ pub const fn is_valid_relock_code(code: u16, is_dir: bool) -> bool {
     }
 }
 
+/// Per-item unlock policy returned by `ListVaultPaths`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VaultUnlockPolicy {
+    /// Windows Hello (if configured) or password/PIN may unlock this item.
+    #[default]
+    AllowHello,
+    /// Skip Windows Hello and always require password/PIN for this item.
+    PasswordOnly,
+}
+
+impl VaultUnlockPolicy {
+    /// Converts a boolean flag into a `VaultUnlockPolicy`.
+    #[must_use]
+    pub const fn from_bool(password_only: bool) -> Self {
+        if password_only {
+            Self::PasswordOnly
+        } else {
+            Self::AllowHello
+        }
+    }
+
+    /// Returns `true` when Windows Hello is disabled for this item.
+    #[must_use]
+    pub const fn is_password_only(self) -> bool {
+        matches!(self, Self::PasswordOnly)
+    }
+}
+
 /// Mode-aware vault path entry returned by `ListVaultPaths`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultPathInfo {
@@ -789,8 +823,8 @@ pub struct VaultPathInfo {
     pub hidden_mode: bool,
     /// Auto-relock code (`0` = window close, `1|5|15|30|60` = mins, `65535` = never).
     pub relock_code: u16,
-    /// When `true`, Windows Hello is skipped and password/PIN is required.
-    pub require_password_only: bool,
+    /// Whether Windows Hello is allowed or password/PIN is strictly required.
+    pub unlock_policy: VaultUnlockPolicy,
     /// Empty if healthy; otherwise the sanitized failure reason from the last auto-relock attempt.
     pub relock_error: String,
 }
@@ -1912,7 +1946,7 @@ impl Response {
                     out.push(u8::from(item.locked));
                     out.push(u8::from(item.hidden_mode));
                     out.extend_from_slice(&item.relock_code.to_le_bytes());
-                    out.push(u8::from(item.require_password_only));
+                    out.push(u8::from(item.unlock_policy.is_password_only()));
                     write_bytes(out, item.relock_error.as_bytes())?;
                 }
             }
@@ -2199,7 +2233,7 @@ fn decode_vault_paths(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError
         }
         let is_dir = next[0] == 1;
         let relock_code = u16::from_le_bytes([next[3], next[4]]);
-        let require_password_only = next[5] == 1;
+        let unlock_policy = VaultUnlockPolicy::from_bool(next[5] == 1);
         if !is_valid_relock_code(relock_code, is_dir) {
             return Err(IpcError::MalformedPayload);
         }
@@ -2216,7 +2250,7 @@ fn decode_vault_paths(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError
             locked: next[1] == 1,
             hidden_mode: next[2] == 1,
             relock_code,
-            require_password_only,
+            unlock_policy,
             relock_error,
         });
         cursor = rest_after_err;
@@ -2628,7 +2662,7 @@ mod tests {
                     locked: true,
                     hidden_mode: true,
                     relock_code: 0,
-                    require_password_only: true,
+                    unlock_policy: VaultUnlockPolicy::PasswordOnly,
                     relock_error: String::new(),
                 },
                 VaultPathInfo {
@@ -2637,7 +2671,7 @@ mod tests {
                     locked: true,
                     hidden_mode: false,
                     relock_code: 5,
-                    require_password_only: false,
+                    unlock_policy: VaultUnlockPolicy::AllowHello,
                     relock_error: "sharing_violation".to_string(),
                 },
             ],
@@ -2657,7 +2691,7 @@ mod tests {
                 locked: true,
                 hidden_mode: false,
                 relock_code: 0,
-                require_password_only: false,
+                unlock_policy: VaultUnlockPolicy::AllowHello,
                 relock_error: String::new(),
             }],
         };
@@ -2792,30 +2826,6 @@ mod tests {
                 secret: b"1234".to_vec(),
                 enabled: false,
             },
-            Request::SetAppRequirePassword {
-                nonce,
-                app_id: "notepad.exe".to_string(),
-                require_password_only: true,
-            },
-            Request::SetPathRequirePassword {
-                nonce,
-                path: r"C:\Users\Test\Secret".to_string(),
-                require_password_only: true,
-            },
-            Request::ListAppPasswordPolicies { nonce },
-            Request::CanHelloUnlock {
-                nonce,
-                target_pid: 4242,
-                path: String::new(),
-            },
-            Request::HelloUnlockPath {
-                nonce,
-                path: r"C:\Users\Test\Secret".to_string(),
-                challenge,
-                algorithm: 1,
-                outcome_tag: HELLO_OUTCOME_SIGNED,
-                signature: vec![9; 64],
-            },
         ] {
             let enc = req.encode()?;
             assert_eq!(Request::decode(&enc)?, req);
@@ -2871,6 +2881,42 @@ mod tests {
             Response::decode(&truncated_challenge[..truncated_challenge.len() - 1]),
             Err(IpcError::MalformedPayload)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn password_only_ipc_frames_roundtrip() -> Result<(), IpcError> {
+        let nonce = [15_u8; 16];
+        let challenge = [7_u8; 32];
+        for req in [
+            Request::SetAppRequirePassword {
+                nonce,
+                app_id: "notepad.exe".to_string(),
+                require_password_only: true,
+            },
+            Request::SetPathRequirePassword {
+                nonce,
+                path: r"C:\Users\Test\Secret".to_string(),
+                require_password_only: true,
+            },
+            Request::ListAppPasswordPolicies { nonce },
+            Request::CanHelloUnlock {
+                nonce,
+                target_pid: 4242,
+                path: String::new(),
+            },
+            Request::HelloUnlockPath {
+                nonce,
+                path: r"C:\Users\Test\Secret".to_string(),
+                challenge,
+                algorithm: 1,
+                outcome_tag: HELLO_OUTCOME_SIGNED,
+                signature: vec![9; 64],
+            },
+        ] {
+            let enc = req.encode()?;
+            assert_eq!(Request::decode(&enc)?, req);
+        }
         Ok(())
     }
 }

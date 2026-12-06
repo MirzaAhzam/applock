@@ -696,62 +696,6 @@ fn handle_set_app_mode(state: &Arc<Mutex<ServiceState>>, app_id: &str, grace_sec
     save_atomic(&path_clone, &cfg_clone).is_ok()
 }
 
-fn handle_set_app_require_password(
-    state: &Arc<Mutex<ServiceState>>,
-    app_id: &str,
-    require_password_only: bool,
-) -> bool {
-    let normalized = app_id.trim().to_ascii_lowercase();
-    if normalized.is_empty() || is_critical_system_app(&normalized) {
-        return false;
-    }
-    let Ok(mut guard) = state.lock() else {
-        return false;
-    };
-    if let Some(existing) = guard
-        .config
-        .locked_apps
-        .iter_mut()
-        .find(|a| a.app_id.eq_ignore_ascii_case(&normalized))
-    {
-        existing.require_password_only = require_password_only;
-    } else {
-        return false;
-    }
-    guard.activity.append(&ActivityEntry {
-        timestamp_unix_secs: now_unix_secs(),
-        kind: "config".to_string(),
-        target: normalized,
-        result: if require_password_only {
-            "password_only".to_string()
-        } else {
-            "allow_hello".to_string()
-        },
-    });
-    let cfg_clone = guard.config.clone();
-    let path_clone = guard.config_path.clone();
-    save_atomic(&path_clone, &cfg_clone).is_ok()
-}
-
-fn list_app_password_policies_response(
-    state: &Arc<Mutex<ServiceState>>,
-    nonce: [u8; 16],
-) -> Response {
-    let mut apps: Vec<String> = state
-        .lock()
-        .map(|g| {
-            g.config
-                .locked_apps
-                .iter()
-                .filter(|a| a.require_password_only)
-                .map(|a| a.app_id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    apps.sort();
-    Response::LockedApps { nonce, apps }
-}
-
 fn handle_change_pin(
     state: &Arc<Mutex<ServiceState>>,
     current_secret: &[u8],
@@ -1012,7 +956,9 @@ fn list_vault_paths_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) 
                     locked: p.locked,
                     hidden_mode: p.hidden_mode,
                     relock_code: p.relock_policy.normalize_for(p.is_dir).to_code(),
-                    require_password_only: p.require_password_only,
+                    unlock_policy: applock_ipc::VaultUnlockPolicy::from_bool(
+                        p.require_password_only,
+                    ),
                     relock_error: g
                         .relock_errors
                         .get(&p.path.to_ascii_lowercase())
@@ -2419,12 +2365,11 @@ fn handle_can_hello_unlock_at(
     let Ok(guard) = state.lock() else {
         return Response::Ack { nonce, ok: false };
     };
-    let active_hello = guard.is_configured()
-        && guard
-            .config
-            .hello_registrations
-            .iter()
-            .any(|r| r.status == HelloKeyStatus::Active && r.sid.eq_ignore_ascii_case(caller_sid));
+    let active_hello =
+        guard.is_configured()
+            && guard.config.hello_registrations.iter().any(|r| {
+                r.status == HelloKeyStatus::Active && r.sid.eq_ignore_ascii_case(caller_sid)
+            });
     if !active_hello {
         return Response::Ack { nonce, ok: false };
     }
@@ -2709,167 +2654,6 @@ fn handle_hello_set_auto_prompt_at(
         allowed: true,
         lockout_remaining_secs: 0,
     }
-}
-
-fn path_requires_password_only(config: &AppConfig, raw_path: &str) -> bool {
-    let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
-    find_locked_path_index(&config.locked_paths, &norm, volume_serial, file_id).map_or_else(
-        || is_hello_blocked_for_path(config, &norm),
-        |idx| config.locked_paths[idx].require_password_only,
-    )
-}
-
-fn handle_can_hello_unlock_at(
-    state: &Arc<Mutex<ServiceState>>,
-    nonce: [u8; 16],
-    target_pid: u32,
-    path: &str,
-    caller_sid: &str,
-    now: u64,
-) -> Response {
-    let resolved_app = resolve_matching_app_id(state, target_pid, now);
-    let Ok(guard) = state.lock() else {
-        return Response::Ack { nonce, ok: false };
-    };
-    let active_hello = guard.is_configured()
-        && guard
-            .config
-            .hello_registrations
-            .iter()
-            .any(|r| r.status == HelloKeyStatus::Active && r.sid.eq_ignore_ascii_case(caller_sid));
-    if !active_hello {
-        return Response::Ack { nonce, ok: false };
-    }
-    if !path.trim().is_empty() {
-        return Response::Ack {
-            nonce,
-            ok: !path_requires_password_only(&guard.config, path),
-        };
-    }
-    let app_blocked = resolved_app
-        .as_deref()
-        .is_some_and(|id| is_hello_blocked_for_app(&guard.config, id));
-    Response::Ack {
-        nonce,
-        ok: !app_blocked,
-    }
-}
-
-fn handle_hello_unlock_path_at(
-    state: &Arc<Mutex<ServiceState>>,
-    nonce: [u8; 16],
-    raw_path: &str,
-    attempt: &HelloAttemptCtx<'_>,
-) -> Response {
-    let Ok(_verify_guard) = AUTH_VERIFY_LOCK.lock() else {
-        return Response::CredentialResult {
-            nonce,
-            allowed: false,
-            lockout_remaining_secs: 30,
-        };
-    };
-    let decision = {
-        let Ok(mut guard) = state.lock() else {
-            return Response::CredentialResult {
-                nonce,
-                allowed: false,
-                lockout_remaining_secs: 30,
-            };
-        };
-        let pending = guard.hello_challenges.remove(&attempt.challenge);
-        if path_requires_password_only(&guard.config, raw_path) {
-            guard.log_diag(
-                "hello_unlock_path",
-                0,
-                "vault_path",
-                None,
-                "windows_hello",
-                None,
-                "blocked_password_only",
-                403,
-            );
-            return Response::Error { nonce, code: 403 };
-        }
-        let outcome = match attempt.outcome_tag {
-            HELLO_OUTCOME_CANCELLED_OR_ERROR => Err(VerifyReject::CancelledOrDeviceError),
-            HELLO_OUTCOME_SIGNED => {
-                verify_pending_hello_challenge(&guard.config, pending.as_ref(), attempt)
-            }
-            _ => Err(VerifyReject::WrongCredential),
-        };
-        let target = AuthTarget::VaultPath {
-            path: raw_path.to_string(),
-        };
-        let ServiceState {
-            config,
-            rules,
-            config_path,
-            activity,
-            ..
-        } = &mut *guard;
-        let decision = apply_auth_outcome(config, rules, &target, outcome, attempt.now);
-        if decision.allowed || decision.counts_as_failure {
-            let cfg_clone = config.clone();
-            let path_clone = config_path.clone();
-            activity.append(&ActivityEntry {
-                timestamp_unix_secs: attempt.now,
-                kind: "hello_vault_unlock".to_string(),
-                target: raw_path.to_string(),
-                result: if decision.allowed {
-                    "allowed".to_string()
-                } else {
-                    "denied".to_string()
-                },
-            });
-            let _ = save_atomic(&path_clone, &cfg_clone);
-        }
-        decision
-    };
-    if decision.allowed {
-        return unlock_verified_path(state, raw_path).into_response(nonce);
-    }
-    Response::CredentialResult {
-        nonce,
-        allowed: false,
-        lockout_remaining_secs: decision.lockout_remaining_secs,
-    }
-}
-
-fn handle_set_path_require_password(
-    state: &Arc<Mutex<ServiceState>>,
-    raw_path: &str,
-    require_password_only: bool,
-) -> bool {
-    let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
-    let Ok(mut guard) = state.lock() else {
-        return false;
-    };
-    let Some(idx) =
-        find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id)
-    else {
-        return false;
-    };
-    let canonical = {
-        let lp = &mut guard.config.locked_paths[idx];
-        lp.require_password_only = require_password_only;
-        lp.path.clone()
-    };
-    let cfg_clone = guard.config.clone();
-    let path_clone = guard.config_path.clone();
-    if save_atomic(&path_clone, &cfg_clone).is_err() {
-        return false;
-    }
-    guard.activity.append(&ActivityEntry {
-        timestamp_unix_secs: now_unix_secs(),
-        kind: "vault_policy".to_string(),
-        target: canonical,
-        result: if require_password_only {
-            "password_only".to_string()
-        } else {
-            "allow_hello".to_string()
-        },
-    });
-    true
 }
 
 fn handle_diag_or_instance_req(state: &Arc<Mutex<ServiceState>>, req: Request) -> Response {
@@ -5025,8 +4809,9 @@ mod tests {
             handle_can_hello_unlock_at(state, nonce, 0, test_path, sid_a, 1_010),
             Response::Ack { ok: false, .. }
         ));
-        let Response::HelloChallenge { challenge: c_path, .. } =
-            handle_hello_begin_at(state, nonce, 0, sid_a, 1_011)
+        let Response::HelloChallenge {
+            challenge: c_path, ..
+        } = handle_hello_begin_at(state, nonce, 0, sid_a, 1_011)
         else {
             return Err("expected HelloChallenge for path".into());
         };

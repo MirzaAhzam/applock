@@ -343,13 +343,13 @@ pub struct ManagerStrings {
     pub hello_hw_disabled_policy: String,
     /// Hardware status when biometric sensor is busy.
     pub hello_hw_busy: String,
-    /// AppLock registration status when active.
+    /// `AppLock` registration status when active.
     pub hello_reg_active: String,
-    /// AppLock registration status when off.
+    /// `AppLock` registration status when off.
     pub hello_reg_none: String,
-    /// AppLock registration status when previously revoked.
+    /// `AppLock` registration status when previously revoked.
     pub hello_reg_revoked: String,
-    /// AppLock registration status when registered in config but missing/invalid on PC.
+    /// `AppLock` registration status when registered in config but missing/invalid on PC.
     pub hello_reg_reset_needed: String,
     /// Label prefix for real WBF enrolled fingerprint count.
     pub hello_finger_count_prefix: String,
@@ -483,8 +483,7 @@ impl ManagerStrings {
         let get =
             |k: &str, fallback: &str| map.get(k).cloned().unwrap_or_else(|| fallback.to_string());
         self.hello_title = get("mgr_hello_title", "Windows Hello");
-        self.hello_status_checking =
-            get("mgr_hello_status_checking", "Checking Windows Hello...");
+        self.hello_status_checking = get("mgr_hello_status_checking", "Checking Windows Hello...");
         self.hello_hw_available = get("mgr_hello_hw_available", "Available on this PC");
         self.hello_hw_not_present = get(
             "mgr_hello_hw_not_present",
@@ -543,7 +542,10 @@ impl ManagerStrings {
             "mgr_hello_err_package_id",
             "Windows rejected Hello key creation without package identity on this system.",
         );
-        self.hello_err_register = get("mgr_hello_err_register", "Could not register Windows Hello.");
+        self.hello_err_register = get(
+            "mgr_hello_err_register",
+            "Could not register Windows Hello.",
+        );
         self.hello_settings_intro = get(
             "mgr_hello_settings_intro",
             "Windows manages biometrics in Settings (up to 10 fingerprints per device across Windows 10 and 11). AppLock cannot add or cap them.",
@@ -567,8 +569,7 @@ impl ManagerStrings {
             "mgr_hello_honest_note",
             "Windows Hello prompts may also accept your Windows PIN, and AppLock cannot restrict them to biometrics only. Your AppLock password or PIN stays the root of trust, between convenience and security.",
         );
-        self.hello_require_password_item =
-            get("mgr_hello_require_password_item", "Password only");
+        self.hello_require_password_item = get("mgr_hello_require_password_item", "Password only");
         self.limits_hello = get(
             "mgr_limits_hello",
             "Windows Hello prompts are convenience between usability and security: Windows may accept your Windows PIN inside the prompt, and AppLock cannot restrict it to biometrics only. Use Password only on sensitive apps or folders.",

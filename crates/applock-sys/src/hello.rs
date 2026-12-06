@@ -447,10 +447,9 @@ fn check_hello_key_present_on_sta() -> HelloKeyPresence {
         match classify_hello_sign_failure(o_st, o_hr, true) {
             HelloSignOutcome::KeyNotFoundOrInvalid { .. }
             | HelloSignOutcome::NotConfiguredForUser { .. } => HelloKeyPresence::NotFound,
-            HelloSignOutcome::Failed { status, hresult } => HelloKeyPresence::Failed {
-                status,
-                hresult,
-            },
+            HelloSignOutcome::Failed { status, hresult } => {
+                HelloKeyPresence::Failed { status, hresult }
+            }
             other => HelloKeyPresence::Failed {
                 status: None,
                 hresult: match other {
@@ -498,7 +497,8 @@ fn enroll_hello_credential_on_sta(hwnd: isize) -> HelloEnrollOutcome {
     }
     // SAFETY: STA COM is initialized on this dedicated thread and all WinRT pointers are released.
     unsafe {
-        let (c_hr, c_st, c_cred) = key_credential_request_create_for_hwnd(APPLOCK_HELLO_KEY_NAME, hwnd);
+        let (c_hr, c_st, c_cred) =
+            key_credential_request_create_for_hwnd(APPLOCK_HELLO_KEY_NAME, hwnd);
         if c_hr < 0 || c_st != Some(0) || c_cred.is_null() {
             if !c_cred.is_null() {
                 com_release(c_cred);
@@ -579,7 +579,10 @@ fn enroll_error_from_status(status: Option<u32>, hr: i32) -> HelloEnrollOutcome 
         | HelloSignOutcome::Failed { status, hresult } => {
             HelloEnrollOutcome::Failed { status, hresult }
         }
-        HelloSignOutcome::Signed { .. } => HelloEnrollOutcome::Failed { status, hresult: hr },
+        HelloSignOutcome::Signed { .. } => HelloEnrollOutcome::Failed {
+            status,
+            hresult: hr,
+        },
     }
 }
 

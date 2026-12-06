@@ -367,16 +367,13 @@ fn fetch_locked_apps() -> AppLockCache {
     let mut pw_only = HashSet::new();
     let mut pw_nonce = [0_u8; 16];
     if fill_random(&mut pw_nonce).is_ok() {
-        if let Some(Response::AppPasswordPolicies {
+        if let Some(Response::LockedApps {
             nonce: r_nonce,
-            app_ids,
+            apps,
         }) = send_ipc(&Request::ListAppPasswordPolicies { nonce: pw_nonce })
         {
             if r_nonce == pw_nonce {
-                pw_only = app_ids
-                    .into_iter()
-                    .map(|id| id.to_ascii_lowercase())
-                    .collect();
+                pw_only = apps.into_iter().map(|id| id.to_ascii_lowercase()).collect();
             }
         }
     }
@@ -444,11 +441,7 @@ fn apply_fetched_locked_apps(
     trigger_full_repaint(window);
 }
 
-fn refresh_app_model(
-    window: &ManagerWindow,
-    locked_cache: &Arc<Mutex<AppLockCache>>,
-    query: &str,
-) {
+fn refresh_app_model(window: &ManagerWindow, locked_cache: &Arc<Mutex<AppLockCache>>, query: &str) {
     let locked = fetch_locked_apps();
     apply_fetched_locked_apps(window, locked_cache, &locked, query);
 }
@@ -838,8 +831,8 @@ fn apply_hello_ui_model(window: &ManagerWindow, model: &hello::ManagerHelloUiMod
     window.set_hello_reg_status(model.reg_status.clone().into());
     window.set_hello_reg_level(model.reg_level);
     window.set_hello_finger_count(model.finger_count_text.clone().into());
-    window.set_hello_registered(model.registered);
-    window.set_hello_reset_needed(model.reset_needed);
+    window.set_hello_registered(model.reg_state != hello::HelloRegistrationUi::Off);
+    window.set_hello_reset_needed(model.reg_state == hello::HelloRegistrationUi::ResetNeeded);
     window.set_hello_can_enable(model.can_enable);
     window.set_hello_auto_prompt(model.auto_prompt);
 }
@@ -1169,7 +1162,7 @@ fn fetch_vault_entries(lang: Language) -> (Vec<FolderEntry>, Vec<FolderEntry>) {
                     item.locked,
                     item.relock_code,
                     &item.relock_error,
-                    item.require_password_only,
+                    item.unlock_policy.is_password_only(),
                     &mgr_s,
                 );
                 if item.hidden_mode {
@@ -1644,13 +1637,7 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
     window.on_toggle_folder_password_only(move |path, require_pw| {
-        set_vault_password_only_action(
-            &weak,
-            lang_cell.get(),
-            path.to_string(),
-            require_pw,
-            false,
-        );
+        set_vault_password_only_action(&weak, lang_cell.get(), path.to_string(), require_pw, false);
     });
 
     let weak = window.as_weak();
@@ -2024,8 +2011,15 @@ mod tests {
     fn to_folder_entry_formats_relock_labels_in_en_and_ur() {
         for (lang, expect_default) in [(Language::En, "5 minutes"), (Language::Ur, "5 منٹ")] {
             let mgr_s = ManagerStrings::load(lang);
-            let row =
-                to_folder_entry(r"D:\Vault\Notes".to_string(), true, true, 5, "", true, &mgr_s);
+            let row = to_folder_entry(
+                r"D:\Vault\Notes".to_string(),
+                true,
+                true,
+                5,
+                "",
+                true,
+                &mgr_s,
+            );
             assert_eq!(row.relock_code, 5);
             assert_eq!(row.relock_label.as_str(), expect_default);
             assert!(row.error_text.is_empty());
