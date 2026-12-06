@@ -199,6 +199,23 @@ pub fn current_private_memory_bytes() -> Option<u64> {
     }
 }
 
+/// Returns peak OS committed private memory (`PeakPagefileUsage`) in bytes.
+#[must_use]
+pub fn peak_commit_memory_bytes() -> Option<u64> {
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` is a C POD struct whose first fields match
+    // `PROCESS_MEMORY_COUNTERS`; `cb` is set to `size_of::<PROCESS_MEMORY_COUNTERS_EX>()`.
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = zeroed();
+        let cb = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).ok()?;
+        pmc.cb = cb;
+        let ptr = (&raw mut pmc).cast::<PROCESS_MEMORY_COUNTERS>();
+        if GetProcessMemoryInfo(GetCurrentProcess(), ptr, cb) == 0 {
+            return None;
+        }
+        Some(pmc.PeakPagefileUsage as u64)
+    }
+}
+
 /// Returns cumulative kernel + user CPU time of the current process in 100-ns units.
 #[must_use]
 pub fn current_cpu_time_100ns() -> Option<u64> {
@@ -544,7 +561,9 @@ mod tests {
 
     #[test]
     fn memory_and_cpu_queries_succeed() {
-        assert!(current_private_memory_bytes().unwrap_or(0) > 0);
+        let priv_bytes = current_private_memory_bytes().unwrap_or(0);
+        assert!(priv_bytes > 0);
+        assert!(peak_commit_memory_bytes().unwrap_or(0) >= priv_bytes);
         assert!(current_cpu_time_100ns().is_some());
         let pid = std::process::id();
         assert!(is_process_alive(pid));

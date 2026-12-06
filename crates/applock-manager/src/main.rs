@@ -275,6 +275,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_limits_admin(mgr_s.limits_admin.into());
     window.set_limits_safemode(mgr_s.limits_safemode.into());
     window.set_limits_disk(mgr_s.limits_disk.into());
+    window.set_limits_store(mgr_s.limits_store.into());
     window.set_tab_folders_label(mgr_s.tab_folders.into());
     window.set_folders_note(mgr_s.folders_note.into());
     window.set_add_folder_label(mgr_s.add_folder.into());

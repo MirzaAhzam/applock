@@ -177,6 +177,8 @@ pub struct ManagerStrings {
     pub limits_safemode: String,
     /// Honest limit: disk without `BitLocker`.
     pub limits_disk: String,
+    /// Honest limit: Microsoft Store / UWP window-hide limits.
+    pub limits_store: String,
     /// Folders navigation tab.
     pub tab_folders: String,
     /// Honest Quick Lock description (visible lock-only mode).
@@ -330,6 +332,10 @@ impl ManagerStrings {
                 "mgr_limits_disk",
                 "Reading files directly from the drive if BitLocker is turned off.",
             ),
+            limits_store: get(
+                "mgr_limits_store",
+                "Store apps (WindowsApps/SystemApps) hide their window without freezing the process: taskbar preview and Alt+Tab may flash briefly, notifications are masked best-effort by AUMID, while audio, background data, and network keep running.",
+            ),
             unsafe_app_label: get("mgr_unsafe_app_label", "Not safe to lock"),
             ..Self::default()
         };
@@ -470,5 +476,7 @@ mod tests {
         }
         assert!(!Language::En.is_rtl());
         assert!(Language::Ur.is_rtl());
+        assert!(!ManagerStrings::load(Language::En).limits_store.is_empty());
+        assert!(!ManagerStrings::load(Language::Ur).limits_store.is_empty());
     }
 }

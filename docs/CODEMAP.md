@@ -23,6 +23,7 @@
 - **Credential system:** `crates/applock-core/src/auth.rs` (Argon2id + `subtle` constant-time verify), `crates/applock-core/src/lockout.rs` (lockout), `crates/applock-core/src/config.rs` (DPAPI storage), verified solely in `crates/applock-service/src/main.rs`.
 
 ## Recent Work
+- Service concurrency & audit fixes: serialized Argon2id verify (`AUTH_VERIFY_LOCK`) for atomic 4-worker lockout and 1x peak RAM, 3-sample waitable-timer M0 idle CPU + peak RAM metrics, and Store-app honest limits in `PRD.md` and Manager UI.
 - Vault auto-relock (`v6` config + migration): per-item relock policy dropdown (`5m` default, `1..60m`, `Never`, folders `When window closes`), waitable-timer service relock + startup/lock/sleep relock, and `EVENT_OBJECT_DESTROY` 3s Explorer window-close watcher.
 - Manager diagnostic render modes (`docs/testing-manager-render.md`): temporary `--render-mode=default|opaque|gdi-fallback` CLI flags with Win32 DWM/ex-style hardening, solid `WM_ERASEBKGND`, DPI/sleep/session triggers, and `SetDIBitsToDevice` `0xFF`-alpha fallback.
 - Manager transparent glitch fix: removed synchronous `RDW_UPDATENOW`, stripped `WS_EX_LAYERED`, suppressed `WM_ERASEBKGND`, and added unconditional Slint opaque base + Win32 lifecycle repaint hook.
