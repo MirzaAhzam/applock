@@ -421,6 +421,53 @@ pub enum Request {
         /// Whether Windows Hello should start automatically when the lock popup opens.
         enabled: bool,
     },
+    /// Require master password/PIN (skip Windows Hello) for an app (`kind = 37`).
+    SetAppRequirePassword {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Normalized app ID (executable name or package prefix).
+        app_id: String,
+        /// Whether Windows Hello is skipped for this app.
+        require_password_only: bool,
+    },
+    /// Require master password/PIN (skip Windows Hello) for a vault folder/file (`kind = 38`).
+    SetPathRequirePassword {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Canonical filesystem path.
+        path: String,
+        /// Whether Windows Hello is skipped for this item.
+        require_password_only: bool,
+    },
+    /// Query app IDs configured with `require_password_only = true` (`kind = 39`, replies `LockedApps`).
+    ListAppPasswordPolicies {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+    },
+    /// Check whether Windows Hello unlock is permitted for a target PID or vault path (`kind = 40`).
+    CanHelloUnlock {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target process ID (`0` when querying a vault path or generic gate).
+        target_pid: u32,
+        /// Target canonical path (empty when querying a process PID).
+        path: String,
+    },
+    /// Unlock a locked/hidden vault path using a signed Windows Hello challenge (`kind = 41`).
+    HelloUnlockPath {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Target canonical path.
+        path: String,
+        /// Matching 32-byte challenge nonce issued by `HelloBegin`.
+        challenge: [u8; 32],
+        /// Signature algorithm tag (`1 = PKCS1-SHA256`, `2 = PSS-SHA256`).
+        algorithm: u8,
+        /// Outcome tag (`0 = Signed`, `1 = Cancelled/DeviceError`).
+        outcome_tag: u8,
+        /// Signature bytes (empty when cancelled/errored; redacted in `Debug`).
+        signature: Vec<u8>,
+    },
 }
 
 /// Outcome tag on `HelloComplete`: cryptographic signature submitted.
@@ -666,6 +713,55 @@ fn fmt_extra_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("secret", &"[REDACTED]")
             .field("enabled", enabled)
             .finish(),
+        Request::SetAppRequirePassword {
+            nonce,
+            app_id,
+            require_password_only,
+        } => f
+            .debug_struct("SetAppRequirePassword")
+            .field("nonce", nonce)
+            .field("app_id", app_id)
+            .field("require_password_only", require_password_only)
+            .finish(),
+        Request::SetPathRequirePassword {
+            nonce,
+            path,
+            require_password_only,
+        } => f
+            .debug_struct("SetPathRequirePassword")
+            .field("nonce", nonce)
+            .field("path", path)
+            .field("require_password_only", require_password_only)
+            .finish(),
+        Request::ListAppPasswordPolicies { nonce } => f
+            .debug_struct("ListAppPasswordPolicies")
+            .field("nonce", nonce)
+            .finish(),
+        Request::CanHelloUnlock {
+            nonce,
+            target_pid,
+            path,
+        } => f
+            .debug_struct("CanHelloUnlock")
+            .field("nonce", nonce)
+            .field("target_pid", target_pid)
+            .field("path", path)
+            .finish(),
+        Request::HelloUnlockPath {
+            nonce,
+            path,
+            algorithm,
+            outcome_tag,
+            signature,
+            ..
+        } => f
+            .debug_struct("HelloUnlockPath")
+            .field("nonce", nonce)
+            .field("path", path)
+            .field("algorithm", algorithm)
+            .field("outcome_tag", outcome_tag)
+            .field("signature_len", &signature.len())
+            .finish(),
         _ => Ok(()),
     }
 }
@@ -693,6 +789,8 @@ pub struct VaultPathInfo {
     pub hidden_mode: bool,
     /// Auto-relock code (`0` = window close, `1|5|15|30|60` = mins, `65535` = never).
     pub relock_code: u16,
+    /// When `true`, Windows Hello is skipped and password/PIN is required.
+    pub require_password_only: bool,
     /// Empty if healthy; otherwise the sanitized failure reason from the last auto-relock attempt.
     pub relock_error: String,
 }
@@ -1129,7 +1227,7 @@ impl Request {
                 write_bytes(out, secret)?;
                 out.push(u8::from(*enabled));
             }
-            _ => return Err(IpcError::MalformedPayload),
+            other => encode_hello_policy_body(other, out)?,
         }
         Ok(())
     }
@@ -1226,6 +1324,7 @@ impl Request {
             14..=24 => decode_vault_request(kind, nonce, rest),
             25..=30 => decode_diag_and_instance_request(kind, nonce, rest),
             31..=36 => decode_hello_request(kind, nonce, rest),
+            37..=41 => decode_hello_policy_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -1380,6 +1479,173 @@ fn decode_hello_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Reques
         }
         _ => Err(IpcError::UnknownKind(kind)),
     }
+}
+
+fn encode_hello_policy_body(req: &Request, out: &mut Vec<u8>) -> Result<(), IpcError> {
+    match req {
+        Request::SetAppRequirePassword {
+            nonce,
+            app_id,
+            require_password_only,
+        } => {
+            out.push(37);
+            out.extend_from_slice(nonce);
+            write_bytes(out, app_id.as_bytes())?;
+            out.push(u8::from(*require_password_only));
+        }
+        Request::SetPathRequirePassword {
+            nonce,
+            path,
+            require_password_only,
+        } => {
+            out.push(38);
+            out.extend_from_slice(nonce);
+            write_bytes(out, path.as_bytes())?;
+            out.push(u8::from(*require_password_only));
+        }
+        Request::ListAppPasswordPolicies { nonce } => {
+            out.push(39);
+            out.extend_from_slice(nonce);
+        }
+        Request::CanHelloUnlock {
+            nonce,
+            target_pid,
+            path,
+        } => {
+            out.push(40);
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(&target_pid.to_le_bytes());
+            write_bytes(out, path.as_bytes())?;
+        }
+        Request::HelloUnlockPath {
+            nonce,
+            path,
+            challenge,
+            algorithm,
+            outcome_tag,
+            signature,
+        } => {
+            if !matches!(*algorithm, 1 | 2)
+                || *outcome_tag > HELLO_OUTCOME_CANCELLED_OR_ERROR
+                || (*outcome_tag == HELLO_OUTCOME_CANCELLED_OR_ERROR && !signature.is_empty())
+                || signature.len() > HELLO_MAX_SIG_BYTES
+            {
+                return Err(IpcError::MalformedPayload);
+            }
+            out.push(41);
+            out.extend_from_slice(nonce);
+            write_bytes(out, path.as_bytes())?;
+            out.extend_from_slice(challenge);
+            out.push(*algorithm);
+            out.push(*outcome_tag);
+            write_bytes(out, signature)?;
+        }
+        _ => return Err(IpcError::MalformedPayload),
+    }
+    Ok(())
+}
+
+fn decode_hello_policy_request(
+    kind: u8,
+    nonce: [u8; 16],
+    rest: &[u8],
+) -> Result<Request, IpcError> {
+    match kind {
+        37 => {
+            let (raw, tail) = read_bytes(rest)?;
+            if tail.len() > 1 {
+                return Err(IpcError::TrailingBytes);
+            }
+            if tail.is_empty() || tail[0] > 1 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let app_id = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::SetAppRequirePassword {
+                nonce,
+                app_id,
+                require_password_only: tail[0] == 1,
+            })
+        }
+        38 => {
+            let (raw, tail) = read_bytes(rest)?;
+            if tail.len() > 1 {
+                return Err(IpcError::TrailingBytes);
+            }
+            if tail.is_empty() || tail[0] > 1 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let path = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::SetPathRequirePassword {
+                nonce,
+                path,
+                require_password_only: tail[0] == 1,
+            })
+        }
+        39 => {
+            if !rest.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::ListAppPasswordPolicies { nonce })
+        }
+        40 => {
+            if rest.len() < 4 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let target_pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let (raw, tail) = read_bytes(&rest[4..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let path = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::CanHelloUnlock {
+                nonce,
+                target_pid,
+                path,
+            })
+        }
+        41 => decode_hello_unlock_path(nonce, rest),
+        _ => Err(IpcError::UnknownKind(kind)),
+    }
+}
+
+fn decode_hello_unlock_path(nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
+    let (raw_path, after_path) = read_bytes(rest)?;
+    let path = std::str::from_utf8(raw_path)
+        .map_err(|_| IpcError::MalformedPayload)?
+        .to_string();
+    if after_path.len() < 34 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let mut challenge = [0_u8; 32];
+    challenge.copy_from_slice(&after_path[..32]);
+    let algorithm = after_path[32];
+    let outcome_tag = after_path[33];
+    if !matches!(algorithm, 1 | 2) || outcome_tag > HELLO_OUTCOME_CANCELLED_OR_ERROR {
+        return Err(IpcError::MalformedPayload);
+    }
+    let (sig_slice, tail) = read_bytes(&after_path[34..])?;
+    if !tail.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    if (outcome_tag == HELLO_OUTCOME_CANCELLED_OR_ERROR && !sig_slice.is_empty())
+        || sig_slice.len() > HELLO_MAX_SIG_BYTES
+    {
+        return Err(IpcError::MalformedPayload);
+    }
+    Ok(Request::HelloUnlockPath {
+        nonce,
+        path,
+        challenge,
+        algorithm,
+        outcome_tag,
+        signature: sig_slice.to_vec(),
+    })
 }
 
 fn decode_hello_complete(nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
@@ -1646,6 +1912,7 @@ impl Response {
                     out.push(u8::from(item.locked));
                     out.push(u8::from(item.hidden_mode));
                     out.extend_from_slice(&item.relock_code.to_le_bytes());
+                    out.push(u8::from(item.require_password_only));
                     write_bytes(out, item.relock_error.as_bytes())?;
                 }
             }
@@ -1927,18 +2194,19 @@ fn decode_vault_paths(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError
     let mut entries = Vec::with_capacity(count.min(256));
     for _ in 0..count {
         let (raw, next) = read_bytes(cursor)?;
-        if next.len() < 5 || next[0] > 1 || next[1] > 1 || next[2] > 1 {
+        if next.len() < 6 || next[0] > 1 || next[1] > 1 || next[2] > 1 || next[5] > 1 {
             return Err(IpcError::MalformedPayload);
         }
         let is_dir = next[0] == 1;
         let relock_code = u16::from_le_bytes([next[3], next[4]]);
+        let require_password_only = next[5] == 1;
         if !is_valid_relock_code(relock_code, is_dir) {
             return Err(IpcError::MalformedPayload);
         }
         let path = std::str::from_utf8(raw)
             .map_err(|_| IpcError::MalformedPayload)?
             .to_string();
-        let (err_raw, rest_after_err) = read_bytes(&next[5..])?;
+        let (err_raw, rest_after_err) = read_bytes(&next[6..])?;
         let relock_error = std::str::from_utf8(err_raw)
             .map_err(|_| IpcError::MalformedPayload)?
             .to_string();
@@ -1948,6 +2216,7 @@ fn decode_vault_paths(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError
             locked: next[1] == 1,
             hidden_mode: next[2] == 1,
             relock_code,
+            require_password_only,
             relock_error,
         });
         cursor = rest_after_err;
@@ -2359,6 +2628,7 @@ mod tests {
                     locked: true,
                     hidden_mode: true,
                     relock_code: 0,
+                    require_password_only: true,
                     relock_error: String::new(),
                 },
                 VaultPathInfo {
@@ -2367,6 +2637,7 @@ mod tests {
                     locked: true,
                     hidden_mode: false,
                     relock_code: 5,
+                    require_password_only: false,
                     relock_error: "sharing_violation".to_string(),
                 },
             ],
@@ -2386,6 +2657,7 @@ mod tests {
                 locked: true,
                 hidden_mode: false,
                 relock_code: 0,
+                require_password_only: false,
                 relock_error: String::new(),
             }],
         };
@@ -2519,6 +2791,30 @@ mod tests {
                 nonce,
                 secret: b"1234".to_vec(),
                 enabled: false,
+            },
+            Request::SetAppRequirePassword {
+                nonce,
+                app_id: "notepad.exe".to_string(),
+                require_password_only: true,
+            },
+            Request::SetPathRequirePassword {
+                nonce,
+                path: r"C:\Users\Test\Secret".to_string(),
+                require_password_only: true,
+            },
+            Request::ListAppPasswordPolicies { nonce },
+            Request::CanHelloUnlock {
+                nonce,
+                target_pid: 4242,
+                path: String::new(),
+            },
+            Request::HelloUnlockPath {
+                nonce,
+                path: r"C:\Users\Test\Secret".to_string(),
+                challenge,
+                algorithm: 1,
+                outcome_tag: HELLO_OUTCOME_SIGNED,
+                signature: vec![9; 64],
             },
         ] {
             let enc = req.encode()?;

@@ -23,7 +23,8 @@ const CONFIG_VERSION_V4: u16 = 4;
 const CONFIG_VERSION_V5: u16 = 5;
 const CONFIG_VERSION_V6: u16 = 6;
 const CONFIG_VERSION_V7: u16 = 7;
-const CONFIG_VERSION: u16 = 8;
+const CONFIG_VERSION_V8: u16 = 8;
+const CONFIG_VERSION: u16 = 9;
 const MAX_TAMPER_LOG_BYTES: u64 = 256 * 1024;
 
 /// Default auto-relock duration in minutes for newly locked/hidden vault items.
@@ -101,6 +102,8 @@ pub struct LockedPath {
     pub hidden_mode: bool,
     /// Auto-relock policy (`5` minutes default).
     pub relock_policy: RelockPolicy,
+    /// When `true`, Windows Hello is skipped and master PIN/password is required (`v9+`).
+    pub require_password_only: bool,
     /// Volume serial number from `GetFileInformationByHandle` (`0` if unknown).
     pub volume_serial: u32,
     /// 64-bit NTFS file index (`0` if unknown).
@@ -191,6 +194,7 @@ impl AppConfig {
                     out.extend_from_slice(&seconds.to_le_bytes());
                 }
             }
+            out.push(u8::from(app.require_password_only));
         }
         let path_count =
             u32::try_from(self.locked_paths.len()).map_err(|_| CoreError::CorruptConfig)?;
@@ -213,6 +217,7 @@ impl AppConfig {
             out.push(u8::from(lp.hidden_mode));
             let policy_code = lp.relock_policy.normalize_for(lp.is_dir).to_code();
             out.extend_from_slice(&policy_code.to_le_bytes());
+            out.push(u8::from(lp.require_password_only));
         }
         encode_hello_registrations(&mut out, &self.hello_registrations)?;
         out.push(u8::from(self.hello_auto_prompt));
@@ -282,7 +287,25 @@ impl AppConfig {
                 }
                 _ => return Err(CoreError::CorruptConfig),
             };
-            locked_apps.push(LockedApp { app_id, mode });
+            let require_password_only = if version >= CONFIG_VERSION {
+                if cur.is_empty() {
+                    return Err(CoreError::CorruptConfig);
+                }
+                let flag = match cur[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(CoreError::CorruptConfig),
+                };
+                cur = &cur[1..];
+                flag
+            } else {
+                false
+            };
+            locked_apps.push(LockedApp {
+                app_id,
+                mode,
+                require_password_only,
+            });
         }
         let locked_paths = if version >= CONFIG_VERSION_V2 {
             decode_locked_paths(&mut cur, version)?
@@ -294,7 +317,7 @@ impl AppConfig {
         } else {
             Vec::new()
         };
-        let hello_auto_prompt = if version >= CONFIG_VERSION {
+        let hello_auto_prompt = if version >= CONFIG_VERSION_V8 {
             if cur.is_empty() {
                 return Err(CoreError::CorruptConfig);
             }
@@ -414,12 +437,27 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
         } else {
             RelockPolicy::default()
         };
+        let require_password_only = if version >= CONFIG_VERSION {
+            if cur.is_empty() {
+                return Err(CoreError::CorruptConfig);
+            }
+            let flag = match cur[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(CoreError::CorruptConfig),
+            };
+            *cur = &cur[1..];
+            flag
+        } else {
+            false
+        };
         locked_paths.push(LockedPath {
             path,
             is_dir,
             locked,
             hidden_mode,
             relock_policy,
+            require_password_only,
             volume_serial,
             file_id,
             original_sddl,
@@ -797,6 +835,7 @@ mod tests {
             locked_apps: vec![LockedApp {
                 app_id: "notepad.exe".to_string(),
                 mode: LockMode::Grace { seconds: 60 },
+                require_password_only: true,
             }],
             locked_paths: vec![LockedPath {
                 path: r"C:\Users\Test\SecretFolder".to_string(),
@@ -804,6 +843,7 @@ mod tests {
                 locked: true,
                 hidden_mode: true,
                 relock_policy: RelockPolicy::OnWindowClose,
+                require_password_only: true,
                 volume_serial: 0x1234_5678,
                 file_id: 42,
                 original_sddl: Some("D:AI(A;OICI;FA;;;SY)".to_string()),
@@ -1129,27 +1169,72 @@ mod tests {
         };
         assert_eq!(reloaded.hello_registrations, v7.hello_registrations);
         assert!(!reloaded.hello_auto_prompt);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
-        // Explicitly verify a raw v7 payload migrates to v8 with hello_auto_prompt = true.
-        let encoded_v7 = v7.encode()?;
-        let mut raw_v7 = Vec::with_capacity(encoded_v7.len().saturating_sub(1));
-        if let (Some(magic), Some(body)) = (
-            encoded_v7.get(..4),
-            encoded_v7.get(6..encoded_v7.len().saturating_sub(1)),
-        ) {
-            raw_v7.extend_from_slice(magic);
-            raw_v7.extend_from_slice(&CONFIG_VERSION_V7.to_le_bytes());
-            raw_v7.extend_from_slice(body);
-        }
-        let sealed_v7 = dpapi_protect_machine(&raw_v7)?;
-        write_synced(&cfg_path, &sealed_v7)?;
-        let ConfigLoadOutcome::Loaded(migrated_v7) = load_with_marker(&cfg_path, true)? else {
+    #[test]
+    fn v8_config_migrates_to_v9_with_backup_and_password_only_policy() -> Result<(), CoreError> {
+        use applock_sys::crypto::TestRsaKeyPair;
+
+        let dir = std::env::temp_dir().join(format!("applock_migrate_v8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let cfg_path = dir.join("config.bin");
+
+        let kp = TestRsaKeyPair::generate_rsa2048()?;
+        let regs = vec![HelloRegistration {
+            sid: "S-1-5-21-1000-2000-3000-1001".to_string(),
+            public_key_blob: kp.public_blob,
+            algorithm: HelloAlgorithm::RsaPssSha256,
+            created_unix_secs: 1_700_000_123,
+            status: HelloKeyStatus::Active,
+        }];
+
+        let mut raw_v8 = Vec::new();
+        raw_v8.extend_from_slice(CONFIG_MAGIC);
+        raw_v8.extend_from_slice(&CONFIG_VERSION_V8.to_le_bytes());
+        write_opt_str(&mut raw_v8, Some("pw_v8_stub"))?;
+        write_opt_str(&mut raw_v8, None)?;
+        raw_v8.extend_from_slice(&0_u32.to_le_bytes());
+        raw_v8.push(0); // locked_until = None
+        raw_v8.extend_from_slice(&1_u32.to_le_bytes());
+        write_str(&mut raw_v8, "notepad.exe")?;
+        raw_v8.push(0); // Always
+        raw_v8.extend_from_slice(&1_u32.to_le_bytes());
+        write_str(&mut raw_v8, r"C:\Vault\Folder")?;
+        raw_v8.push(1); // is_dir
+        raw_v8.push(1); // locked
+        raw_v8.extend_from_slice(&1_u32.to_le_bytes());
+        raw_v8.extend_from_slice(&2_u64.to_le_bytes());
+        write_opt_str(&mut raw_v8, None)?;
+        write_opt_str(&mut raw_v8, None)?;
+        raw_v8.push(0); // attrs = None
+        raw_v8.push(0); // hidden_mode = false
+        raw_v8.extend_from_slice(&5_u16.to_le_bytes()); // 5m relock
+        encode_hello_registrations(&mut raw_v8, &regs)?;
+        raw_v8.push(0); // hello_auto_prompt = false
+
+        let sealed_v8 = dpapi_protect_machine(&raw_v8)?;
+        write_synced(&cfg_path, &sealed_v8)?;
+        let ConfigLoadOutcome::Loaded(mut migrated_v8) = load_with_marker(&cfg_path, true)? else {
             return Err(CoreError::CorruptConfig);
         };
-        assert_eq!(migrated_v7.version, CONFIG_VERSION);
-        assert_eq!(migrated_v7.hello_registrations, v7.hello_registrations);
-        assert!(migrated_v7.hello_auto_prompt);
-        assert!(dir.join("config.bin.v7.bak").exists());
+        assert_eq!(migrated_v8.version, CONFIG_VERSION);
+        assert_eq!(migrated_v8.hello_registrations, regs);
+        assert!(!migrated_v8.hello_auto_prompt);
+        assert!(!migrated_v8.locked_apps[0].require_password_only);
+        assert!(!migrated_v8.locked_paths[0].require_password_only);
+        assert!(dir.join("config.bin.v8.bak").exists());
+
+        migrated_v8.locked_apps[0].require_password_only = true;
+        migrated_v8.locked_paths[0].require_password_only = true;
+        save_atomic(&cfg_path, &migrated_v8)?;
+        let ConfigLoadOutcome::Loaded(reloaded_v9) = load_with_marker(&cfg_path, true)? else {
+            return Err(CoreError::CorruptConfig);
+        };
+        assert!(reloaded_v9.locked_apps[0].require_password_only);
+        assert!(reloaded_v9.locked_paths[0].require_password_only);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

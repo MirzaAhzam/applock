@@ -287,7 +287,7 @@ Visual and copy rules live in `DESIGN.md`. Screens:
 | **Safe Mode / USB boot / offline disk read** | **No** (for apps) | Mitigation: BitLocker plus BIOS password. Secure Vault protects files even offline. |
 | **Task Manager "End task" of AppLock service** | Partly | Standard users cannot; admins can. Watchdog restarts; log records it. |
 | Process starts a few milliseconds before being frozen | Accepted | Freeze happens at process creation; a tiny window exists and is measured in M0. A kernel driver (v2.x) closes it. |
-| Windows Hello result is produced in the user session | Accepted | Hello is treated as convenience; password and PIN remain the root of trust. Optional "always require password for chosen apps". |
+| Windows Hello result is produced in the user session | Accepted | Hello is convenience between usability and security: Windows Hello prompts may also accept your Windows PIN, and AppLock cannot restrict Windows Hello to biometrics only. Password and PIN stay the root of trust, with a per-item "always require password" option on apps and folders. |
 | Folder auto-relock open handles & replace-save editors | Accepted | Windows NTFS permissions are checked on open, so files already open continue working until closed, and editors that save by replacing files may fail after auto-relock. |
 | Store / UWP apps (`WindowsApps` / `SystemApps`) | Window gate only | AppLock hides Store app windows instead of freezing the process. Taskbar preview and Alt+Tab can flash briefly before hiding; toast banners/Action Center previews are masked best-effort per AUMID; audio playback, background data sync, and network connections continue running while locked. |
 

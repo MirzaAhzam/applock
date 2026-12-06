@@ -360,9 +360,11 @@ fn run_toggle_path(args: &CliArgs, raw_path: &str) -> ExitCode {
             let mut prompt_args = args.clone();
             prompt_args.app_name = path_display_name(&path);
             let path_for_open = path.clone();
-            let code = run_lockui_with_verifier(&prompt_args, false, move |secret| {
-                unlock_path_with_service(&path, secret)
-            });
+            let code = run_lockui_with_verifier(
+                &prompt_args,
+                Some(HelloTarget::Path(path.clone())),
+                move |secret| unlock_path_with_service(&path, secret),
+            );
             if code == ExitCode::SUCCESS && args.open_after_unlock {
                 let _ = open_path_in_shell(std::path::Path::new(&path_for_open));
             }
@@ -379,7 +381,7 @@ fn run_remove_path(args: &CliArgs, raw_path: &str) -> ExitCode {
     }
     let mut prompt_args = args.clone();
     prompt_args.app_name = path_display_name(&path);
-    run_lockui_with_verifier(&prompt_args, false, move |secret| {
+    run_lockui_with_verifier(&prompt_args, None, move |secret| {
         remove_path_with_service(&path, secret)
     })
 }
@@ -412,7 +414,7 @@ fn run_unlock_all_paths(args: &CliArgs) -> ExitCode {
     } else {
         "All locked items".to_string()
     };
-    run_lockui_with_verifier(&prompt_args, false, move |secret| {
+    run_lockui_with_verifier(&prompt_args, None, move |secret| {
         unlock_all_paths_with_service(secret, mode_filter)
     })
 }
@@ -427,7 +429,7 @@ fn run_bench_m0_worker(with_hello: bool) -> ExitCode {
     configure_initial_window(&window, &args, &strings, None);
     if with_hello {
         let _bg = thread::spawn(|| {
-            let _ = ServiceHelloAuthenticator.query_capability();
+            let _ = ServiceHelloAuthenticator::for_app(0).query_capability();
         });
     }
     slint::Timer::single_shot(Duration::ZERO, || {
@@ -765,9 +767,15 @@ fn exit_code_for_flags(unlocked: bool, cancelled: bool) -> ExitCode {
     }
 }
 
+#[derive(Clone)]
+enum HelloTarget {
+    App,
+    Path(String),
+}
+
 fn run_lockui(args: &CliArgs) -> ExitCode {
     let target_pid = args.pid;
-    run_lockui_with_verifier(args, true, move |secret| {
+    run_lockui_with_verifier(args, Some(HelloTarget::App), move |secret| {
         verify_with_service(target_pid, secret)
     })
 }
@@ -841,7 +849,11 @@ fn wire_unlock_callbacks<F>(
     }
 }
 
-fn run_lockui_with_verifier<F>(args: &CliArgs, enable_hello: bool, verifier: F) -> ExitCode
+fn run_lockui_with_verifier<F>(
+    args: &CliArgs,
+    hello_target: Option<HelloTarget>,
+    verifier: F,
+) -> ExitCode
 where
     F: Fn(&str) -> VerifyOutcome + Send + Sync + 'static,
 {
@@ -868,12 +880,16 @@ where
         );
     }
 
-    let hello_shared = enable_hello.then(|| {
+    let hello_shared = hello_target.map(|target| {
+        let auth: Arc<dyn HelloAuthenticator> = match target {
+            HelloTarget::App => Arc::new(ServiceHelloAuthenticator::for_app(args.pid)),
+            HelloTarget::Path(path) => Arc::new(ServiceHelloAuthenticator::for_path(path)),
+        };
         Arc::new(HelloUiShared {
             unlocked: Arc::clone(&unlocked),
             cancelled: Arc::clone(&cancelled),
             gate: Arc::clone(&hello_gate),
-            auth: Arc::new(ServiceHelloAuthenticator),
+            auth,
             strings: strings.clone(),
             target_pid: args.pid,
         })

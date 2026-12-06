@@ -1,7 +1,7 @@
 # AppLock Codemap
 
 ## Crates & Key Files
-- `crates/applock-core`: Rules, DPAPI config (`v8`), Argon2id auth, unified `authenticator.rs`, lockout, activity & diagnostic logs.
+- `crates/applock-core`: Rules, DPAPI config (`v9`), Argon2id auth, unified `authenticator.rs`, lockout, activity & diagnostic logs.
   - `auth.rs`: Argon2id password/PIN hashing and constant-time comparison.
   - `config.rs`: Atomic DPAPI config storage with last-known-good fallback (`FR-TAMP-04`).
   - `lockout.rs`: Escalating wrong-attempt lockout state machine (`FR-AUTH-04`).
@@ -12,7 +12,7 @@
 - `crates/applock-service`: SYSTEM service (ETW launch intercept, named-pipe IPC, auth, config).
 - `crates/applock-agent`: User-session agent (`SetWinEventHook` watcher, lock UI launcher).
 - `crates/applock-lockui`: Software-rendered Slint lock screen (`ui/lockui/lock.slint`, `hello.rs` Windows Hello challenge-response UI).
-- `crates/applock-manager`: Software-rendered Slint Manager UI (`ui/manager/manager.slint`).
+- `crates/applock-manager`: Software-rendered Slint Manager UI (`ui/manager/manager.slint`, `hello.rs` Windows Hello Security setup & settings shortcuts).
 - `crates/applock-i18n`: Localization loader (`locales/en.toml`, `locales/ur.toml`, RTL helpers).
 - `xtask` & `tests/perf/budgets.toml`: Build, budget verification, and packaging helpers.
 - `tests/applock-testapp`: Dev-only multi-mode test target (`dummy-target`), CI E2E runner (`applock-e2e`), and Hello diagnostics (`hello-diag`).
@@ -23,6 +23,7 @@
 - **Credential system:** `crates/applock-core/src/auth.rs` (Argon2id + `subtle` constant-time verify), `crates/applock-core/src/lockout.rs` (lockout), `crates/applock-core/src/config.rs` (DPAPI storage), verified solely in `crates/applock-service/src/main.rs`.
 
 ## Recent Work
+- Manager Windows Hello setup & per-item password-only policy (`v9` config): Security tab live hardware/key status, WinBio fingerprint count when available, password-gated Enable/Disable/Re-register & auto-prompt toggle, `ms-settings:` shortcuts + honest note, `require_password_only` policy on apps/folders/hidden enforced in service & LockUI.
 - Lock popup Windows Hello (`v8` config + `hello_auto_prompt`): async startup check, `hello.rs` `HelloAuthenticator` challenge-response flow, Win32 foreground/TOPMOST yield + `IInitializeWithWindow`, `420x372` `"Use Windows Hello"` button & 10 en/ur states, password/Esc coexistence, and LockUI `--bench-m0`.
 - Windows Hello real-PC verification (`PR #68`): `hello-diag --test-key` (`RequestCreateAsync`/`OpenAsync`/`RetrievePublicKey`/`RequestSignAsync`/`DeleteAsync`), CNG `STATUS_INVALID_PARAMETER` (`0xC000000D`) rejection hardening, mutated-nonce service test, and ADR-0002 hardware-verified status.
 - Windows Hello foundation (`v7` config + migration, ADR-0002): unified `authenticator.rs`, per-SID `HelloRegistration`, Windows CNG `BCryptVerifySignature`, single-use 60s challenge-response IPC (`HelloBegin`/`HelloComplete`/`HelloRegister`/`HelloRevoke`/`HelloStatus`), security tests, and dev `hello-diag`.
