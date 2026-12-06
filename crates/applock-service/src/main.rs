@@ -3744,22 +3744,42 @@ mod tests {
         assert_eq!(batch1.len(), 4);
         assert!(batch1.iter().all(|(allowed, _)| !allowed));
         assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 3);
-        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.remaining_secs(10_000)), 30);
+        assert_eq!(
+            state
+                .lock()
+                .map_or(0, |g| g.config.lockout.remaining_secs(10_000)),
+            30
+        );
 
         let batch2 = run_four_concurrent_wrong_guesses(&state, 10_035);
         assert!(batch2.iter().all(|(allowed, _)| !allowed));
         assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 4);
-        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.remaining_secs(10_035)), 60);
+        assert_eq!(
+            state
+                .lock()
+                .map_or(0, |g| g.config.lockout.remaining_secs(10_035)),
+            60
+        );
 
         let batch3 = run_four_concurrent_wrong_guesses(&state, 10_100);
         assert!(batch3.iter().all(|(allowed, _)| !allowed));
         assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 5);
-        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.remaining_secs(10_100)), 300);
+        assert_eq!(
+            state
+                .lock()
+                .map_or(0, |g| g.config.lockout.remaining_secs(10_100)),
+            300
+        );
 
         let batch4 = run_four_concurrent_wrong_guesses(&state, 10_500);
         assert!(batch4.iter().all(|(allowed, _)| !allowed));
         assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 6);
-        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.remaining_secs(10_500)), 1800);
+        assert_eq!(
+            state
+                .lock()
+                .map_or(0, |g| g.config.lockout.remaining_secs(10_500)),
+            1800
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
