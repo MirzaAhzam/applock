@@ -1,7 +1,7 @@
 # ADR 0002: Windows Hello Challenge-Response Foundation
 
 - **Date:** 2026-12-06
-- **Status:** Accepted (Foundation PR; real-PC diagnostic verification pending)
+- **Status:** Verified on owner Windows 10/11 hardware (2026-12-06 via `hello-diag.exe --test-key`)
 - **Refs:** FR-AUTH-HELLO, `AGENTS.md` sections 2 & 3
 
 ---
@@ -28,8 +28,16 @@ To ensure UI processes in the user session (`applock-lockui`, `applock-manager`)
 | Scoping | When packaged (MSIX / Sparse Package), keys are scoped to **(Windows user SID + App Package Family Name)**. Unpackaged callers without package identity lack per-app isolation at the WinRT layer. | Microsoft Docs: Windows Hello key credential isolation |
 | Unpackaged Win32 fallback (`UserConsentVerifier`) | **`IUserConsentVerifierInterop::RequestVerificationForWindowAsync(HWND, ...)`** (Windows 11 Build >= 22000) and `UserConsentVerifier.CheckAvailabilityAsync` work from **unpackaged Win32 `.exe` processes** without package identity. | Microsoft Learn: `userconsentverifierinterop.h` |
 
-### What Is Pending Empirical Verification on Owner Hardware
-Whether `KeyCredentialManager.IsSupportedAsync()` succeeds or returns `APPMODEL_ERROR_NO_PACKAGE` (`0x80073D54`) on the owner's unpackaged Windows 10/11 desktop installation will be confirmed using the dev-only `hello-diag` diagnostic binary (`tests/applock-testapp/src/bin/hello_diag.rs`).
+### Empirical Verification on Owner Hardware (`hello-diag.exe --test-key`)
+- **Environment:** Unpackaged Win32 `.exe` (`APPMODEL_ERROR_NO_PACKAGE` / `15700`), SID `S-1-5-21-...-1001`, WinBio `units=1, enrolled_fingers=2`, `UserConsentVerifier = Available`.
+- **Actual Key Lifecycle Result (2026-12-06):**
+  - `KeyCredentialManager.RequestCreateAsync`: **`Success` (`Some(0)`, `HRESULT=0x00000000`)**
+  - `KeyCredentialManager.OpenAsync`: **`Success` (`Some(0)`, `HRESULT=0x00000000`)**
+  - `KeyCredential.RetrievePublicKey(BCryptPublicKey)`: **`283` bytes, `2048`-bit RSA (`HRESULT=0x00000000`)**
+  - `KeyCredential.RequestSignAsync`: **`Success` (`Some(0)`), `256`-byte signature (`HRESULT=0x00000000`)**
+  - `AppLock` CNG `BCryptVerifySignature`: **verified PASS with `RSASSA-PKCS1-SHA256`**; modified nonce, wrong public key, and tampered signature all rejected (`Ok(false)`).
+  - `KeyCredentialManager.DeleteAsync`: cleaned up (`HRESULT=0x00000000`).
+- **Implication for Part 2+:** `KeyCredentialManager` RSA-2048 (`RSASSA-PKCS1-SHA256`) works on the owner's unpackaged desktop PC without requiring a Sparse Package right away. Note that Microsoft documentation states unpackaged callers still lack per-PFN app isolation at the WinRT layer (a rogue process under the same SID could open an unpackaged key by name, though TPM/Windows Hello still requires live user consent for signing); and other Windows builds/policies could return `0x80073D54`, so `UserConsentVerifier` (gated strictly by trusted-client pipe verification) remains documented as fallback if needed.
 
 ---
 
