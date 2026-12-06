@@ -12,14 +12,21 @@ use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HMODULE};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+};
 
+use crate::crypto::{verify_cng_rsa_sha256_signature, HelloSigAlg, TestRsaKeyPair};
 use crate::to_wide_null;
 
 const S_OK: i32 = 0;
+const RO_INIT_SINGLETHREADED: u32 = 0;
 const RO_INIT_MULTITHREADED: u32 = 1;
 const RPC_E_CHANGED_MODE: i32 = -2_147_417_850; // 0x80010106
 const ASYNC_STATUS_STARTED: i32 = 0;
 const ASYNC_STATUS_COMPLETED: i32 = 1;
+const KEY_CREDENTIAL_REPLACE_EXISTING: u32 = 0;
+const BLOB_TYPE_BCRYPT_PUBLIC_KEY: u32 = 2;
 const WINBIO_TYPE_FINGERPRINT: u32 = 0x0000_0008;
 const WINBIO_POOL_SYSTEM: u32 = 1;
 const WINBIO_FLAG_DEFAULT: u32 = 0x0000_0000;
@@ -30,6 +37,20 @@ const IID_IKEY_CREDENTIAL_MANAGER_STATICS: GUID = GUID {
     data2: 0x0EF1,
     data3: 0x4CE0,
     data4: [0x82, 0x90, 0x41, 0x06, 0xDA, 0x6A, 0x63, 0xB5],
+};
+
+const IID_ICRYPTOGRAPHIC_BUFFER_STATICS: GUID = GUID {
+    data1: 0x320B_7E22,
+    data2: 0x3CB0,
+    data3: 0x4CDF,
+    data4: [0x86, 0x63, 0x1D, 0x28, 0x91, 0x00, 0x65, 0xEB],
+};
+
+const IID_IBUFFER_BYTE_ACCESS: GUID = GUID {
+    data1: 0x905A_0FEF,
+    data2: 0xBC53,
+    data3: 0x11DF,
+    data4: [0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA],
 };
 
 const IID_IUSER_CONSENT_VERIFIER_STATICS: GUID = GUID {
@@ -69,6 +90,61 @@ pub struct HelloDiagReport {
     pub winbio_fingerprint_units: u32,
     /// Number of enrolled finger sub-factors for the current user across detected units.
     pub winbio_enrolled_fingers: u32,
+}
+
+/// Dev-only report for testing real `KeyCredentialManager` key creation, open, sign, CNG verify, and delete.
+#[derive(Debug, Clone, Default)]
+pub struct HelloKeyTestReport {
+    /// `HRESULT` from `KeyCredentialManager.RequestCreateAsync`.
+    pub create_hr: i32,
+    /// `KeyCredentialStatus` returned by `RequestCreateAsync` (`0 = Success`).
+    pub create_status: Option<u32>,
+    /// Human-readable label for `create_status`.
+    pub create_status_label: &'static str,
+    /// `HRESULT` from `KeyCredentialManager.OpenAsync`.
+    pub open_hr: i32,
+    /// `KeyCredentialStatus` returned by `OpenAsync`.
+    pub open_status: Option<u32>,
+    /// `HRESULT` from `KeyCredential.RetrievePublicKey(BCryptPublicKey)`.
+    pub export_hr: i32,
+    /// Byte length of exported `BCRYPT_RSAPUBLIC_BLOB` (`RSA1`).
+    pub public_blob_len: usize,
+    /// Verified RSA bit length parsed from `BCRYPT_RSAPUBLIC_BLOB`, if valid.
+    pub public_key_bits: u32,
+    /// `HRESULT` from `KeyCredential.RequestSignAsync`.
+    pub sign_hr: i32,
+    /// `KeyCredentialStatus` returned by `RequestSignAsync`.
+    pub sign_status: Option<u32>,
+    /// Human-readable label for `sign_status`.
+    pub sign_status_label: &'static str,
+    /// Signature byte length produced by Windows Hello.
+    pub signature_len: usize,
+    /// Matching CNG signature algorithm name (`"RSASSA-PKCS1-SHA256"` or `"RSASSA-PSS-SHA256"`).
+    pub cng_matched_alg: Option<&'static str>,
+    /// Whether mutating 1 byte of the nonce was rejected (`Ok(false)`) by CNG verifier.
+    pub cng_rejected_modified_nonce: bool,
+    /// Whether substituting an unrelated RSA-2048 public key was rejected (`Ok(false)`).
+    pub cng_rejected_wrong_key: bool,
+    /// Whether mutating 1 byte of the real signature was rejected (`Ok(false)`).
+    pub cng_rejected_tampered_sig: bool,
+    /// `HRESULT` from cleanup `KeyCredentialManager.DeleteAsync`.
+    pub delete_hr: i32,
+    /// Short failure context step when `full_flow_passed()` is false.
+    pub failure_step: &'static str,
+}
+
+impl HelloKeyTestReport {
+    /// Returns `true` when key create, open, export, sign, CNG verify, and all negative checks passed.
+    #[must_use]
+    pub const fn full_flow_passed(&self) -> bool {
+        self.cng_matched_alg.is_some()
+            && self.cng_rejected_modified_nonce
+            && self.cng_rejected_wrong_key
+            && self.cng_rejected_tampered_sig
+            && matches!(self.create_status, Some(0))
+            && matches!(self.open_status, Some(0))
+            && matches!(self.sign_status, Some(0))
+    }
 }
 
 #[repr(C)]
@@ -187,6 +263,14 @@ struct ComRuntimeGuard {
 
 impl ComRuntimeGuard {
     fn init() -> Self {
+        Self::init_with_mode(RO_INIT_MULTITHREADED)
+    }
+
+    fn init_sta() -> Self {
+        Self::init_with_mode(RO_INIT_SINGLETHREADED)
+    }
+
+    fn init_with_mode(mode: u32) -> Self {
         type RoInitFn = unsafe extern "system" fn(u32) -> i32;
         let name = to_wide_null("combase.dll");
         // SAFETY: Dynamically loads `combase.dll` and calls `RoInitialize`.
@@ -207,7 +291,7 @@ impl ComRuntimeGuard {
                 };
             };
             let ro_init = std::mem::transmute::<FarProc, RoInitFn>(addr);
-            let hr = ro_init(RO_INIT_MULTITHREADED);
+            let hr = ro_init(mode);
             Self {
                 combase,
                 init_hr: hr,
@@ -309,6 +393,10 @@ unsafe fn com_query_interface(obj: *mut c_void, iid: &GUID) -> Result<*mut c_voi
 }
 
 unsafe fn wait_async_op_completed(op: *mut c_void) -> i32 {
+    wait_async_op_with_limit(op, 200, false)
+}
+
+unsafe fn wait_async_op_with_limit(op: *mut c_void, max_iters: usize, pump_sta: bool) -> i32 {
     type GetStatusFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
     type GetErrFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
     let Ok(async_info) = com_query_interface(op, &IID_IASYNC_INFO) else {
@@ -318,7 +406,7 @@ unsafe fn wait_async_op_completed(op: *mut c_void) -> i32 {
     let get_status = std::mem::transmute::<usize, GetStatusFn>(*vtbl.add(7));
     let get_err = std::mem::transmute::<usize, GetErrFn>(*vtbl.add(8));
     let mut status = ASYNC_STATUS_STARTED;
-    for _ in 0..200 {
+    for _ in 0..max_iters {
         if get_status(async_info, &raw mut status) < 0 {
             com_release(async_info);
             return -1;
@@ -326,10 +414,19 @@ unsafe fn wait_async_op_completed(op: *mut c_void) -> i32 {
         if status != ASYNC_STATUS_STARTED {
             break;
         }
+        if pump_sta {
+            let mut msg: MSG = zeroed();
+            while PeekMessageW(&raw mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                let _ = TranslateMessage(&raw const msg);
+                let _ = DispatchMessageW(&raw const msg);
+            }
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let final_hr = if status == ASYNC_STATUS_COMPLETED {
         S_OK
+    } else if status == ASYNC_STATUS_STARTED {
+        -2_147_023_436 // ERROR_TIMEOUT HRESULT 0x800705B4
     } else {
         let mut code = -1_i32;
         let _ = get_err(async_info, &raw mut code);
@@ -559,6 +656,472 @@ fn probe_winbio_fingerprints() -> (i32, u32, u32) {
     }
 }
 
+const TEST_HELLO_KEY_NAME: &str = "AppLock.DiagTest.TempKey.V1";
+
+const fn key_credential_status_label(status: Option<u32>) -> &'static str {
+    match status {
+        Some(0) => "Success",
+        Some(1) => "UnknownError",
+        Some(2) => "NotFound",
+        Some(3) => "UserCanceled",
+        Some(4) => "UserPrefersPassword",
+        Some(5) => "CredentialAlreadyExists",
+        Some(6) => "SecurityDeviceLocked",
+        Some(_) => "Other",
+        None => "Unavailable",
+    }
+}
+
+struct OwnedHString(*mut c_void);
+
+impl OwnedHString {
+    fn new(text: &str) -> Result<Self, i32> {
+        type CreateFn = unsafe extern "system" fn(*const u16, u32, *mut *mut c_void) -> i32;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let len = u32::try_from(wide.len().saturating_sub(1)).unwrap_or(0);
+        let name_w = to_wide_null("combase.dll");
+        // SAFETY: Allocates an owned `HSTRING` via `combase.dll::WindowsCreateString`.
+        unsafe {
+            let hmod = LoadLibraryW(name_w.as_ptr());
+            if hmod.is_null() {
+                return Err(-1);
+            }
+            let Some(addr) = GetProcAddress(hmod, c"WindowsCreateString".as_ptr().cast()) else {
+                let _ = FreeLibrary(hmod);
+                return Err(-1);
+            };
+            let create = std::mem::transmute::<FarProc, CreateFn>(addr);
+            let mut hstr: *mut c_void = ptr::null_mut();
+            let hr = create(wide.as_ptr(), len, &raw mut hstr);
+            let _ = FreeLibrary(hmod);
+            if hr < 0 || hstr.is_null() {
+                return Err(if hr < 0 { hr } else { -1 });
+            }
+            Ok(Self(hstr))
+        }
+    }
+}
+
+impl Drop for OwnedHString {
+    fn drop(&mut self) {
+        type DeleteFn = unsafe extern "system" fn(*mut c_void) -> i32;
+        let name_w = to_wide_null("combase.dll");
+        // SAFETY: Frees an `HSTRING` allocated by `WindowsCreateString`.
+        unsafe {
+            let hmod = LoadLibraryW(name_w.as_ptr());
+            if !hmod.is_null() {
+                if let Some(addr) = GetProcAddress(hmod, c"WindowsDeleteString".as_ptr().cast()) {
+                    let del = std::mem::transmute::<FarProc, DeleteFn>(addr);
+                    let _ = del(self.0);
+                }
+                let _ = FreeLibrary(hmod);
+            }
+        }
+    }
+}
+
+unsafe fn bytes_to_ibuffer(data: &[u8]) -> Result<*mut c_void, i32> {
+    type CreateFromArrFn =
+        unsafe extern "system" fn(*mut c_void, u32, *const u8, *mut *mut c_void) -> i32;
+    let factory = activate_winrt_factory(
+        "Windows.Security.Cryptography.CryptographicBuffer",
+        &IID_ICRYPTOGRAPHIC_BUFFER_STATICS,
+    )?;
+    let vtbl = *(factory.cast::<*const usize>());
+    let create_fn = std::mem::transmute::<usize, CreateFromArrFn>(*vtbl.add(9));
+    let mut ibuf: *mut c_void = ptr::null_mut();
+    let len = u32::try_from(data.len()).unwrap_or(0);
+    let hr = create_fn(factory, len, data.as_ptr(), &raw mut ibuf);
+    com_release(factory);
+    if hr < 0 || ibuf.is_null() {
+        return Err(if hr < 0 { hr } else { -1 });
+    }
+    Ok(ibuf)
+}
+
+unsafe fn ibuffer_to_vec(ibuf: *mut c_void) -> Result<Vec<u8>, i32> {
+    type GetLenFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type BufferFn = unsafe extern "system" fn(*mut c_void, *mut *mut u8) -> i32;
+    if ibuf.is_null() {
+        return Err(-1);
+    }
+    let vtbl = *(ibuf.cast::<*const usize>());
+    let get_len = std::mem::transmute::<usize, GetLenFn>(*vtbl.add(7));
+    let mut len: u32 = 0;
+    let hr_len = get_len(ibuf, &raw mut len);
+    if hr_len < 0 {
+        return Err(hr_len);
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if len > 65_536 {
+        return Err(-2_147_024_809); // E_INVALIDARG
+    }
+    let byte_access = com_query_interface(ibuf, &IID_IBUFFER_BYTE_ACCESS)?;
+    let ba_vtbl = *(byte_access.cast::<*const usize>());
+    let get_ptr = std::mem::transmute::<usize, BufferFn>(*ba_vtbl.add(3));
+    let mut raw_ptr: *mut u8 = ptr::null_mut();
+    let hr_buf = get_ptr(byte_access, &raw mut raw_ptr);
+    if hr_buf < 0 || raw_ptr.is_null() {
+        com_release(byte_access);
+        return Err(if hr_buf < 0 { hr_buf } else { -1 });
+    }
+    let slice = std::slice::from_raw_parts(raw_ptr, usize::try_from(len).unwrap_or(0));
+    let out = slice.to_vec();
+    com_release(byte_access);
+    Ok(out)
+}
+
+unsafe fn extract_key_credential_retrieval(op: *mut c_void) -> (i32, Option<u32>, *mut c_void) {
+    type GetResultsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    type GetCredFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    type GetStatusFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+
+    let hr_wait = wait_async_op_with_limit(op, 6_000, true);
+    if hr_wait < 0 {
+        com_release(op);
+        return (hr_wait, None, ptr::null_mut());
+    }
+    let op_vtbl = *(op.cast::<*const usize>());
+    let get_results = std::mem::transmute::<usize, GetResultsFn>(*op_vtbl.add(8));
+    let mut res_obj: *mut c_void = ptr::null_mut();
+    let hr_res = get_results(op, &raw mut res_obj);
+    com_release(op);
+    if hr_res < 0 || res_obj.is_null() {
+        return (if hr_res < 0 { hr_res } else { -1 }, None, ptr::null_mut());
+    }
+    let res_vtbl = *(res_obj.cast::<*const usize>());
+    let get_cred = std::mem::transmute::<usize, GetCredFn>(*res_vtbl.add(6));
+    let get_status = std::mem::transmute::<usize, GetStatusFn>(*res_vtbl.add(7));
+    let mut status: u32 = u32::MAX;
+    let hr_st = get_status(res_obj, &raw mut status);
+    let mut cred: *mut c_void = ptr::null_mut();
+    if hr_st >= 0 && status == 0 {
+        let _ = get_cred(res_obj, &raw mut cred);
+    }
+    com_release(res_obj);
+    if hr_st < 0 {
+        (hr_st, None, ptr::null_mut())
+    } else {
+        (S_OK, Some(status), cred)
+    }
+}
+
+unsafe fn key_credential_request_create(key_name: &str) -> (i32, Option<u32>, *mut c_void) {
+    type ReqCreateFn =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void) -> i32;
+    let Ok(name_hstr) = OwnedHString::new(key_name) else {
+        return (-1, None, ptr::null_mut());
+    };
+    let factory = match activate_winrt_factory(
+        "Windows.Security.Credentials.KeyCredentialManager",
+        &IID_IKEY_CREDENTIAL_MANAGER_STATICS,
+    ) {
+        Ok(f) => f,
+        Err(hr) => return (hr, None, ptr::null_mut()),
+    };
+    let vtbl = *(factory.cast::<*const usize>());
+    let req_create = std::mem::transmute::<usize, ReqCreateFn>(*vtbl.add(8));
+    let mut op: *mut c_void = ptr::null_mut();
+    let hr_call = req_create(
+        factory,
+        name_hstr.0,
+        KEY_CREDENTIAL_REPLACE_EXISTING,
+        &raw mut op,
+    );
+    com_release(factory);
+    if hr_call < 0 || op.is_null() {
+        return (hr_call, None, ptr::null_mut());
+    }
+    extract_key_credential_retrieval(op)
+}
+
+unsafe fn key_credential_open(key_name: &str) -> (i32, Option<u32>, *mut c_void) {
+    type OpenFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+    let Ok(name_hstr) = OwnedHString::new(key_name) else {
+        return (-1, None, ptr::null_mut());
+    };
+    let factory = match activate_winrt_factory(
+        "Windows.Security.Credentials.KeyCredentialManager",
+        &IID_IKEY_CREDENTIAL_MANAGER_STATICS,
+    ) {
+        Ok(f) => f,
+        Err(hr) => return (hr, None, ptr::null_mut()),
+    };
+    let vtbl = *(factory.cast::<*const usize>());
+    let open_fn = std::mem::transmute::<usize, OpenFn>(*vtbl.add(9));
+    let mut op: *mut c_void = ptr::null_mut();
+    let hr_call = open_fn(factory, name_hstr.0, &raw mut op);
+    com_release(factory);
+    if hr_call < 0 || op.is_null() {
+        return (hr_call, None, ptr::null_mut());
+    }
+    extract_key_credential_retrieval(op)
+}
+
+unsafe fn key_credential_delete(key_name: &str) -> i32 {
+    type DeleteFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+    type GetResultsVoidFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    let Ok(name_hstr) = OwnedHString::new(key_name) else {
+        return -1;
+    };
+    let factory = match activate_winrt_factory(
+        "Windows.Security.Credentials.KeyCredentialManager",
+        &IID_IKEY_CREDENTIAL_MANAGER_STATICS,
+    ) {
+        Ok(f) => f,
+        Err(hr) => return hr,
+    };
+    let vtbl = *(factory.cast::<*const usize>());
+    let del_fn = std::mem::transmute::<usize, DeleteFn>(*vtbl.add(10));
+    let mut action: *mut c_void = ptr::null_mut();
+    let hr_call = del_fn(factory, name_hstr.0, &raw mut action);
+    com_release(factory);
+    if hr_call < 0 || action.is_null() {
+        return hr_call;
+    }
+    let hr_wait = wait_async_op_with_limit(action, 1_000, true);
+    if hr_wait < 0 {
+        com_release(action);
+        return hr_wait;
+    }
+    let act_vtbl = *(action.cast::<*const usize>());
+    let get_res = std::mem::transmute::<usize, GetResultsVoidFn>(*act_vtbl.add(8));
+    let hr_res = get_res(action);
+    com_release(action);
+    hr_res
+}
+
+unsafe fn key_credential_export_and_sign(
+    cred: *mut c_void,
+    challenge: &[u8],
+) -> (i32, Option<Vec<u8>>, i32, Option<u32>, Option<Vec<u8>>) {
+    type RetrieveBlobFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    type SignAsyncFn =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+    type GetResultsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    type GetBufFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    type GetStatusFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+
+    let vtbl = *(cred.cast::<*const usize>());
+    let retrieve_pub = std::mem::transmute::<usize, RetrieveBlobFn>(*vtbl.add(8));
+    let mut pub_ibuf: *mut c_void = ptr::null_mut();
+    let hr_pub = retrieve_pub(cred, BLOB_TYPE_BCRYPT_PUBLIC_KEY, &raw mut pub_ibuf);
+    let pub_vec = if hr_pub >= 0 && !pub_ibuf.is_null() {
+        let v = ibuffer_to_vec(pub_ibuf).ok();
+        com_release(pub_ibuf);
+        v
+    } else {
+        None
+    };
+
+    let Ok(in_ibuf) = bytes_to_ibuffer(challenge) else {
+        return (hr_pub, pub_vec, -1, None, None);
+    };
+    let req_sign = std::mem::transmute::<usize, SignAsyncFn>(*vtbl.add(9));
+    let mut op: *mut c_void = ptr::null_mut();
+    let hr_call = req_sign(cred, in_ibuf, &raw mut op);
+    com_release(in_ibuf);
+    if hr_call < 0 || op.is_null() {
+        return (hr_pub, pub_vec, hr_call, None, None);
+    }
+    let hr_wait = wait_async_op_with_limit(op, 6_000, true);
+    if hr_wait < 0 {
+        com_release(op);
+        return (hr_pub, pub_vec, hr_wait, None, None);
+    }
+    let op_vtbl = *(op.cast::<*const usize>());
+    let get_results = std::mem::transmute::<usize, GetResultsFn>(*op_vtbl.add(8));
+    let mut op_res: *mut c_void = ptr::null_mut();
+    let hr_res = get_results(op, &raw mut op_res);
+    com_release(op);
+    if hr_res < 0 || op_res.is_null() {
+        return (
+            hr_pub,
+            pub_vec,
+            if hr_res < 0 { hr_res } else { -1 },
+            None,
+            None,
+        );
+    }
+    let res_vtbl = *(op_res.cast::<*const usize>());
+    let get_buf = std::mem::transmute::<usize, GetBufFn>(*res_vtbl.add(6));
+    let get_status = std::mem::transmute::<usize, GetStatusFn>(*res_vtbl.add(7));
+    let mut status: u32 = u32::MAX;
+    let hr_st = get_status(op_res, &raw mut status);
+    let sig_vec = if hr_st >= 0 && status == 0 {
+        let mut sig_ibuf: *mut c_void = ptr::null_mut();
+        let hr_sb = get_buf(op_res, &raw mut sig_ibuf);
+        if hr_sb >= 0 && !sig_ibuf.is_null() {
+            let v = ibuffer_to_vec(sig_ibuf).ok();
+            com_release(sig_ibuf);
+            v
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    com_release(op_res);
+    (
+        hr_pub,
+        pub_vec,
+        if hr_st < 0 { hr_st } else { S_OK },
+        if hr_st >= 0 { Some(status) } else { None },
+        sig_vec,
+    )
+}
+
+/// Runs a safe, dev-only real Windows Hello key creation, `OpenAsync`, `RequestSignAsync`,
+/// existing CNG verification (positive + negative cases), and `DeleteAsync` cleanup on a fresh STA thread.
+///
+/// Writes nothing to `AppLock` production configuration or keys.
+#[must_use]
+pub fn run_dev_key_lifecycle_probe() -> HelloKeyTestReport {
+    std::thread::spawn(run_dev_key_lifecycle_probe_on_sta)
+        .join()
+        .unwrap_or_else(|_| HelloKeyTestReport {
+            failure_step: "thread_panic",
+            ..Default::default()
+        })
+}
+
+fn run_dev_key_lifecycle_probe_on_sta() -> HelloKeyTestReport {
+    let mut rep = HelloKeyTestReport {
+        create_status_label: "Unavailable",
+        sign_status_label: "Unavailable",
+        failure_step: "com_init",
+        ..Default::default()
+    };
+    let com = ComRuntimeGuard::init_sta();
+    if !com.is_ready() {
+        rep.create_hr = com.init_hr;
+        return rep;
+    }
+
+    let mut challenge = [0_u8; 32];
+    if crate::crypto::fill_random(&mut challenge).is_err() {
+        rep.failure_step = "rng";
+        return rep;
+    }
+
+    // SAFETY: Running COM/WinRT lifetime sequence on a dedicated STA thread owned by this helper.
+    unsafe {
+        let (c_hr, c_st, c_cred) = key_credential_request_create(TEST_HELLO_KEY_NAME);
+        rep.create_hr = c_hr;
+        rep.create_status = c_st;
+        rep.create_status_label = key_credential_status_label(c_st);
+        if !c_cred.is_null() {
+            com_release(c_cred);
+        }
+        if c_hr < 0 || c_st != Some(0) {
+            rep.delete_hr = key_credential_delete(TEST_HELLO_KEY_NAME);
+            rep.failure_step = "RequestCreateAsync";
+            return rep;
+        }
+
+        let (o_hr, o_st, o_cred) = key_credential_open(TEST_HELLO_KEY_NAME);
+        rep.open_hr = o_hr;
+        rep.open_status = o_st;
+        if o_hr < 0 || o_st != Some(0) || o_cred.is_null() {
+            if !o_cred.is_null() {
+                com_release(o_cred);
+            }
+            rep.delete_hr = key_credential_delete(TEST_HELLO_KEY_NAME);
+            rep.failure_step = "OpenAsync";
+            return rep;
+        }
+
+        let (p_hr, pub_opt, s_hr, s_st, sig_opt) =
+            key_credential_export_and_sign(o_cred, &challenge);
+        com_release(o_cred);
+        rep.export_hr = p_hr;
+        rep.sign_hr = s_hr;
+        rep.sign_status = s_st;
+        rep.sign_status_label = key_credential_status_label(s_st);
+        rep.delete_hr = key_credential_delete(TEST_HELLO_KEY_NAME);
+
+        verify_probe_outputs(&mut rep, pub_opt.as_deref(), &challenge, sig_opt.as_deref());
+    }
+    rep
+}
+
+fn verify_probe_outputs(
+    rep: &mut HelloKeyTestReport,
+    pub_opt: Option<&[u8]>,
+    challenge: &[u8; 32],
+    sig_opt: Option<&[u8]>,
+) {
+    let Some(pub_blob) = pub_opt else {
+        rep.failure_step = "RetrievePublicKey";
+        return;
+    };
+    rep.public_blob_len = pub_blob.len();
+    if pub_blob.len() >= 8 {
+        rep.public_key_bits =
+            u32::from_le_bytes([pub_blob[4], pub_blob[5], pub_blob[6], pub_blob[7]]);
+    }
+    let Some(sig) = sig_opt else {
+        rep.failure_step = "RequestSignAsync";
+        return;
+    };
+    rep.signature_len = sig.len();
+
+    let pkcs1_ok = verify_cng_rsa_sha256_signature(
+        pub_blob,
+        challenge,
+        sig,
+        HelloSigAlg::RsaPkcs1Sha256,
+    )
+    .unwrap_or(false);
+    let pss_ok =
+        verify_cng_rsa_sha256_signature(pub_blob, challenge, sig, HelloSigAlg::RsaPssSha256)
+            .unwrap_or(false);
+
+    let (alg, alg_label) = if pkcs1_ok {
+        (HelloSigAlg::RsaPkcs1Sha256, "RSASSA-PKCS1-SHA256")
+    } else if pss_ok {
+        (HelloSigAlg::RsaPssSha256, "RSASSA-PSS-SHA256")
+    } else {
+        rep.failure_step = "CNGVerify";
+        return;
+    };
+    rep.cng_matched_alg = Some(alg_label);
+
+    let mut bad_nonce = *challenge;
+    bad_nonce[0] ^= 0xFF;
+    rep.cng_rejected_modified_nonce = matches!(
+        verify_cng_rsa_sha256_signature(pub_blob, &bad_nonce, sig, alg),
+        Ok(false)
+    );
+
+    rep.cng_rejected_wrong_key = TestRsaKeyPair::generate_rsa2048().is_ok_and(|other| {
+        matches!(
+            verify_cng_rsa_sha256_signature(&other.public_blob, challenge, sig, alg),
+            Ok(false)
+        )
+    });
+
+    let mut bad_sig = sig.to_vec();
+    if let Some(first) = bad_sig.first_mut() {
+        *first ^= 0xFF;
+    }
+    rep.cng_rejected_tampered_sig = matches!(
+        verify_cng_rsa_sha256_signature(pub_blob, challenge, &bad_sig, alg),
+        Ok(false)
+    );
+
+    if rep.cng_rejected_modified_nonce
+        && rep.cng_rejected_wrong_key
+        && rep.cng_rejected_tampered_sig
+    {
+        rep.failure_step = "none";
+    } else {
+        rep.failure_step = "CNGNegativeCheck";
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +1130,13 @@ mod tests {
     fn probe_hello_environment_returns_without_crashing() {
         let rep = probe_hello_environment();
         assert!(!rep.consent_verifier_label.is_empty());
+    }
+
+    #[test]
+    fn key_credential_status_labels_cover_known_variants() {
+        assert_eq!(key_credential_status_label(Some(0)), "Success");
+        assert_eq!(key_credential_status_label(Some(2)), "NotFound");
+        assert_eq!(key_credential_status_label(Some(3)), "UserCanceled");
+        assert_eq!(key_credential_status_label(None), "Unavailable");
     }
 }

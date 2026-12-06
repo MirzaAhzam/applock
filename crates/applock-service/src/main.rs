@@ -4612,4 +4612,72 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn hello_rejects_modified_pending_nonce_and_tampered_sig(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use applock_sys::crypto::{HelloSigAlg, TestRsaKeyPair};
+
+        let Some((state, dir)) = test_service_state(b"4321") else {
+            return Ok(());
+        };
+        let kp = TestRsaKeyPair::generate_rsa2048()?;
+        let sid = "S-1-5-21-888-999-111-1001";
+        let nonce = [33_u8; 16];
+        assert!(matches!(
+            handle_hello_register_at(&state, nonce, b"4321", 1, kp.public_blob.clone(), sid, 100),
+            Response::CredentialResult { allowed: true, .. }
+        ));
+
+        let Response::HelloChallenge { challenge: c1, .. } =
+            handle_hello_begin_at(&state, nonce, 0, sid, 101)
+        else {
+            return Err("expected challenge".into());
+        };
+        let sig1 = kp.sign(&c1, HelloSigAlg::RsaPkcs1Sha256)?;
+        let mut modified = c1;
+        modified[0] ^= 0xFF;
+        assert!(matches!(
+            handle_hello_complete_at(
+                &state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid,
+                    target_pid: 0,
+                    challenge: modified,
+                    algorithm: 1,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &sig1,
+                    now: 102,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+
+        let Response::HelloChallenge { challenge: c2, .. } =
+            handle_hello_begin_at(&state, nonce, 0, sid, 103)
+        else {
+            return Err("expected challenge".into());
+        };
+        let mut sig2 = kp.sign(&c2, HelloSigAlg::RsaPkcs1Sha256)?;
+        sig2[0] ^= 0xFF;
+        assert!(matches!(
+            handle_hello_complete_at(
+                &state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid,
+                    target_pid: 0,
+                    challenge: c2,
+                    algorithm: 1,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &sig2,
+                    now: 104,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
