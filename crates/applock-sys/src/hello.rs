@@ -1,4 +1,4 @@
-//! WinRT / WinBio runtime capability probing helpers for Windows Hello diagnostics.
+//! `WinRT` / `WinBio` runtime capability probing helpers for Windows Hello diagnostics.
 //!
 //! Uses `LoadLibraryW` / `GetProcAddress` on `kernel32.dll`, `combase.dll`, and `winbio.dll`
 //! so machines missing optional biometric drivers still report structured diagnostic status.
@@ -55,7 +55,7 @@ pub struct HelloDiagReport {
     pub package_full_name: Option<String>,
     /// `HRESULT` from querying `KeyCredentialManager.IsSupportedAsync`.
     pub key_credential_hr: i32,
-    /// Value returned by `KeyCredentialManager.IsSupportedAsync` (`None` on WinRT failure).
+    /// Value returned by `KeyCredentialManager.IsSupportedAsync` (`None` on `WinRT` failure).
     pub key_credential_supported: Option<bool>,
     /// `HRESULT` from querying `UserConsentVerifier.CheckAvailabilityAsync`.
     pub consent_verifier_hr: i32,
@@ -63,7 +63,7 @@ pub struct HelloDiagReport {
     pub consent_verifier_availability: Option<u32>,
     /// Human-readable label for `consent_verifier_availability`.
     pub consent_verifier_label: &'static str,
-    /// `HRESULT` from opening a WinBio fingerprint session (`WinBioOpenSession`).
+    /// `HRESULT` from opening a `WinBio` fingerprint session (`WinBioOpenSession`).
     pub winbio_hr: i32,
     /// Number of physical fingerprint units detected (`0` if none or unavailable).
     pub winbio_fingerprint_units: u32,
@@ -102,7 +102,7 @@ struct WinBioUnitSchema {
 type FarProc = unsafe extern "system" fn() -> isize;
 
 /// Probes current Windows Hello capabilities (package identity, `KeyCredentialManager`,
-/// `UserConsentVerifier`, and WBF WinBio fingerprint units/enrollments).
+/// `UserConsentVerifier`, and WBF `WinBio` fingerprint units/enrollments).
 #[must_use]
 pub fn probe_hello_environment() -> HelloDiagReport {
     let (pkg_code, pkg_name) = query_package_identity();

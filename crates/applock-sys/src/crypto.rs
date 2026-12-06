@@ -1,4 +1,4 @@
-﻿//! OS CSPRNG (`BCryptGenRandom`) and Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`).
+//! OS CSPRNG (`BCryptGenRandom`) and Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`).
 
 use std::mem::size_of;
 use std::ptr;

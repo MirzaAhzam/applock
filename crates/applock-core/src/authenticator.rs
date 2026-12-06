@@ -130,7 +130,7 @@ pub enum AuthTarget {
         /// Target path label for activity logging.
         path: String,
     },
-    /// Opening AppLock Manager or changing credentials.
+    /// Opening `AppLock` Manager or changing credentials.
     Manager,
 }
 

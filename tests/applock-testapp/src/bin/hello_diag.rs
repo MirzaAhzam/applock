@@ -1,7 +1,7 @@
 //! Dev-only Windows Hello diagnostic tool (`hello-diag.exe`).
 //!
 //! Excluded from release installers/zips and binary budgets; probes Windows Hello capabilities
-//! (`KeyCredentialManager`, `UserConsentVerifier`, WinBio fingerprint enrollments, and CNG verify)
+//! (`KeyCredentialManager`, `UserConsentVerifier`, `WinBio` fingerprint enrollments, and CNG verify)
 //! on the owner's Windows 10/11 PC.
 
 use applock_sys::crypto::{verify_cng_rsa_sha256_signature, HelloSigAlg, TestRsaKeyPair};

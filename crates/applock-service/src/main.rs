@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use applock_core::activity::{ActivityEntry, ActivityLog};
-use applock_core::auth::hash_secret;
+use applock_core::auth::{hash_secret, verify_secret};
 use applock_core::authenticator::{
     apply_auth_outcome, verify_hello_against_config, verify_secret_against_hashes, AuthMethod,
     AuthTarget, HelloAlgorithm, HelloKeyStatus, HelloRegistration, VerifyReject,
@@ -38,8 +38,7 @@ use applock_sys::scm::{
     register_power_or_session_lock_handler, run_as_windows_service, ScmOutcome,
 };
 use applock_sys::security::{
-    clear_install_marker, current_user_sid, has_install_marker, set_install_marker,
-    verify_and_repair_dir_acl,
+    clear_install_marker, has_install_marker, set_install_marker, verify_and_repair_dir_acl,
 };
 use applock_sys::timer::{wait_event_or_timer, SyncEvent, WaitOutcome, WaitableTimer};
 #[cfg(test)]
@@ -1668,7 +1667,7 @@ fn handle_setup_initial_credential(state: &Arc<Mutex<ServiceState>>, secret: &[u
 
 #[cfg(test)]
 fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response {
-    let sid = current_user_sid().unwrap_or_default();
+    let sid = applock_sys::security::current_user_sid().unwrap_or_default();
     handle_ipc_frame_with_sid(state, &sid, frame)
 }
 
@@ -2009,12 +2008,13 @@ fn handle_hello_complete_at(
     };
     // Always consume challenge immediately so any replay attempt fails closed.
     let pending = guard.hello_challenges.remove(&attempt.challenge);
-    let outcome: Result<AuthMethod, VerifyReject> =
-        if attempt.outcome_tag == HELLO_OUTCOME_CANCELLED_OR_ERROR {
-            Err(VerifyReject::CancelledOrDeviceError)
-        } else {
+    let outcome: Result<AuthMethod, VerifyReject> = match attempt.outcome_tag {
+        HELLO_OUTCOME_CANCELLED_OR_ERROR => Err(VerifyReject::CancelledOrDeviceError),
+        HELLO_OUTCOME_SIGNED => {
             verify_pending_hello_challenge(&guard.config, pending.as_ref(), &attempt)
-        };
+        }
+        _ => Err(VerifyReject::WrongCredential),
+    };
 
     let ServiceState {
         config,
