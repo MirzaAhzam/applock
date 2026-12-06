@@ -242,6 +242,32 @@ pub fn verify_hello_against_config(
     }
 }
 
+/// Returns `true` when `app_id` requires master password/PIN (Windows Hello skipped).
+#[must_use]
+pub fn is_hello_blocked_for_app(config: &AppConfig, app_id: &str) -> bool {
+    let target = app_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    config
+        .locked_apps
+        .iter()
+        .any(|a| a.require_password_only && a.app_id.eq_ignore_ascii_case(target))
+}
+
+/// Returns `true` when canonical/normalized `path` requires master password/PIN (Windows Hello skipped).
+#[must_use]
+pub fn is_hello_blocked_for_path(config: &AppConfig, path: &str) -> bool {
+    let target = path.trim();
+    if target.is_empty() {
+        return false;
+    }
+    config
+        .locked_paths
+        .iter()
+        .any(|p| p.unlock_policy.is_password_only() && p.path.eq_ignore_ascii_case(target))
+}
+
 /// Evaluates an authentication result through the single lockout, grace, and target-policy pipeline.
 pub fn apply_auth_outcome(
     config: &mut AppConfig,
@@ -313,7 +339,15 @@ mod tests {
         let mut rules = RuleEngine::from_apps(&[LockedApp {
             app_id: "notepad.exe".to_string(),
             mode: LockMode::Grace { seconds: 300 },
+            require_password_only: true,
         }]);
+        cfg.locked_apps.push(LockedApp {
+            app_id: "notepad.exe".to_string(),
+            mode: LockMode::Grace { seconds: 300 },
+            require_password_only: true,
+        });
+        assert!(is_hello_blocked_for_app(&cfg, "Notepad.exe"));
+        assert!(!is_hello_blocked_for_app(&cfg, "calc.exe"));
         let app_target = AuthTarget::App {
             app_id: "notepad.exe".to_string(),
         };

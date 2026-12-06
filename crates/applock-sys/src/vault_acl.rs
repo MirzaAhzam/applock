@@ -1692,15 +1692,18 @@ pub fn close_window_hwnd(hwnd: isize) {
 /// Opens a file or folder in Windows Explorer using `ShellExecuteW`.
 #[must_use]
 pub fn open_path_in_shell(path: &Path) -> bool {
+    shell_execute_open(&path.to_string_lossy())
+}
+
+fn shell_execute_open(target: &str) -> bool {
     let verb_w = to_wide_null("open");
-    let path_str = path.to_string_lossy();
-    let path_w = to_wide_null(&path_str);
-    // SAFETY: `verb_w` and `path_w` are null-terminated UTF-16 strings.
+    let target_w = to_wide_null(target);
+    // SAFETY: `verb_w` and `target_w` are null-terminated UTF-16 strings.
     let hinst = unsafe {
         ShellExecuteW(
             ptr::null_mut(),
             verb_w.as_ptr(),
-            path_w.as_ptr(),
+            target_w.as_ptr(),
             ptr::null(),
             ptr::null(),
             SW_SHOWNORMAL,
@@ -1709,9 +1712,55 @@ pub fn open_path_in_shell(path: &Path) -> bool {
     (hinst as isize) > 32
 }
 
+/// Validates and opens an `ms-settings:` URI via `ShellExecuteW`, falling back cleanly
+/// to `fallback_uri` when provided. Rejects any non-`ms-settings:` URI.
+#[must_use]
+pub fn open_ms_settings_uri(uri: &str, fallback_uri: Option<&str>) -> bool {
+    if !is_allowed_ms_settings_uri(uri) {
+        return false;
+    }
+    if shell_execute_open(uri) {
+        return true;
+    }
+    match fallback_uri {
+        Some(fb) if is_allowed_ms_settings_uri(fb) => shell_execute_open(fb),
+        _ => false,
+    }
+}
+
+fn is_allowed_ms_settings_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.len() <= "ms-settings:".len() || trimmed.len() > 128 {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("ms-settings:") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ms_settings_uri_validation_allows_only_safe_settings_uris() {
+        assert!(is_allowed_ms_settings_uri("ms-settings:signinoptions"));
+        assert!(is_allowed_ms_settings_uri(
+            "ms-settings:signinoptions-launchfingerprintenrollment"
+        ));
+        assert!(is_allowed_ms_settings_uri(
+            "ms-settings:signinoptions-launchfaceenrollment"
+        ));
+        assert!(!is_allowed_ms_settings_uri("https://example.com"));
+        assert!(!is_allowed_ms_settings_uri("cmd.exe"));
+        assert!(!is_allowed_ms_settings_uri("ms-settings:"));
+        assert!(!is_allowed_ms_settings_uri("ms-settings:foo&calc.exe"));
+        assert!(!open_ms_settings_uri("https://example.com", None));
+    }
 
     #[test]
     fn safe_lockable_path_rejects_system_roots() {

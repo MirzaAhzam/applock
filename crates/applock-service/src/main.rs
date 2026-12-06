@@ -11,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use applock_core::activity::{ActivityEntry, ActivityLog};
 use applock_core::auth::{hash_secret, verify_secret};
 use applock_core::authenticator::{
-    apply_auth_outcome, verify_hello_against_config, verify_secret_against_hashes, AuthMethod,
-    AuthTarget, HelloAlgorithm, HelloKeyStatus, HelloRegistration, VerifyReject,
+    apply_auth_outcome, is_hello_blocked_for_app, is_hello_blocked_for_path,
+    verify_hello_against_config, verify_secret_against_hashes, AuthMethod, AuthTarget,
+    HelloAlgorithm, HelloKeyStatus, HelloRegistration, VerifyReject,
 };
 use applock_core::config::{
     append_tamper_event, clear_vault_journal, load_with_marker, read_vault_journal, save_atomic,
@@ -369,6 +370,7 @@ fn override_locked_apps(apps_override: &[String]) -> Vec<LockedApp> {
         .map(|app_id| LockedApp {
             app_id: app_id.clone(),
             mode: LockMode::Always,
+            require_password_only: false,
         })
         .collect()
 }
@@ -576,6 +578,7 @@ fn handle_set_app_locked(state: &Arc<Mutex<ServiceState>>, app_id: &str, locked:
             guard.config.locked_apps.push(LockedApp {
                 app_id: normalized,
                 mode: LockMode::Always,
+                require_password_only: false,
             });
         }
     } else {
@@ -594,6 +597,62 @@ fn handle_set_app_locked(state: &Arc<Mutex<ServiceState>>, app_id: &str, locked:
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
     save_atomic(&path_clone, &cfg_clone).is_ok()
+}
+
+fn handle_set_app_require_password(
+    state: &Arc<Mutex<ServiceState>>,
+    app_id: &str,
+    require_password_only: bool,
+) -> bool {
+    let normalized = app_id.trim().to_ascii_lowercase();
+    if normalized.is_empty() || is_critical_system_app(&normalized) {
+        return false;
+    }
+    let Ok(mut guard) = state.lock() else {
+        return false;
+    };
+    if let Some(existing) = guard
+        .config
+        .locked_apps
+        .iter_mut()
+        .find(|a| a.app_id.eq_ignore_ascii_case(&normalized))
+    {
+        existing.require_password_only = require_password_only;
+    } else {
+        return false;
+    }
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now_unix_secs(),
+        kind: "config".to_string(),
+        target: normalized,
+        result: if require_password_only {
+            "password_only".to_string()
+        } else {
+            "allow_hello".to_string()
+        },
+    });
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    save_atomic(&path_clone, &cfg_clone).is_ok()
+}
+
+fn list_app_password_policies_response(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+) -> Response {
+    let mut apps: Vec<String> = state
+        .lock()
+        .map(|g| {
+            g.config
+                .locked_apps
+                .iter()
+                .filter(|a| a.require_password_only)
+                .map(|a| a.app_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    apps.sort();
+    Response::LockedApps { nonce, apps }
 }
 
 fn handle_set_app_mode(state: &Arc<Mutex<ServiceState>>, app_id: &str, grace_seconds: u64) -> bool {
@@ -897,6 +956,9 @@ fn list_vault_paths_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) 
                     locked: p.locked,
                     hidden_mode: p.hidden_mode,
                     relock_code: p.relock_policy.normalize_for(p.is_dir).to_code(),
+                    unlock_policy: applock_ipc::VaultUnlockPolicy::from_bool(
+                        p.unlock_policy.is_password_only(),
+                    ),
                     relock_error: g
                         .relock_errors
                         .get(&p.path.to_ascii_lowercase())
@@ -1125,6 +1187,7 @@ fn upsert_locked_path_entry(
             locked: true,
             hidden_mode,
             relock_policy: RelockPolicy::default(),
+            unlock_policy: applock_core::config::PathUnlockPolicy::AllowHello,
             volume_serial: snap.volume_serial,
             file_id: snap.file_id,
             original_sddl: clean_sddl.map(str::to_string),
@@ -1287,6 +1350,10 @@ fn handle_unlock_path(
     if !allowed {
         return PathActionOutcome::AuthFailed(lockout_secs);
     }
+    unlock_verified_path(state, raw_path)
+}
+
+fn unlock_verified_path(state: &Arc<Mutex<ServiceState>>, raw_path: &str) -> PathActionOutcome {
     let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
     let (j_path, saved_sddl, saved_owner, saved_attrs, stored_path) = {
         let Ok(guard) = state.lock() else {
@@ -1788,7 +1855,28 @@ fn dispatch_extra_request(
         | Request::HelloRegister { .. }
         | Request::HelloRevoke { .. }
         | Request::HelloStatus { .. }
-        | Request::HelloSetAutoPrompt { .. } => handle_hello_request(state, caller_sid, req),
+        | Request::HelloSetAutoPrompt { .. }
+        | Request::CanHelloUnlock { .. }
+        | Request::HelloUnlockPath { .. } => handle_hello_request(state, caller_sid, req),
+        Request::SetAppRequirePassword {
+            nonce,
+            app_id,
+            require_password_only,
+        } => Response::Ack {
+            nonce,
+            ok: handle_set_app_require_password(state, &app_id, require_password_only),
+        },
+        Request::SetPathRequirePassword {
+            nonce,
+            path,
+            require_password_only,
+        } => Response::Ack {
+            nonce,
+            ok: handle_set_path_require_password(state, &path, require_password_only),
+        },
+        Request::ListAppPasswordPolicies { nonce } => {
+            list_app_password_policies_response(state, nonce)
+        }
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -1849,6 +1937,32 @@ fn handle_hello_request(
             secret,
             enabled,
         } => handle_hello_set_auto_prompt_at(state, nonce, &secret, enabled, now),
+        Request::CanHelloUnlock {
+            nonce,
+            target_pid,
+            path,
+        } => handle_can_hello_unlock_at(state, nonce, target_pid, &path, caller_sid, now),
+        Request::HelloUnlockPath {
+            nonce,
+            path,
+            challenge,
+            algorithm,
+            outcome_tag,
+            signature,
+        } => handle_hello_unlock_path_at(
+            state,
+            nonce,
+            &path,
+            &HelloAttemptCtx {
+                caller_sid,
+                target_pid: 0,
+                challenge,
+                algorithm,
+                outcome_tag,
+                signature: &signature,
+                now,
+            },
+        ),
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -1877,6 +1991,46 @@ fn log_hello_diag(
     }
 }
 
+fn issue_pending_hello_challenge(
+    guard: &mut ServiceState,
+    target_pid: u32,
+    caller_sid: &str,
+    challenge: [u8; 32],
+    now: u64,
+) {
+    guard
+        .hello_challenges
+        .retain(|_, ch| ch.expires_at_unix_secs > now);
+    if guard.hello_challenges.len() >= MAX_PENDING_HELLO_CHALLENGES {
+        if let Some(oldest_key) = guard
+            .hello_challenges
+            .iter()
+            .min_by_key(|(_, c)| c.expires_at_unix_secs)
+            .map(|(k, _)| *k)
+        {
+            guard.hello_challenges.remove(&oldest_key);
+        }
+    }
+    guard.hello_challenges.insert(
+        challenge,
+        PendingHelloChallenge {
+            sid: caller_sid.to_string(),
+            target_pid,
+            expires_at_unix_secs: now.saturating_add(HELLO_CHALLENGE_TTL_SECS),
+        },
+    );
+    guard.log_diag(
+        "hello_begin",
+        target_pid,
+        "hello",
+        None,
+        "windows_hello",
+        None,
+        "challenge_issued",
+        0,
+    );
+}
+
 fn handle_hello_begin_at(
     state: &Arc<Mutex<ServiceState>>,
     nonce: [u8; 16],
@@ -1884,9 +2038,26 @@ fn handle_hello_begin_at(
     caller_sid: &str,
     now: u64,
 ) -> Response {
+    let resolved_app = resolve_matching_app_id(state, target_pid, now);
     let Ok(mut guard) = state.lock() else {
         return Response::Error { nonce, code: 500 };
     };
+    if resolved_app
+        .as_deref()
+        .is_some_and(|id| is_hello_blocked_for_app(&guard.config, id))
+    {
+        guard.log_diag(
+            "hello_begin",
+            target_pid,
+            "hello",
+            None,
+            "windows_hello",
+            None,
+            "blocked_password_only",
+            403,
+        );
+        return Response::Error { nonce, code: 403 };
+    }
     let rem = guard.config.lockout.remaining_secs(now);
     if rem > 0 {
         guard.log_diag(
@@ -1938,37 +2109,7 @@ fn handle_hello_begin_at(
         );
         return Response::Error { nonce, code: 500 };
     }
-    guard
-        .hello_challenges
-        .retain(|_, ch| ch.expires_at_unix_secs > now);
-    if guard.hello_challenges.len() >= MAX_PENDING_HELLO_CHALLENGES {
-        if let Some(oldest_key) = guard
-            .hello_challenges
-            .iter()
-            .min_by_key(|(_, c)| c.expires_at_unix_secs)
-            .map(|(k, _)| *k)
-        {
-            guard.hello_challenges.remove(&oldest_key);
-        }
-    }
-    guard.hello_challenges.insert(
-        challenge,
-        PendingHelloChallenge {
-            sid: caller_sid.to_string(),
-            target_pid,
-            expires_at_unix_secs: now.saturating_add(HELLO_CHALLENGE_TTL_SECS),
-        },
-    );
-    guard.log_diag(
-        "hello_begin",
-        target_pid,
-        "hello",
-        None,
-        "windows_hello",
-        None,
-        "challenge_issued",
-        0,
-    );
+    issue_pending_hello_challenge(&mut guard, target_pid, caller_sid, challenge, now);
     Response::HelloChallenge {
         nonce,
         challenge,
@@ -2014,6 +2155,22 @@ fn handle_hello_complete_at(
     };
     // Always consume challenge immediately so any replay attempt fails closed.
     let pending = guard.hello_challenges.remove(&attempt.challenge);
+    if resolved_app
+        .as_deref()
+        .is_some_and(|id| is_hello_blocked_for_app(&guard.config, id))
+    {
+        guard.log_diag(
+            "hello_complete",
+            attempt.target_pid,
+            "hello",
+            None,
+            "windows_hello",
+            None,
+            "blocked_password_only",
+            403,
+        );
+        return Response::Error { nonce, code: 403 };
+    }
     let outcome: Result<AuthMethod, VerifyReject> = match attempt.outcome_tag {
         HELLO_OUTCOME_CANCELLED_OR_ERROR => Err(VerifyReject::CancelledOrDeviceError),
         HELLO_OUTCOME_SIGNED => {
@@ -2196,6 +2353,166 @@ fn handle_hello_register_at(
         allowed: true,
         lockout_remaining_secs: 0,
     }
+}
+
+fn path_requires_password_only(config: &AppConfig, raw_path: &str) -> bool {
+    let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
+    find_locked_path_index(&config.locked_paths, &norm, volume_serial, file_id).map_or_else(
+        || is_hello_blocked_for_path(config, &norm),
+        |idx| config.locked_paths[idx].unlock_policy.is_password_only(),
+    )
+}
+
+fn handle_can_hello_unlock_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    target_pid: u32,
+    path: &str,
+    caller_sid: &str,
+    now: u64,
+) -> Response {
+    let resolved_app = resolve_matching_app_id(state, target_pid, now);
+    let Ok(guard) = state.lock() else {
+        return Response::Ack { nonce, ok: false };
+    };
+    let active_hello =
+        guard.is_configured()
+            && guard.config.hello_registrations.iter().any(|r| {
+                r.status == HelloKeyStatus::Active && r.sid.eq_ignore_ascii_case(caller_sid)
+            });
+    if !active_hello {
+        return Response::Ack { nonce, ok: false };
+    }
+    if !path.trim().is_empty() {
+        return Response::Ack {
+            nonce,
+            ok: !path_requires_password_only(&guard.config, path),
+        };
+    }
+    let app_blocked = resolved_app
+        .as_deref()
+        .is_some_and(|id| is_hello_blocked_for_app(&guard.config, id));
+    Response::Ack {
+        nonce,
+        ok: !app_blocked,
+    }
+}
+
+fn handle_hello_unlock_path_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    raw_path: &str,
+    attempt: &HelloAttemptCtx<'_>,
+) -> Response {
+    let Ok(_verify_guard) = AUTH_VERIFY_LOCK.lock() else {
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: 30,
+        };
+    };
+    let decision = {
+        let Ok(mut guard) = state.lock() else {
+            return Response::CredentialResult {
+                nonce,
+                allowed: false,
+                lockout_remaining_secs: 30,
+            };
+        };
+        let pending = guard.hello_challenges.remove(&attempt.challenge);
+        if path_requires_password_only(&guard.config, raw_path) {
+            guard.log_diag(
+                "hello_unlock_path",
+                0,
+                "vault_path",
+                None,
+                "windows_hello",
+                None,
+                "blocked_password_only",
+                403,
+            );
+            return Response::Error { nonce, code: 403 };
+        }
+        let outcome = match attempt.outcome_tag {
+            HELLO_OUTCOME_CANCELLED_OR_ERROR => Err(VerifyReject::CancelledOrDeviceError),
+            HELLO_OUTCOME_SIGNED => {
+                verify_pending_hello_challenge(&guard.config, pending.as_ref(), attempt)
+            }
+            _ => Err(VerifyReject::WrongCredential),
+        };
+        let target = AuthTarget::VaultPath {
+            path: raw_path.to_string(),
+        };
+        let ServiceState {
+            config,
+            rules,
+            config_path,
+            activity,
+            ..
+        } = &mut *guard;
+        let decision = apply_auth_outcome(config, rules, &target, outcome, attempt.now);
+        if decision.allowed || decision.counts_as_failure {
+            let cfg_clone = config.clone();
+            let path_clone = config_path.clone();
+            activity.append(&ActivityEntry {
+                timestamp_unix_secs: attempt.now,
+                kind: "hello_vault_unlock".to_string(),
+                target: raw_path.to_string(),
+                result: if decision.allowed {
+                    "allowed".to_string()
+                } else {
+                    "denied".to_string()
+                },
+            });
+            let _ = save_atomic(&path_clone, &cfg_clone);
+        }
+        decision
+    };
+    if decision.allowed {
+        return unlock_verified_path(state, raw_path).into_response(nonce);
+    }
+    Response::CredentialResult {
+        nonce,
+        allowed: false,
+        lockout_remaining_secs: decision.lockout_remaining_secs,
+    }
+}
+
+fn handle_set_path_require_password(
+    state: &Arc<Mutex<ServiceState>>,
+    raw_path: &str,
+    require_password_only: bool,
+) -> bool {
+    let (norm, volume_serial, file_id, _) = resolve_path_identity(raw_path);
+    let Ok(mut guard) = state.lock() else {
+        return false;
+    };
+    let Some(idx) =
+        find_locked_path_index(&guard.config.locked_paths, &norm, volume_serial, file_id)
+    else {
+        return false;
+    };
+    let canonical = {
+        let lp = &mut guard.config.locked_paths[idx];
+        lp.unlock_policy = applock_core::config::PathUnlockPolicy::from_bool(require_password_only);
+        lp.path.clone()
+    };
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    if save_atomic(&path_clone, &cfg_clone).is_err() {
+        return false;
+    }
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now_unix_secs(),
+        kind: "vault_policy".to_string(),
+        target: canonical,
+        result: if require_password_only {
+            "password_only".to_string()
+        } else {
+            "allow_hello".to_string()
+        },
+    });
+    true
 }
 
 fn handle_hello_revoke_at(
@@ -4458,7 +4775,74 @@ mod tests {
         ));
 
         verify_hello_cancel_and_unlock(&state, nonce, sid_a, &kp)?;
+        verify_password_only_policy_blocks_hello(&state, nonce, sid_a, &kp)?;
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn verify_password_only_policy_blocks_hello(
+        state: &Arc<Mutex<ServiceState>>,
+        nonce: [u8; 16],
+        sid_a: &str,
+        kp: &applock_sys::crypto::TestRsaKeyPair,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(handle_set_app_locked(state, "notepad.exe", true));
+        assert!(handle_set_app_require_password(state, "notepad.exe", true));
+        let Response::LockedApps { apps, .. } = list_app_password_policies_response(state, nonce)
+        else {
+            return Err("expected LockedApps".into());
+        };
+        assert_eq!(apps, vec!["notepad.exe".to_string()]);
+        assert!(matches!(
+            handle_can_hello_unlock_at(state, nonce, 0, "", sid_a, 1_010),
+            Response::Ack { ok: true, .. }
+        ));
+
+        let test_path = r"C:\Users\Test\PasswordOnlyFolder";
+        if let Ok(mut g) = state.lock() {
+            g.config.locked_paths.push(LockedPath {
+                path: test_path.to_string(),
+                is_dir: true,
+                locked: true,
+                hidden_mode: false,
+                relock_policy: RelockPolicy::default(),
+                unlock_policy: applock_core::config::PathUnlockPolicy::AllowHello,
+                volume_serial: 0,
+                file_id: 0,
+                original_sddl: None,
+                original_owner: None,
+                original_attrs: None,
+            });
+        }
+        assert!(handle_set_path_require_password(state, test_path, true));
+        assert!(matches!(
+            handle_can_hello_unlock_at(state, nonce, 0, test_path, sid_a, 1_010),
+            Response::Ack { ok: false, .. }
+        ));
+        let Response::HelloChallenge {
+            challenge: c_path, ..
+        } = handle_hello_begin_at(state, nonce, 0, sid_a, 1_011)
+        else {
+            return Err("expected HelloChallenge for path".into());
+        };
+        let sig_path = kp.sign(&c_path, applock_sys::crypto::HelloSigAlg::RsaPkcs1Sha256)?;
+        assert!(matches!(
+            handle_hello_unlock_path_at(
+                state,
+                nonce,
+                test_path,
+                &HelloAttemptCtx {
+                    caller_sid: sid_a,
+                    target_pid: 0,
+                    challenge: c_path,
+                    algorithm: 1,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &sig_path,
+                    now: 1_012,
+                },
+            ),
+            Response::Error { code: 403, .. }
+        ));
         Ok(())
     }
 

@@ -2164,6 +2164,7 @@ mod tests {
                 locked: false,
                 hidden_mode: false,
                 relock_code: 0,
+                unlock_policy: applock_ipc::VaultUnlockPolicy::AllowHello,
                 relock_error: String::new(),
             },
             VaultPathInfo {
@@ -2172,6 +2173,7 @@ mod tests {
                 locked: false,
                 hidden_mode: false,
                 relock_code: 5,
+                unlock_policy: applock_ipc::VaultUnlockPolicy::AllowHello,
                 relock_error: String::new(),
             },
         ];

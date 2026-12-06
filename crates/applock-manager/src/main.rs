@@ -11,6 +11,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+mod hello;
+
 use applock_core::rules::is_critical_system_app;
 use applock_i18n::{Language, LockStrings, ManagerStrings};
 use applock_ipc::{Request, Response};
@@ -20,15 +22,22 @@ use applock_sys::apps::{
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PIPE_NAME};
 use applock_sys::vault_acl::{
-    browse_any_file_dialog, browse_folder_dialog, is_onedrive_or_sync_path,
+    browse_any_file_dialog, browse_folder_dialog, is_onedrive_or_sync_path, open_ms_settings_uri,
     register_explorer_context_menu,
 };
 use applock_sys::window::{
     blit_rgba_opaque_gdi, clear_gdi_paint_pending, find_own_window_hwnd, force_window_repaint,
-    install_opaque_window_guard_with_mode, set_opaque_window_theme_dark, RenderMode,
+    install_opaque_window_guard_with_mode, prepare_hwnd_for_hello_prompt,
+    set_opaque_window_theme_dark, RenderMode,
 };
 use applock_sys::winevent::OwnFocusRepaintHook;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+
+#[derive(Clone, Default)]
+struct AppLockCache {
+    modes: HashMap<String, u64>,
+    pw_only: HashSet<String>,
+}
 
 #[allow(
     clippy::all,
@@ -176,13 +185,13 @@ fn next_grace_seconds(current: i32) -> u64 {
 
 fn build_app_entries(
     discovered: &[AppRowState],
-    locked_modes: &HashMap<String, u64>,
+    cache: &AppLockCache,
     query: &str,
     locked_only: bool,
 ) -> Vec<AppEntry> {
     let q = query.trim().to_ascii_lowercase();
     let mut seen = HashSet::with_capacity(discovered.len());
-    let mut entries = Vec::with_capacity(discovered.len() + locked_modes.len());
+    let mut entries = Vec::with_capacity(discovered.len() + cache.modes.len());
 
     for row in discovered {
         seen.insert(row.id.clone());
@@ -190,7 +199,7 @@ fn build_app_entries(
         let grace = if unsafe_to_lock {
             None
         } else {
-            locked_modes.get(&row.id).copied()
+            cache.modes.get(&row.id).copied()
         };
         if locked_only && grace.is_none() {
             continue;
@@ -198,21 +207,26 @@ fn build_app_entries(
         let matches = q.is_empty() || row.search_key.contains(&q);
         if matches {
             let secs = grace.unwrap_or(0);
+            let locked = grace.is_some();
+            let require_password_only =
+                locked && !unsafe_to_lock && cache.pw_only.contains(&row.id);
             entries.push(AppEntry {
                 id: row.id.as_str().into(),
                 name: row.name.as_str().into(),
                 path: row.path.as_str().into(),
                 icon: row.icon.clone().unwrap_or_default(),
                 has_icon: row.icon.is_some(),
-                locked: grace.is_some(),
+                locked,
                 unsafe_to_lock,
                 grace_seconds: i32::try_from(secs).unwrap_or(0),
                 mode_label: format_mode_label(secs).into(),
+                require_password_only,
             });
         }
     }
 
-    let mut custom_locked: Vec<(&String, &u64)> = locked_modes
+    let mut custom_locked: Vec<(&String, &u64)> = cache
+        .modes
         .iter()
         .filter(|(id, _)| !seen.contains(*id))
         .collect();
@@ -230,6 +244,7 @@ fn build_app_entries(
                 unsafe_to_lock,
                 grace_seconds: i32::try_from(secs).unwrap_or(0),
                 mode_label: format_mode_label(secs).into(),
+                require_password_only: !unsafe_to_lock && cache.pw_only.contains(id),
             });
         }
     }
@@ -241,6 +256,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     let lock_s = LockStrings::load(lang);
     let mgr_s = ManagerStrings::load(lang);
     window.global::<Tokens>().set_rtl(lang.is_rtl());
+    apply_hello_strings(window, &mgr_s);
     window.set_window_title(mgr_s.title.into());
     window.set_setup_title(mgr_s.setup_title.into());
     window.set_setup_prompt(mgr_s.setup_prompt.into());
@@ -306,23 +322,63 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_relock_30m_label(mgr_s.relock_30m.into());
     window.set_relock_60m_label(mgr_s.relock_60m.into());
     window.set_relock_never_label(mgr_s.relock_never.into());
+    window.set_password_only_label(mgr_s.hello_require_password_item.into());
+    window.set_limits_hello(mgr_s.limits_hello.into());
 }
 
-fn fetch_locked_apps() -> HashMap<String, u64> {
-    let mut nonce = [0_u8; 16];
-    if fill_random(&mut nonce).is_err() {
-        return HashMap::new();
+fn apply_hello_strings(window: &ManagerWindow, mgr_s: &ManagerStrings) {
+    window.set_hello_title(mgr_s.hello_title.clone().into());
+    if window.get_hello_hw_status().is_empty() {
+        window.set_hello_hw_status(mgr_s.hello_status_checking.clone().into());
     }
-    match send_ipc(&Request::ListAppModes { nonce }) {
-        Some(Response::AppModes {
+    window.set_hello_pin_required_note(mgr_s.hello_pin_required_note.clone().into());
+    window.set_hello_enable_label(mgr_s.hello_enable_btn.clone().into());
+    window.set_hello_disable_label(mgr_s.hello_disable_btn.clone().into());
+    window.set_hello_reregister_label(mgr_s.hello_reregister_btn.clone().into());
+    window.set_hello_auto_prompt_label(mgr_s.hello_auto_prompt_label.clone().into());
+    window.set_hello_settings_intro(mgr_s.hello_settings_intro.clone().into());
+    window.set_hello_open_signin_label(mgr_s.hello_open_signin.clone().into());
+    window.set_hello_open_finger_label(mgr_s.hello_open_finger.clone().into());
+    window.set_hello_open_face_label(mgr_s.hello_open_face.clone().into());
+    window.set_hello_hint_signin(mgr_s.hello_hint_signin.clone().into());
+    window.set_hello_hint_finger(mgr_s.hello_hint_finger.clone().into());
+    window.set_hello_hint_face(mgr_s.hello_hint_face.clone().into());
+    window.set_hello_honest_note(mgr_s.hello_honest_note.clone().into());
+}
+
+fn fetch_locked_apps() -> AppLockCache {
+    let mut modes = HashMap::new();
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_ok() {
+        if let Some(Response::AppModes {
             nonce: r_nonce,
             apps,
-        }) if r_nonce == nonce => apps
-            .into_iter()
-            .map(|(id, secs)| (id.to_ascii_lowercase(), secs))
-            .collect(),
-        _ => HashMap::new(),
+        }) = send_ipc(&Request::ListAppModes { nonce })
+        {
+            if r_nonce == nonce {
+                modes = apps
+                    .into_iter()
+                    .map(|(id, secs)| (id.to_ascii_lowercase(), secs))
+                    .collect();
+            }
+        }
     }
+
+    let mut pw_only = HashSet::new();
+    let mut pw_nonce = [0_u8; 16];
+    if fill_random(&mut pw_nonce).is_ok() {
+        if let Some(Response::LockedApps {
+            nonce: r_nonce,
+            apps,
+        }) = send_ipc(&Request::ListAppPasswordPolicies { nonce: pw_nonce })
+        {
+            if r_nonce == pw_nonce {
+                pw_only = apps.into_iter().map(|id| id.to_ascii_lowercase()).collect();
+            }
+        }
+    }
+
+    AppLockCache { modes, pw_only }
 }
 
 fn trigger_full_repaint(w: &ManagerWindow) {
@@ -371,8 +427,8 @@ fn schedule_async_full_repaint(weak: &slint::Weak<ManagerWindow>) {
 
 fn apply_fetched_locked_apps(
     window: &ManagerWindow,
-    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
-    locked: &HashMap<String, u64>,
+    locked_cache: &Arc<Mutex<AppLockCache>>,
+    locked: &AppLockCache,
     query: &str,
 ) {
     if let Ok(mut guard) = locked_cache.lock() {
@@ -385,16 +441,12 @@ fn apply_fetched_locked_apps(
     trigger_full_repaint(window);
 }
 
-fn refresh_app_model(
-    window: &ManagerWindow,
-    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
-    query: &str,
-) {
+fn refresh_app_model(window: &ManagerWindow, locked_cache: &Arc<Mutex<AppLockCache>>, query: &str) {
     let locked = fetch_locked_apps();
     apply_fetched_locked_apps(window, locked_cache, &locked, query);
 }
 
-fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
+fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<AppLockCache>>) {
     window.set_loading_apps(true);
     let weak_bg = window.as_weak();
     let _ = locked_cache;
@@ -438,7 +490,7 @@ fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMa
 fn wire_gate_callbacks(
     window: &ManagerWindow,
     current_lang: &Rc<Cell<Language>>,
-    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+    locked_cache: &Arc<Mutex<AppLockCache>>,
 ) {
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
@@ -450,7 +502,8 @@ fn wire_gate_callbacks(
         if w.get_gate_busy() {
             return;
         }
-        let lock_s = LockStrings::load(lang_cell.get());
+        let lang = lang_cell.get();
+        let lock_s = LockStrings::load(lang);
         if secret.is_empty() {
             w.set_gate_error(lock_s.wrong_credential.into());
             return;
@@ -488,6 +541,7 @@ fn wire_gate_callbacks(
                         w.set_unlocked(true);
                         refresh_app_model(&w, &lock_ref_bg, w.get_search_query().as_str());
                         start_async_discovery(&w, &lock_ref_bg);
+                        refresh_hello_ui_async(&weak_bg, lang);
                     }
                     Some(Response::CredentialResult {
                         nonce: r_nonce,
@@ -518,7 +572,7 @@ fn wire_gate_callbacks(
 fn wire_setup_callback(
     window: &ManagerWindow,
     current_lang: &Rc<Cell<Language>>,
-    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+    locked_cache: &Arc<Mutex<AppLockCache>>,
 ) {
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
@@ -527,8 +581,9 @@ fn wire_setup_callback(
         let Some(w) = weak.upgrade() else {
             return;
         };
-        let lock_s = LockStrings::load(lang_cell.get());
-        let mgr_s = ManagerStrings::load(lang_cell.get());
+        let lang = lang_cell.get();
+        let lock_s = LockStrings::load(lang);
+        let mgr_s = ManagerStrings::load(lang);
         if pin.len() < 4 {
             w.set_gate_error(mgr_s.pin_too_short.into());
             return;
@@ -558,6 +613,7 @@ fn wire_setup_callback(
                 w.set_unlocked(true);
                 refresh_app_model(&w, &lock_ref, w.get_search_query().as_str());
                 start_async_discovery(&w, &lock_ref);
+                refresh_hello_ui_async(&weak, lang);
             }
             Some(Response::Ack { .. }) => {
                 w.set_needs_setup(false);
@@ -570,7 +626,7 @@ fn wire_setup_callback(
 
 fn apply_app_filter(
     w: &ManagerWindow,
-    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+    locked_cache: &Arc<Mutex<AppLockCache>>,
     query: &str,
     locked_only: bool,
 ) {
@@ -587,7 +643,7 @@ fn apply_app_filter(
 
 fn spawn_app_state_update<F>(
     weak: &slint::Weak<ManagerWindow>,
-    locked_cache: &Arc<Mutex<HashMap<String, u64>>>,
+    locked_cache: &Arc<Mutex<AppLockCache>>,
     update_fn: F,
 ) where
     F: FnOnce() -> bool + Send + 'static,
@@ -606,7 +662,7 @@ fn spawn_app_state_update<F>(
     });
 }
 
-fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<String, u64>>>) {
+fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<AppLockCache>>) {
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
     window.on_search_changed(move |query| {
@@ -694,6 +750,34 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<HashMap<
             send_set_app_mode(&normalized, next_secs)
         });
     });
+
+    let weak = window.as_weak();
+    let lock_ref = Arc::clone(locked_cache);
+    window.on_toggle_app_password_only(move |app_id, require_pw| {
+        let normalized = app_id.to_ascii_lowercase();
+        spawn_app_state_update(&weak, &lock_ref, move || {
+            send_set_app_password_only(&normalized, require_pw)
+        });
+    });
+}
+
+fn send_set_app_password_only(app_id: &str, require_password_only: bool) -> bool {
+    let mut nonce = [0_u8; 16];
+    if fill_random(&mut nonce).is_err() {
+        return false;
+    }
+    let req = Request::SetAppRequirePassword {
+        nonce,
+        app_id: app_id.to_string(),
+        require_password_only,
+    };
+    matches!(
+        send_ipc(&req),
+        Some(Response::Ack {
+            nonce: r_nonce,
+            ok: true
+        }) if r_nonce == nonce
+    )
 }
 
 fn send_set_app_mode(app_id: &str, grace_seconds: u64) -> bool {
@@ -734,6 +818,149 @@ fn send_set_app_locked(app_id: &str, locked: bool) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+enum HelloActionKind {
+    EnableOrReregister,
+    Disable,
+    ToggleAutoPrompt(bool),
+}
+
+fn apply_hello_ui_model(window: &ManagerWindow, model: &hello::ManagerHelloUiModel) {
+    window.set_hello_hw_status(model.hw_status.clone().into());
+    window.set_hello_hw_level(model.hw_level);
+    window.set_hello_reg_status(model.reg_status.clone().into());
+    window.set_hello_reg_level(model.reg_level);
+    window.set_hello_finger_count(model.finger_count_text.clone().into());
+    window.set_hello_registered(model.reg_state != hello::HelloRegistrationUi::Off);
+    window.set_hello_reset_needed(model.reg_state == hello::HelloRegistrationUi::ResetNeeded);
+    window.set_hello_can_enable(model.can_enable);
+    window.set_hello_auto_prompt(model.auto_prompt);
+}
+
+fn refresh_hello_ui_async(weak: &slint::Weak<ManagerWindow>, lang: Language) {
+    let weak_bg = weak.clone();
+    thread::spawn(move || {
+        let snap = hello::fetch_manager_hello_snapshot(&hello::RealManagerHelloBackend);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                let mgr_s = ManagerStrings::load(lang);
+                let lock_s = LockStrings::load(lang);
+                let model = hello::compute_hello_ui_model(&snap, &mgr_s, &lock_s);
+                apply_hello_ui_model(&w, &model);
+                trigger_full_repaint(&w);
+            }
+        });
+    });
+}
+
+fn run_hello_action_async(
+    weak: &slint::Weak<ManagerWindow>,
+    lang: Language,
+    secret: String,
+    kind: HelloActionKind,
+) {
+    let Some(w) = weak.upgrade() else {
+        return;
+    };
+    if w.get_hello_busy() {
+        return;
+    }
+    let hwnd = find_own_window_hwnd().unwrap_or(0);
+    if matches!(kind, HelloActionKind::EnableOrReregister) && hwnd != 0 {
+        prepare_hwnd_for_hello_prompt(hwnd);
+    }
+    w.set_hello_busy(true);
+    w.set_hello_action_status("".into());
+    let weak_bg = weak.clone();
+    thread::spawn(move || {
+        let mgr_s = ManagerStrings::load(lang);
+        let lock_s = LockStrings::load(lang);
+        let backend = hello::RealManagerHelloBackend;
+        let outcome = match kind {
+            HelloActionKind::EnableOrReregister => {
+                hello::execute_enable_or_reregister(&backend, hwnd, &secret, &mgr_s, &lock_s)
+            }
+            HelloActionKind::Disable => {
+                hello::execute_disable_hello(&backend, &secret, &mgr_s, &lock_s)
+            }
+            HelloActionKind::ToggleAutoPrompt(enabled) => {
+                hello::execute_toggle_auto_prompt(&backend, &secret, enabled, &mgr_s, &lock_s)
+            }
+        };
+        let snap = hello::fetch_manager_hello_snapshot(&backend);
+        let model = hello::compute_hello_ui_model(&snap, &mgr_s, &lock_s);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                w.set_hello_busy(false);
+                if outcome.clear_secret {
+                    w.set_hello_pin_input("".into());
+                }
+                w.set_hello_action_is_error(!outcome.ok);
+                w.set_hello_action_status(outcome.message.into());
+                apply_hello_ui_model(&w, &model);
+                trigger_full_repaint(&w);
+            }
+        });
+    });
+}
+
+fn wire_hello_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Language>>) {
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_enable_hello_clicked(move |secret| {
+        run_hello_action_async(
+            &weak,
+            lang_cell.get(),
+            secret.to_string(),
+            HelloActionKind::EnableOrReregister,
+        );
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_reregister_hello_clicked(move |secret| {
+        run_hello_action_async(
+            &weak,
+            lang_cell.get(),
+            secret.to_string(),
+            HelloActionKind::EnableOrReregister,
+        );
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_disable_hello_clicked(move |secret| {
+        run_hello_action_async(
+            &weak,
+            lang_cell.get(),
+            secret.to_string(),
+            HelloActionKind::Disable,
+        );
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_toggle_hello_auto_prompt(move |enabled, secret| {
+        run_hello_action_async(
+            &weak,
+            lang_cell.get(),
+            secret.to_string(),
+            HelloActionKind::ToggleAutoPrompt(enabled),
+        );
+    });
+
+    window.on_open_hello_settings(move |kind| {
+        let _ = match kind {
+            1 => open_ms_settings_uri(
+                hello::URI_FINGERPRINT_SETUP,
+                Some(hello::URI_SIGNIN_OPTIONS),
+            ),
+            2 => open_ms_settings_uri(hello::URI_FACE_SETUP, Some(hello::URI_SIGNIN_OPTIONS)),
+            _ => open_ms_settings_uri(hello::URI_SIGNIN_OPTIONS, None),
+        };
+    });
+}
+
 fn wire_security_callbacks(
     window: &ManagerWindow,
     current_lang: &Rc<Cell<Language>>,
@@ -745,8 +972,9 @@ fn wire_security_callbacks(
         let Some(w) = weak.upgrade() else {
             return;
         };
-        let lock_s = LockStrings::load(lang_cell.get());
-        let mgr_s = ManagerStrings::load(lang_cell.get());
+        let lang = lang_cell.get();
+        let lock_s = LockStrings::load(lang);
+        let mgr_s = ManagerStrings::load(lang);
         if new_p.len() < 4 {
             w.set_security_is_error(true);
             w.set_security_status(mgr_s.pin_too_short.into());
@@ -779,6 +1007,7 @@ fn wire_security_callbacks(
             }) if r_nonce == nonce => {
                 w.set_security_is_error(false);
                 w.set_security_status(mgr_s.pin_saved.into());
+                refresh_hello_ui_async(&weak, lang);
             }
             Some(Response::CredentialResult {
                 nonce: r_nonce,
@@ -808,6 +1037,7 @@ fn wire_security_callbacks(
         lang_cell.set(next);
         apply_strings(&w, next);
         refresh_folders_async(&weak, next);
+        refresh_hello_ui_async(&weak, next);
     });
 
     let weak = window.as_weak();
@@ -822,6 +1052,8 @@ fn wire_security_callbacks(
         w.global::<Tokens>().set_dark_mode(next);
         trigger_full_repaint(&w);
     });
+
+    wire_hello_callbacks(window, current_lang);
 }
 
 fn wire_activity_callbacks(window: &ManagerWindow) {
@@ -884,6 +1116,7 @@ fn to_folder_entry(
     locked: bool,
     relock_code: u16,
     relock_error: &str,
+    require_password_only: bool,
     mgr_s: &ManagerStrings,
 ) -> FolderEntry {
     let name = Path::new(&path)
@@ -905,6 +1138,7 @@ fn to_folder_entry(
         relock_code: i32::from(relock_code),
         relock_label: mgr_s.relock_label_for_code(relock_code).into(),
         error_text: error_text.into(),
+        require_password_only,
     }
 }
 
@@ -928,6 +1162,7 @@ fn fetch_vault_entries(lang: Language) -> (Vec<FolderEntry>, Vec<FolderEntry>) {
                     item.locked,
                     item.relock_code,
                     &item.relock_error,
+                    item.unlock_policy.is_password_only(),
                     &mgr_s,
                 );
                 if item.hidden_mode {
@@ -1058,6 +1293,49 @@ fn lock_picked_path(
             if let Some(w) = weak_bg.upgrade() {
                 apply_vault_rows(&w, folders, hidden);
                 set_vault_feedback(&w, hidden_mode, !ok, status, false);
+                trigger_full_repaint(&w);
+            }
+        });
+    });
+}
+
+fn set_vault_password_only_action(
+    weak: &slint::Weak<ManagerWindow>,
+    lang: Language,
+    path: String,
+    require_password_only: bool,
+    hidden_mode: bool,
+) {
+    let weak_bg = weak.clone();
+    thread::spawn(move || {
+        let mgr_s = ManagerStrings::load(lang);
+        let mut nonce = [0_u8; 16];
+        let status = if fill_random(&mut nonce).is_ok() {
+            match send_ipc(&Request::SetPathRequirePassword {
+                nonce,
+                path,
+                require_password_only,
+            }) {
+                Some(Response::Ack {
+                    nonce: r_nonce,
+                    ok: true,
+                }) if r_nonce == nonce => None,
+                Some(Response::Ack {
+                    nonce: r_nonce,
+                    ok: false,
+                }) if r_nonce == nonce => Some(mgr_s.err_io),
+                _ => Some(mgr_s.err_service_offline),
+            }
+        } else {
+            Some(mgr_s.err_io)
+        };
+        let (folders, hidden) = fetch_vault_entries(lang);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                apply_vault_rows(&w, folders, hidden);
+                if let Some(err) = status {
+                    set_vault_feedback(&w, hidden_mode, true, err, false);
+                }
                 trigger_full_repaint(&w);
             }
         });
@@ -1358,6 +1636,12 @@ fn wire_folders_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Languag
 
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
+    window.on_toggle_folder_password_only(move |path, require_pw| {
+        set_vault_password_only_action(&weak, lang_cell.get(), path.to_string(), require_pw, false);
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
     window.on_unlock_all_folders_clicked(move |pin| {
         unlock_all_folders_action(&weak, lang_cell.get(), &pin, false);
     });
@@ -1412,6 +1696,12 @@ fn wire_hidden_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Language
     let lang_cell = Rc::clone(current_lang);
     window.on_set_hidden_relock_policy(move |path, code| {
         set_vault_relock_policy_action(&weak, lang_cell.get(), path.to_string(), code, true);
+    });
+
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_toggle_hidden_password_only(move |path, require_pw| {
+        set_vault_password_only_action(&weak, lang_cell.get(), path.to_string(), require_pw, true);
     });
 
     let weak = window.as_weak();
@@ -1535,7 +1825,7 @@ fn main() -> ExitCode {
 
     let current_lang = Rc::new(Cell::new(args.lang));
     let dark_mode = Rc::new(Cell::new(args.dark));
-    let locked_cache = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+    let locked_cache = Arc::new(Mutex::new(AppLockCache::default()));
 
     window.global::<Tokens>().set_dark_mode(args.dark);
     apply_strings(&window, args.lang);
@@ -1560,8 +1850,12 @@ fn main() -> ExitCode {
     wire_activity_callbacks(&window);
 
     let weak_tab = window.as_weak();
+    let lang_tab = Rc::clone(&current_lang);
     window.on_tab_changed(move || {
         if let Some(w) = weak_tab.upgrade() {
+            if w.get_active_tab() == 1 {
+                refresh_hello_ui_async(&weak_tab, lang_tab.get());
+            }
             trigger_full_repaint(&w);
         }
     });
@@ -1618,18 +1912,25 @@ mod tests {
                 None,
             ),
         ];
-        let locked = HashMap::from([("whatsapp.exe".to_string(), 300)]);
-        let all = build_app_entries(&list, &locked, "", false);
+        let cache = AppLockCache {
+            modes: HashMap::from([("whatsapp.exe".to_string(), 300)]),
+            pw_only: HashSet::from(["whatsapp.exe".to_string(), "notepad.exe".to_string()]),
+        };
+        let all = build_app_entries(&list, &cache, "", false);
         assert_eq!(all.len(), 2);
         assert!(!all[0].unsafe_to_lock);
+        assert!(!all[0].require_password_only);
         assert!(!all[1].unsafe_to_lock);
-        let locked_only = build_app_entries(&list, &locked, "", true);
+        assert!(all[1].require_password_only);
+        let locked_only = build_app_entries(&list, &cache, "", true);
         assert_eq!(locked_only.len(), 1);
         assert_eq!(locked_only[0].name.as_str(), "WhatsApp");
-        let filtered = build_app_entries(&list, &locked, "whats", false);
+        assert!(locked_only[0].require_password_only);
+        let filtered = build_app_entries(&list, &cache, "whats", false);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name.as_str(), "WhatsApp");
         assert!(filtered[0].locked);
+        assert!(filtered[0].require_password_only);
         assert_eq!(filtered[0].grace_seconds, 300);
         assert_eq!(filtered[0].mode_label.as_str(), "5m");
     }
@@ -1650,10 +1951,15 @@ mod tests {
                 None,
             ),
         ];
-        let locked = HashMap::from([("svchost.exe".to_string(), 0)]);
-        let entries = build_app_entries(&list, &locked, "", false);
+        let cache = AppLockCache {
+            modes: HashMap::from([("svchost.exe".to_string(), 0)]),
+            pw_only: HashSet::from(["svchost.exe".to_string()]),
+        };
+        let entries = build_app_entries(&list, &cache, "", false);
         assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|e| e.unsafe_to_lock && !e.locked));
+        assert!(entries
+            .iter()
+            .all(|e| e.unsafe_to_lock && !e.locked && !e.require_password_only));
     }
 
     #[test]
@@ -1705,27 +2011,39 @@ mod tests {
     fn to_folder_entry_formats_relock_labels_in_en_and_ur() {
         for (lang, expect_default) in [(Language::En, "5 minutes"), (Language::Ur, "5 منٹ")] {
             let mgr_s = ManagerStrings::load(lang);
-            let row = to_folder_entry(r"D:\Vault\Notes".to_string(), true, true, 5, "", &mgr_s);
+            let row = to_folder_entry(
+                r"D:\Vault\Notes".to_string(),
+                true,
+                true,
+                5,
+                "",
+                true,
+                &mgr_s,
+            );
             assert_eq!(row.relock_code, 5);
             assert_eq!(row.relock_label.as_str(), expect_default);
             assert!(row.error_text.is_empty());
+            assert!(row.require_password_only);
             let wc = to_folder_entry(
                 r"D:\Vault\Notes".to_string(),
                 true,
                 false,
                 0,
                 "not_found",
+                false,
                 &mgr_s,
             );
             assert_eq!(wc.relock_code, 0);
             assert_eq!(wc.relock_label.as_str(), mgr_s.relock_win_close);
             assert!(!wc.error_text.is_empty());
+            assert!(!wc.require_password_only);
             let never = to_folder_entry(
                 r"D:\Vault\clip.mp4".to_string(),
                 false,
                 true,
                 u16::MAX,
                 "",
+                false,
                 &mgr_s,
             );
             assert_eq!(never.relock_code, i32::from(u16::MAX));

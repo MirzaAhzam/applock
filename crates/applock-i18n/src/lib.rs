@@ -329,6 +329,74 @@ pub struct ManagerStrings {
     pub relock_60m: String,
     /// Auto-relock option: never (manual).
     pub relock_never: String,
+    /// Windows Hello section heading in Security.
+    pub hello_title: String,
+    /// Status text while checking Windows Hello capability.
+    pub hello_status_checking: String,
+    /// Hardware status when Windows Hello is ready.
+    pub hello_hw_available: String,
+    /// Hardware status when no biometric reader or IR camera exists.
+    pub hello_hw_not_present: String,
+    /// Hardware status when Windows Hello is not configured in Windows Settings.
+    pub hello_hw_not_configured: String,
+    /// Hardware status when Windows Hello is disabled by system policy.
+    pub hello_hw_disabled_policy: String,
+    /// Hardware status when biometric sensor is busy.
+    pub hello_hw_busy: String,
+    /// `AppLock` registration status when active.
+    pub hello_reg_active: String,
+    /// `AppLock` registration status when off.
+    pub hello_reg_none: String,
+    /// `AppLock` registration status when previously revoked.
+    pub hello_reg_revoked: String,
+    /// `AppLock` registration status when registered in config but missing/invalid on PC.
+    pub hello_reg_reset_needed: String,
+    /// Label prefix for real WBF enrolled fingerprint count.
+    pub hello_finger_count_prefix: String,
+    /// Helper note reminding user to enter password above before modifying Hello.
+    pub hello_pin_required_note: String,
+    /// Error when clicking Enable/Disable/Auto-prompt without entering PIN/password.
+    pub hello_need_password_first: String,
+    /// Error when trying to enable Hello before setting a password/PIN.
+    pub hello_no_credential_set: String,
+    /// Button label to enable and register Windows Hello.
+    pub hello_enable_btn: String,
+    /// Button label to disable and revoke Windows Hello.
+    pub hello_disable_btn: String,
+    /// Button label to re-register Windows Hello key.
+    pub hello_reregister_btn: String,
+    /// Toggle label for auto-starting Hello when lock popup opens.
+    pub hello_auto_prompt_label: String,
+    /// Status text after registering Hello.
+    pub hello_enabled_ok: String,
+    /// Status text after revoking Hello.
+    pub hello_disabled_ok: String,
+    /// Status text after saving auto-prompt toggle.
+    pub hello_auto_prompt_saved: String,
+    /// Error when Windows rejects `KeyCredentialManager` for missing package identity.
+    pub hello_err_package_id: String,
+    /// Generic registration error message.
+    pub hello_err_register: String,
+    /// Verified MS Learn Windows Settings capabilities/limits note.
+    pub hello_settings_intro: String,
+    /// Button opening `ms-settings:signinoptions`.
+    pub hello_open_signin: String,
+    /// Button opening fingerprint enrollment in Settings.
+    pub hello_open_finger: String,
+    /// Button opening face enrollment in Settings.
+    pub hello_open_face: String,
+    /// Guidance line for Sign-in options.
+    pub hello_hint_signin: String,
+    /// Guidance line for adding another fingerprint.
+    pub hello_hint_finger: String,
+    /// Guidance line for improving facial recognition.
+    pub hello_hint_face: String,
+    /// Honest PIN fallback & security-vs-convenience note in Security UI.
+    pub hello_honest_note: String,
+    /// Short checkbox label on Apps and Folders rows for password-only enforcement.
+    pub hello_require_password_item: String,
+    /// Honest limits tab bullet covering Windows Hello PIN fallback.
+    pub limits_hello: String,
 }
 
 impl ManagerStrings {
@@ -407,7 +475,105 @@ impl ManagerStrings {
         };
         s.load_folder_strings(&map);
         s.load_hidden_strings(&map);
+        s.load_hello_strings(&map);
         s
+    }
+
+    fn load_hello_strings(&mut self, map: &HashMap<String, String>) {
+        let get =
+            |k: &str, fallback: &str| map.get(k).cloned().unwrap_or_else(|| fallback.to_string());
+        self.hello_title = get("mgr_hello_title", "Windows Hello");
+        self.hello_status_checking = get("mgr_hello_status_checking", "Checking Windows Hello...");
+        self.hello_hw_available = get("mgr_hello_hw_available", "Available on this PC");
+        self.hello_hw_not_present = get(
+            "mgr_hello_hw_not_present",
+            "No Windows Hello hardware on this PC",
+        );
+        self.hello_hw_not_configured = get(
+            "mgr_hello_hw_not_configured",
+            "Not set up for this Windows account",
+        );
+        self.hello_hw_disabled_policy =
+            get("mgr_hello_hw_disabled_policy", "Disabled by Windows policy");
+        self.hello_hw_busy = get("mgr_hello_hw_busy", "Windows Hello device is busy");
+        self.hello_reg_active = get(
+            "mgr_hello_reg_active",
+            "Registered for this Windows account",
+        );
+        self.hello_reg_none = get("mgr_hello_reg_none", "Off (not registered)");
+        self.hello_reg_revoked = get("mgr_hello_reg_revoked", "Off (disabled)");
+        self.hello_reg_reset_needed = get(
+            "mgr_hello_reg_reset_needed",
+            "Re-setup required (Windows Hello key changed or removed)",
+        );
+        self.hello_finger_count_prefix = get(
+            "mgr_hello_finger_count_prefix",
+            "Windows fingerprints registered:",
+        );
+        self.hello_pin_required_note = get(
+            "mgr_hello_pin_required_note",
+            "Enter your AppLock PIN or password above to enable, disable, or change Hello.",
+        );
+        self.hello_need_password_first = get(
+            "mgr_hello_need_password_first",
+            "Enter your current PIN or password in the field above first.",
+        );
+        self.hello_no_credential_set = get(
+            "mgr_hello_no_credential_set",
+            "Set a PIN or password before enabling Windows Hello.",
+        );
+        self.hello_enable_btn = get("mgr_hello_enable_btn", "Enable Windows Hello");
+        self.hello_disable_btn = get("mgr_hello_disable_btn", "Disable Windows Hello");
+        self.hello_reregister_btn = get("mgr_hello_reregister_btn", "Re-register");
+        self.hello_auto_prompt_label = get(
+            "mgr_hello_auto_prompt_label",
+            "Auto-start Windows Hello when lock popup opens",
+        );
+        self.hello_enabled_ok = get(
+            "mgr_hello_enabled_ok",
+            "Windows Hello enabled for this Windows account.",
+        );
+        self.hello_disabled_ok = get("mgr_hello_disabled_ok", "Windows Hello disabled.");
+        self.hello_auto_prompt_saved = get(
+            "mgr_hello_auto_prompt_saved",
+            "Windows Hello startup preference saved.",
+        );
+        self.hello_err_package_id = get(
+            "mgr_hello_err_package_id",
+            "Windows rejected Hello key creation without package identity on this system.",
+        );
+        self.hello_err_register = get(
+            "mgr_hello_err_register",
+            "Could not register Windows Hello.",
+        );
+        self.hello_settings_intro = get(
+            "mgr_hello_settings_intro",
+            "Windows manages biometrics in Settings (up to 10 fingerprints per device across Windows 10 and 11). AppLock cannot add or cap them.",
+        );
+        self.hello_open_signin = get("mgr_hello_open_signin", "Sign-in options");
+        self.hello_open_finger = get("mgr_hello_open_finger", "Fingerprint setup");
+        self.hello_open_face = get("mgr_hello_open_face", "Face setup");
+        self.hello_hint_signin = get(
+            "mgr_hello_hint_signin",
+            "Opens Windows Settings > Accounts > Sign-in options.",
+        );
+        self.hello_hint_finger = get(
+            "mgr_hello_hint_finger",
+            "Expand Fingerprint recognition and click Add a finger to add another finger.",
+        );
+        self.hello_hint_face = get(
+            "mgr_hello_hint_face",
+            "Expand Facial recognition and click Improve recognition to add another look.",
+        );
+        self.hello_honest_note = get(
+            "mgr_hello_honest_note",
+            "Windows Hello prompts may also accept your Windows PIN, and AppLock cannot restrict them to biometrics only. Your AppLock password or PIN stays the root of trust, between convenience and security.",
+        );
+        self.hello_require_password_item = get("mgr_hello_require_password_item", "Password only");
+        self.limits_hello = get(
+            "mgr_limits_hello",
+            "Windows Hello prompts are convenience between usability and security: Windows may accept your Windows PIN inside the prompt, and AppLock cannot restrict it to biometrics only. Use Password only on sensitive apps or folders.",
+        );
     }
 
     fn load_hidden_strings(&mut self, map: &HashMap<String, String>) {
@@ -544,6 +710,31 @@ mod tests {
         assert!(Language::Ur.is_rtl());
         assert!(!ManagerStrings::load(Language::En).limits_store.is_empty());
         assert!(!ManagerStrings::load(Language::Ur).limits_store.is_empty());
+        for lang in [Language::En, Language::Ur] {
+            let mgr = ManagerStrings::load(lang);
+            for field in [
+                &mgr.hello_title,
+                &mgr.hello_hw_available,
+                &mgr.hello_hw_not_present,
+                &mgr.hello_hw_not_configured,
+                &mgr.hello_hw_disabled_policy,
+                &mgr.hello_reg_active,
+                &mgr.hello_reg_none,
+                &mgr.hello_reg_reset_needed,
+                &mgr.hello_enable_btn,
+                &mgr.hello_disable_btn,
+                &mgr.hello_reregister_btn,
+                &mgr.hello_auto_prompt_label,
+                &mgr.hello_open_signin,
+                &mgr.hello_open_finger,
+                &mgr.hello_open_face,
+                &mgr.hello_honest_note,
+                &mgr.hello_require_password_item,
+                &mgr.limits_hello,
+            ] {
+                assert!(!field.is_empty());
+            }
+        }
         for lang in [Language::En, Language::Ur] {
             let lock = LockStrings::load(lang);
             for field in [

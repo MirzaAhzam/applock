@@ -16,7 +16,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
 };
 
-use crate::crypto::{verify_cng_rsa_sha256_signature, HelloSigAlg, TestRsaKeyPair};
+use crate::crypto::{
+    fill_random, validate_cng_rsa_public_blob, verify_cng_rsa_sha256_signature, HelloSigAlg,
+    TestRsaKeyPair,
+};
 use crate::to_wide_null;
 
 const S_OK: i32 = 0;
@@ -138,6 +141,76 @@ pub enum HelloSignOutcome {
         hresult: i32,
     },
     /// Unexpected `WinRT` / COM failure (safe fallback to password).
+    Failed {
+        /// Optional `KeyCredentialStatus` code.
+        status: Option<u32>,
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+}
+
+/// Silent metadata check outcome for whether `AppLock.WindowsHello.V1` exists for the current SID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloKeyPresence {
+    /// Enrolled key opens cleanly in `KeyCredentialManager`.
+    Present,
+    /// Key is absent or invalidated in `KeyCredentialManager` (re-setup needed if active in config).
+    NotFound,
+    /// Could not query key presence (`WinRT`/COM error).
+    Failed {
+        /// Optional `KeyCredentialStatus` code.
+        status: Option<u32>,
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+}
+
+/// Outcome of creating and verifying a `AppLock.WindowsHello.V1` credential during Manager setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelloEnrollOutcome {
+    /// Key created, public key exported (`BCRYPT_RSAPUBLIC_BLOB`), and test signature verified.
+    Enrolled {
+        /// Exported `BCRYPT_RSAPUBLIC_BLOB` (`RSA1`).
+        public_key_blob: Vec<u8>,
+        /// Detected CNG signing algorithm (`1 = PKCS1-SHA256`, `2 = PSS-SHA256`).
+        algorithm: u8,
+    },
+    /// User cancelled setup prompt.
+    Cancelled {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Windows rejected key creation because process lacks MSIX/Sparse Package identity (`0x80073D54`).
+    PackageIdentityRequired {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// No biometric hardware available.
+    DeviceNotPresent {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Windows Hello is not configured for this Windows user account.
+    NotConfiguredForUser {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Windows Hello is disabled by system/group policy.
+    DisabledByPolicy {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Biometric sensor is busy.
+    DeviceBusy {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Biometric retry limit exhausted.
+    RetriesExhausted {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Key creation or verification failed unexpectedly.
     Failed {
         /// Optional `KeyCredentialStatus` code.
         status: Option<u32>,
@@ -338,6 +411,178 @@ fn sign_hello_challenge_on_sta(hwnd: isize, challenge: &[u8]) -> HelloSignOutcom
             }
         }
         classify_hello_sign_failure(out.sign_status, out.sign_hr, false)
+    }
+}
+
+/// Silently checks whether the calling user's `AppLock.WindowsHello.V1` key exists in
+/// `KeyCredentialManager` without prompting the user.
+#[must_use]
+pub fn check_hello_key_present() -> HelloKeyPresence {
+    std::thread::spawn(check_hello_key_present_on_sta)
+        .join()
+        .unwrap_or(HelloKeyPresence::Failed {
+            status: None,
+            hresult: -1,
+        })
+}
+
+fn check_hello_key_present_on_sta() -> HelloKeyPresence {
+    let com = ComRuntimeGuard::init_sta();
+    if !com.is_ready() {
+        return HelloKeyPresence::Failed {
+            status: None,
+            hresult: com.init_hr,
+        };
+    }
+    // SAFETY: STA COM is active for this helper thread; opened key ref is released immediately.
+    unsafe {
+        let (o_hr, o_st, o_cred) = key_credential_open_for_hwnd(APPLOCK_HELLO_KEY_NAME, 0);
+        if o_hr >= 0 && o_st == Some(0) && !o_cred.is_null() {
+            com_release(o_cred);
+            return HelloKeyPresence::Present;
+        }
+        if !o_cred.is_null() {
+            com_release(o_cred);
+        }
+        match classify_hello_sign_failure(o_st, o_hr, true) {
+            HelloSignOutcome::KeyNotFoundOrInvalid { .. }
+            | HelloSignOutcome::NotConfiguredForUser { .. } => HelloKeyPresence::NotFound,
+            HelloSignOutcome::Failed { status, hresult } => {
+                HelloKeyPresence::Failed { status, hresult }
+            }
+            other => HelloKeyPresence::Failed {
+                status: None,
+                hresult: match other {
+                    HelloSignOutcome::Cancelled { hresult }
+                    | HelloSignOutcome::DeviceNotPresent { hresult }
+                    | HelloSignOutcome::DisabledByPolicy { hresult }
+                    | HelloSignOutcome::DeviceBusy { hresult }
+                    | HelloSignOutcome::RetriesExhausted { hresult } => hresult,
+                    HelloSignOutcome::Signed { .. }
+                    | HelloSignOutcome::KeyNotFoundOrInvalid { .. }
+                    | HelloSignOutcome::NotConfiguredForUser { .. }
+                    | HelloSignOutcome::Failed { .. } => o_hr,
+                },
+            },
+        }
+    }
+}
+
+/// Creates (or replaces) the calling user's `AppLock.WindowsHello.V1` key, exports its
+/// `BCRYPT_RSAPUBLIC_BLOB`, and verifies the exact signing algorithm with CNG.
+#[must_use]
+pub fn enroll_hello_credential_for_hwnd(hwnd: isize) -> HelloEnrollOutcome {
+    std::thread::spawn(move || enroll_hello_credential_on_sta(hwnd))
+        .join()
+        .unwrap_or(HelloEnrollOutcome::Failed {
+            status: None,
+            hresult: -1,
+        })
+}
+
+fn enroll_hello_credential_on_sta(hwnd: isize) -> HelloEnrollOutcome {
+    let com = ComRuntimeGuard::init_sta();
+    if !com.is_ready() {
+        return HelloEnrollOutcome::Failed {
+            status: None,
+            hresult: com.init_hr,
+        };
+    }
+    let mut challenge = [0_u8; 32];
+    if fill_random(&mut challenge).is_err() {
+        return HelloEnrollOutcome::Failed {
+            status: None,
+            hresult: -1,
+        };
+    }
+    // SAFETY: STA COM is initialized on this dedicated thread and all WinRT pointers are released.
+    unsafe {
+        let (c_hr, c_st, c_cred) =
+            key_credential_request_create_for_hwnd(APPLOCK_HELLO_KEY_NAME, hwnd);
+        if c_hr < 0 || c_st != Some(0) || c_cred.is_null() {
+            if !c_cred.is_null() {
+                com_release(c_cred);
+            }
+            return enroll_error_from_status(c_st, c_hr);
+        }
+        try_initialize_with_window(c_cred, hwnd);
+        let out = key_credential_export_and_sign(c_cred, &challenge);
+        com_release(c_cred);
+        if out.sign_hr < 0 || out.sign_status != Some(0) {
+            let _ = key_credential_delete(APPLOCK_HELLO_KEY_NAME);
+            return enroll_error_from_status(out.sign_status, out.sign_hr);
+        }
+        let (Some(pub_blob), Some(sig)) = (out.pub_blob, out.sig) else {
+            let _ = key_credential_delete(APPLOCK_HELLO_KEY_NAME);
+            return HelloEnrollOutcome::Failed {
+                status: None,
+                hresult: if out.pub_hr < 0 { out.pub_hr } else { -1 },
+            };
+        };
+        if validate_cng_rsa_public_blob(&pub_blob).is_err() {
+            let _ = key_credential_delete(APPLOCK_HELLO_KEY_NAME);
+            return HelloEnrollOutcome::Failed {
+                status: None,
+                hresult: out.pub_hr,
+            };
+        }
+        let Some(algorithm) = detect_matching_alg(&pub_blob, &challenge, &sig) else {
+            let _ = key_credential_delete(APPLOCK_HELLO_KEY_NAME);
+            return HelloEnrollOutcome::Failed {
+                status: None,
+                hresult: -1,
+            };
+        };
+        HelloEnrollOutcome::Enrolled {
+            public_key_blob: pub_blob,
+            algorithm,
+        }
+    }
+}
+
+/// Deletes the calling user's `AppLock.WindowsHello.V1` credential on a dedicated STA thread.
+#[must_use]
+pub fn delete_hello_credential() -> i32 {
+    std::thread::spawn(|| {
+        let com = ComRuntimeGuard::init_sta();
+        if !com.is_ready() {
+            return com.init_hr;
+        }
+        // SAFETY: STA COM is initialized on this helper thread.
+        unsafe { key_credential_delete(APPLOCK_HELLO_KEY_NAME) }
+    })
+    .join()
+    .unwrap_or(-1)
+}
+
+fn enroll_error_from_status(status: Option<u32>, hr: i32) -> HelloEnrollOutcome {
+    const HRESULT_APPMODEL_NO_PACKAGE: i32 = -2_147_009_196; // 0x80073D54
+    if hr == HRESULT_APPMODEL_NO_PACKAGE {
+        return HelloEnrollOutcome::PackageIdentityRequired { hresult: hr };
+    }
+    match classify_hello_sign_failure(status, hr, false) {
+        HelloSignOutcome::Cancelled { hresult } => HelloEnrollOutcome::Cancelled { hresult },
+        HelloSignOutcome::DeviceNotPresent { hresult } => {
+            HelloEnrollOutcome::DeviceNotPresent { hresult }
+        }
+        HelloSignOutcome::NotConfiguredForUser { hresult } => {
+            HelloEnrollOutcome::NotConfiguredForUser { hresult }
+        }
+        HelloSignOutcome::DisabledByPolicy { hresult } => {
+            HelloEnrollOutcome::DisabledByPolicy { hresult }
+        }
+        HelloSignOutcome::DeviceBusy { hresult } => HelloEnrollOutcome::DeviceBusy { hresult },
+        HelloSignOutcome::RetriesExhausted { hresult } => {
+            HelloEnrollOutcome::RetriesExhausted { hresult }
+        }
+        HelloSignOutcome::KeyNotFoundOrInvalid { status, hresult }
+        | HelloSignOutcome::Failed { status, hresult } => {
+            HelloEnrollOutcome::Failed { status, hresult }
+        }
+        HelloSignOutcome::Signed { .. } => HelloEnrollOutcome::Failed {
+            status,
+            hresult: hr,
+        },
     }
 }
 
@@ -1059,6 +1304,13 @@ unsafe fn extract_key_credential_retrieval(op: *mut c_void) -> (i32, Option<u32>
 }
 
 unsafe fn key_credential_request_create(key_name: &str) -> (i32, Option<u32>, *mut c_void) {
+    key_credential_request_create_for_hwnd(key_name, 0)
+}
+
+unsafe fn key_credential_request_create_for_hwnd(
+    key_name: &str,
+    hwnd: isize,
+) -> (i32, Option<u32>, *mut c_void) {
     type ReqCreateFn =
         unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void) -> i32;
     let Ok(name_hstr) = OwnedHString::new(key_name) else {
@@ -1071,6 +1323,7 @@ unsafe fn key_credential_request_create(key_name: &str) -> (i32, Option<u32>, *m
         Ok(f) => f,
         Err(hr) => return (hr, None, ptr::null_mut()),
     };
+    try_initialize_with_window(factory, hwnd);
     let vtbl = *(factory.cast::<*const usize>());
     let req_create = std::mem::transmute::<usize, ReqCreateFn>(*vtbl.add(8));
     let mut op: *mut c_void = ptr::null_mut();
@@ -1410,6 +1663,14 @@ mod tests {
         assert!(matches!(
             classify_hello_sign_failure(Some(6), 0, false),
             HelloSignOutcome::RetriesExhausted { .. }
+        ));
+        assert!(matches!(
+            enroll_error_from_status(None, -2_147_009_196),
+            HelloEnrollOutcome::PackageIdentityRequired { .. }
+        ));
+        assert!(matches!(
+            enroll_error_from_status(Some(3), 0),
+            HelloEnrollOutcome::Cancelled { .. }
         ));
     }
 

@@ -24,6 +24,8 @@ pub enum HelloServiceStatus {
         /// Registered cryptographic algorithm tag (`1 = PKCS1-SHA256`, `2 = PSS-SHA256`).
         algorithm: u8,
     },
+    /// This app or folder is configured to always require master PIN/password.
+    PasswordOnlyRequired,
     /// Service IPC is offline or returned an unexpected error.
     Unavailable,
 }
@@ -96,6 +98,8 @@ pub enum HelloBeginResult {
     },
     /// Calling SID does not have an active registered key.
     NotRegistered,
+    /// Service policy requires master PIN/password for this item.
+    BlockedByPolicy,
     /// Service IPC unreachable or timed out.
     TimeoutOrOffline {
         /// Diagnostic error code.
@@ -310,6 +314,18 @@ pub fn perform_hello_unlock_roundtrip(
                 hide_button: true,
             };
         }
+        HelloBeginResult::BlockedByPolicy => {
+            auth.log_hello_event(
+                "lockui_hello_begin",
+                target_pid,
+                "blocked_password_only",
+                403,
+            );
+            return HelloRoundtripResult::State {
+                ui_state: HelloUiState::Hidden,
+                hide_button: true,
+            };
+        }
         HelloBeginResult::TimeoutOrOffline { code } => {
             auth.log_hello_event("lockui_hello_begin", target_pid, "service_timeout", code);
             return HelloRoundtripResult::State {
@@ -364,8 +380,12 @@ fn finish_signed_hello(
                 i32::from(code),
             );
             HelloRoundtripResult::State {
-                ui_state: HelloUiState::KeyInvalid,
-                hide_button: code == 404,
+                ui_state: if code == 403 {
+                    HelloUiState::Hidden
+                } else {
+                    HelloUiState::KeyInvalid
+                },
+                hide_button: matches!(code, 403 | 404),
             }
         }
         HelloCompleteResult::TimeoutOrOffline { code } => {
@@ -439,7 +459,30 @@ fn retire_cancelled_or_error_hello(
 }
 
 /// Real IPC + `WinRT` implementation of `HelloAuthenticator` used by `applock-lockui`.
-pub struct ServiceHelloAuthenticator;
+pub struct ServiceHelloAuthenticator {
+    target_pid: u32,
+    target_path: Option<String>,
+}
+
+impl ServiceHelloAuthenticator {
+    /// Creates an authenticator targeting an app process (`target_pid`).
+    #[must_use]
+    pub const fn for_app(target_pid: u32) -> Self {
+        Self {
+            target_pid,
+            target_path: None,
+        }
+    }
+
+    /// Creates an authenticator targeting a locked vault folder or file path.
+    #[must_use]
+    pub const fn for_path(path: String) -> Self {
+        Self {
+            target_pid: 0,
+            target_path: Some(path),
+        }
+    }
+}
 
 fn send_ipc_with_timeout(req: &Request, timeout_ms: u32) -> Option<Response> {
     let bytes = req.encode().ok()?;
@@ -495,6 +538,39 @@ impl HelloAuthenticator for ServiceHelloAuthenticator {
             _ => HelloServiceStatus::Unavailable,
         };
 
+        // Enforce per-item "Always require password" policy from service and skip WinRT if blocked.
+        if matches!(service_status, HelloServiceStatus::Active { .. }) {
+            let mut allow_nonce = [0_u8; 16];
+            if fill_random(&mut allow_nonce).is_err() {
+                return HelloCapabilitySnapshot {
+                    service_status: HelloServiceStatus::Unavailable,
+                    key_credential_supported: None,
+                    consent_availability: None,
+                    diag_code: -1,
+                };
+            }
+            let allow_req = Request::CanHelloUnlock {
+                nonce: allow_nonce,
+                target_pid: self.target_pid,
+                path: self.target_path.clone().unwrap_or_default(),
+            };
+            let permitted = matches!(
+                send_ipc_with_timeout(&allow_req, 1000),
+                Some(Response::Ack {
+                    nonce: resp_nonce,
+                    ok: true,
+                }) if resp_nonce == allow_nonce
+            );
+            if !permitted {
+                return HelloCapabilitySnapshot {
+                    service_status: HelloServiceStatus::PasswordOnlyRequired,
+                    key_credential_supported: None,
+                    consent_availability: None,
+                    diag_code: 403,
+                };
+            }
+        }
+
         // Avoid activating WinRT factories if the user has not enabled/registered Hello.
         if !matches!(service_status, HelloServiceStatus::Active { .. }) {
             return HelloCapabilitySnapshot {
@@ -545,6 +621,10 @@ impl HelloAuthenticator for ServiceHelloAuthenticator {
             }
             Some(Response::Error {
                 nonce: resp_nonce,
+                code: 403,
+            }) if resp_nonce == nonce => HelloBeginResult::BlockedByPolicy,
+            Some(Response::Error {
+                nonce: resp_nonce,
                 code: 404,
             }) if resp_nonce == nonce => HelloBeginResult::NotRegistered,
             _ => HelloBeginResult::TimeoutOrOffline { code: 0x5B4 },
@@ -567,13 +647,23 @@ impl HelloAuthenticator for ServiceHelloAuthenticator {
         if fill_random(&mut nonce).is_err() {
             return HelloCompleteResult::TimeoutOrOffline { code: -1 };
         }
-        let req = Request::HelloComplete {
-            nonce,
-            target_pid,
-            challenge,
-            algorithm,
-            outcome_tag,
-            signature: signature.to_vec(),
+        let req = match &self.target_path {
+            Some(path) => Request::HelloUnlockPath {
+                nonce,
+                path: path.clone(),
+                challenge,
+                algorithm,
+                outcome_tag,
+                signature: signature.to_vec(),
+            },
+            None => Request::HelloComplete {
+                nonce,
+                target_pid,
+                challenge,
+                algorithm,
+                outcome_tag,
+                signature: signature.to_vec(),
+            },
         };
         match send_ipc_with_timeout(&req, 2000) {
             Some(Response::CredentialResult {
@@ -705,6 +795,12 @@ mod tests {
                 key_credential_supported: Some(true),
                 consent_availability: Some(0),
                 diag_code: 0,
+            },
+            HelloCapabilitySnapshot {
+                service_status: HelloServiceStatus::PasswordOnlyRequired,
+                key_credential_supported: Some(true),
+                consent_availability: Some(0),
+                diag_code: 403,
             },
             HelloCapabilitySnapshot {
                 service_status: HelloServiceStatus::Unavailable,

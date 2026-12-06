@@ -21,6 +21,8 @@ pub struct LockedApp {
     pub app_id: String,
     /// Locking mode for this app.
     pub mode: LockMode,
+    /// When `true`, Windows Hello is skipped and master PIN/password is required (`v9+`).
+    pub require_password_only: bool,
 }
 
 /// In-memory rules evaluator used on the hot decision path (zero disk/network I/O).
@@ -219,10 +221,12 @@ mod tests {
             LockedApp {
                 app_id: "notepad.exe".to_string(),
                 mode: LockMode::Always,
+                require_password_only: false,
             },
             LockedApp {
                 app_id: "msedge.exe".to_string(),
                 mode: LockMode::Grace { seconds: 300 },
+                require_password_only: true,
             },
         ];
         let mut engine = RuleEngine::from_apps(&apps);
