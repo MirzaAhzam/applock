@@ -61,6 +61,30 @@ pub struct LockStrings {
     pub service_offline: String,
     /// Error shown when credential verified but filesystem unlock failed.
     pub unlock_io_failed: String,
+    /// Secondary button label to trigger Windows Hello unlock.
+    pub hello_button: String,
+    /// Secondary button label while a Windows Hello prompt is active.
+    pub hello_checking: String,
+    /// Guidance text when Windows Hello is ready.
+    pub hello_status_available: String,
+    /// Guidance text while Windows Hello prompt is open.
+    pub hello_status_prompting: String,
+    /// Guidance text after user cancels the Windows Hello prompt.
+    pub hello_status_cancelled: String,
+    /// Guidance text when biometric hardware is absent.
+    pub hello_status_device_not_present: String,
+    /// Guidance text when Windows Hello is not configured in Windows Settings.
+    pub hello_status_not_configured: String,
+    /// Guidance text when Windows Hello is disabled by policy.
+    pub hello_status_disabled_by_policy: String,
+    /// Guidance text when the biometric sensor is busy.
+    pub hello_status_device_busy: String,
+    /// Guidance text when biometric retry attempts are exhausted.
+    pub hello_status_retries_exhausted: String,
+    /// Guidance text when the enrolled key is invalid or requires re-setup.
+    pub hello_status_key_invalid: String,
+    /// Guidance text when service verification times out or fails.
+    pub hello_status_service_timeout: String,
 }
 
 impl LockStrings {
@@ -101,6 +125,48 @@ impl LockStrings {
             unlock_io_failed: get(
                 "unlock_io_failed",
                 "Credential verified, but the item could not be unlocked. Open AppLock Manager and use Repair locked folders.",
+            ),
+            hello_button: get("hello_button", "Use Windows Hello"),
+            hello_checking: get("hello_checking", "Waiting for Hello..."),
+            hello_status_available: get(
+                "hello_status_available",
+                "Use your face, fingerprint, or PIN to unlock.",
+            ),
+            hello_status_prompting: get(
+                "hello_status_prompting",
+                "Look at the camera or touch the fingerprint sensor. You can also type your password.",
+            ),
+            hello_status_cancelled: get(
+                "hello_status_cancelled",
+                "Windows Hello was cancelled. Enter your password or click Use Windows Hello.",
+            ),
+            hello_status_device_not_present: get(
+                "hello_status_device_not_present",
+                "No Windows Hello camera or fingerprint reader was found. Enter your password instead.",
+            ),
+            hello_status_not_configured: get(
+                "hello_status_not_configured",
+                "Windows Hello is not set up in Windows Settings. Enter your password instead.",
+            ),
+            hello_status_disabled_by_policy: get(
+                "hello_status_disabled_by_policy",
+                "Windows Hello is turned off by system policy. Enter your password instead.",
+            ),
+            hello_status_device_busy: get(
+                "hello_status_device_busy",
+                "Windows Hello is busy. Wait a moment or enter your password.",
+            ),
+            hello_status_retries_exhausted: get(
+                "hello_status_retries_exhausted",
+                "Too many failed scans on Windows Hello. Enter your AppLock password instead.",
+            ),
+            hello_status_key_invalid: get(
+                "hello_status_key_invalid",
+                "Windows Hello needs to be set up again in AppLock Manager. Enter your password to unlock.",
+            ),
+            hello_status_service_timeout: get(
+                "hello_status_service_timeout",
+                "Verification timed out or failed. Try Windows Hello again or enter your password.",
             ),
         }
     }
@@ -478,5 +544,24 @@ mod tests {
         assert!(Language::Ur.is_rtl());
         assert!(!ManagerStrings::load(Language::En).limits_store.is_empty());
         assert!(!ManagerStrings::load(Language::Ur).limits_store.is_empty());
+        for lang in [Language::En, Language::Ur] {
+            let lock = LockStrings::load(lang);
+            for field in [
+                &lock.hello_button,
+                &lock.hello_checking,
+                &lock.hello_status_available,
+                &lock.hello_status_prompting,
+                &lock.hello_status_cancelled,
+                &lock.hello_status_device_not_present,
+                &lock.hello_status_not_configured,
+                &lock.hello_status_disabled_by_policy,
+                &lock.hello_status_device_busy,
+                &lock.hello_status_retries_exhausted,
+                &lock.hello_status_key_invalid,
+                &lock.hello_status_service_timeout,
+            ] {
+                assert!(!field.is_empty());
+            }
+        }
     }
 }

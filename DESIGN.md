@@ -65,17 +65,17 @@ Rules:
 ## 5. Screens
 
 ### 5.1 Lock screen (most important)
-- Fixed-size (`420 x 360` logical px, non-resizable), centered in the target app's monitor work area, topmost window. Uses the owner-approved always-dark navy (`#0F111D`) + orange (`#F9A61A` / `#ED8B0E`) palette (`docs/design/lock-popup-reference.png`) in both Windows light and dark themes.
+- Fixed-size (`420 x 372` logical px, non-resizable), centered in the target app's monitor work area, topmost window. Uses the owner-approved always-dark navy (`#0F111D`) + orange (`#F9A61A` / `#ED8B0E`) palette (`docs/design/lock-popup-reference.png`) in both Windows light and dark themes.
 - Windows 11 uses DWM rounded corners (`DWMWCP_ROUND`); Windows 10 falls back cleanly to straight corners without clipping.
 - Top to bottom:
   1. Top-right (top-left in RTL) circular **X** button: accessible name and tooltip `"Cancel and close app"`. Clicking X or pressing `Esc` closes the lock popup and terminates the locked app; it never unlocks.
   2. Top-center shield + lock emblem (orange gradient, static concentric glow ring — no runtime blur).
   3. Brand title `"AppLock"` (`"App"` white, `"Lock"` orange, localized and mirrored in RTL).
   4. 32 px app icon placeholder + subtitle `"Enter your password to unlock <App name>"` (ellipsized if long, fixed height so layout never shifts).
-  5. Password/PIN input field (`44 px` height, orange border, leading lock icon, trailing eye show/hide button with accessible state, mirrored in RTL). Accepts both PIN and password (`"PIN or password"`).
-  6. Full-width orange-gradient `"Unlock"` button (`44 px` height, dark text `#0D0F18` + unlock icon).
-  7. Bottom status line (no decorative tagline or shield-tick badge): empty by default; on wrong attempt shows `"N attempts left before a 30-second wait"` + 120 ms field shake (skipped under reduced motion); on lockout shows live countdown `"Too many attempts. Try again in 0:27."` with input disabled.
-- Focus starts in the field; `Enter` submits; `Esc` cancels; Tab order is field -> eye -> Unlock -> X.
+  5. Password/PIN input field (`44 px` height, orange border, leading lock icon, trailing eye show/hide button with accessible state, mirrored in RTL). Accepts both PIN and password (`"PIN or password"`), and stays enabled while Windows Hello is prompting.
+  6. Action row (`44 px` height): full-width orange-gradient `"Unlock"` button (`#0D0F18` text + unlock icon), or when Windows Hello is enabled, available, and enrolled for the signed-in user, `"Unlock"` beside secondary dark `"Use Windows Hello"` button (`#0B0B13` surface, `#E07A16` border, `#F5F6F8` text, mirrored in RTL).
+  7. Fixed-height bottom status slot (2 lines max, no layout shift): empty when password-only; shows factual Windows Hello guidance (`Available`, `Cancelled`, hardware/policy/timeout states), or `"N attempts left before a 30-second wait"` + 120 ms field shake (skipped under reduced motion), or live lockout countdown `"Too many attempts. Try again in 0:27."`.
+- Focus starts in the field; `Enter` submits; `Esc` cancels; Tab order is field -> eye -> Unlock -> Use Windows Hello (if shown) -> X.
 
 ### 5.2 First-run wizard
 Four steps, one decision per screen: 1) Create PIN or password, 2) Add recovery (Google/Microsoft email), 3) Save recovery codes (copy, print, or save), 4) Choose apps to lock. Show "Step 2 of 4", nothing else decorative. Each step can be revisited from Security settings.

@@ -6,6 +6,8 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod hello;
+
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -19,11 +21,17 @@ use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
 use applock_sys::vault_acl::{normalize_target_path, open_path_in_shell};
 use applock_sys::window::{
-    activate_centered_dialog, configure_lock_overlay_hwnd, find_own_window_hwnd, WindowBounds,
+    activate_centered_dialog, configure_lock_overlay_hwnd, find_own_window_hwnd,
+    prepare_hwnd_for_hello_prompt, restore_lock_hwnd_topmost, WindowBounds,
+};
+use hello::{
+    evaluate_initial_hello_state, message_for_hello_state, perform_hello_unlock_roundtrip,
+    HelloAuthenticator, HelloPromptGate, HelloRoundtripResult, HelloUiState,
+    ServiceHelloAuthenticator,
 };
 
 const LOCK_DIALOG_WIDTH: i32 = 420;
-const LOCK_DIALOG_HEIGHT: i32 = 360;
+const LOCK_DIALOG_HEIGHT: i32 = 372;
 const MAX_ATTEMPTS_BEFORE_CLOSE: u8 = 3;
 
 fn format_subtitle(prefix: &str, app_name: &str) -> String {
@@ -352,9 +360,11 @@ fn run_toggle_path(args: &CliArgs, raw_path: &str) -> ExitCode {
             let mut prompt_args = args.clone();
             prompt_args.app_name = path_display_name(&path);
             let path_for_open = path.clone();
-            let code = run_lockui_with_verifier(&prompt_args, move |secret| {
-                unlock_path_with_service(&path, secret)
-            });
+            let code = run_lockui_with_verifier(
+                &prompt_args,
+                false,
+                move |secret| unlock_path_with_service(&path, secret),
+            );
             if code == ExitCode::SUCCESS && args.open_after_unlock {
                 let _ = open_path_in_shell(std::path::Path::new(&path_for_open));
             }
@@ -371,7 +381,7 @@ fn run_remove_path(args: &CliArgs, raw_path: &str) -> ExitCode {
     }
     let mut prompt_args = args.clone();
     prompt_args.app_name = path_display_name(&path);
-    run_lockui_with_verifier(&prompt_args, move |secret| {
+    run_lockui_with_verifier(&prompt_args, false, move |secret| {
         remove_path_with_service(&path, secret)
     })
 }
@@ -404,9 +414,67 @@ fn run_unlock_all_paths(args: &CliArgs) -> ExitCode {
     } else {
         "All locked items".to_string()
     };
-    run_lockui_with_verifier(&prompt_args, move |secret| {
+    run_lockui_with_verifier(&prompt_args, false, move |secret| {
         unlock_all_paths_with_service(secret, mode_filter)
     })
+}
+
+fn run_bench_m0_worker(with_hello: bool) -> ExitCode {
+    let t0 = Instant::now();
+    let Ok(window) = LockWindow::new() else {
+        return ExitCode::FAILURE;
+    };
+    let args = CliArgs::default();
+    let strings = LockStrings::load(args.lang);
+    configure_initial_window(&window, &args, &strings, None);
+    if with_hello {
+        let _bg = thread::spawn(|| {
+            let _ = ServiceHelloAuthenticator.query_capability();
+        });
+    }
+    slint::Timer::single_shot(Duration::ZERO, || {
+        let _ = slint::quit_event_loop();
+    });
+    if window.run().is_err() {
+        return ExitCode::FAILURE;
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("{elapsed_ms:.2}");
+    ExitCode::SUCCESS
+}
+
+fn run_bench_m0() -> ExitCode {
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::FAILURE;
+    };
+    let run_sample = |mode: &str| -> Option<f64> {
+        let out = std::process::Command::new(&exe)
+            .args(["--bench-m0-worker", mode])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .lines()
+            .last()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+    };
+    let Some(base_ms) = run_sample("baseline") else {
+        eprintln!("lockui --bench-m0 failed (baseline worker)");
+        return ExitCode::FAILURE;
+    };
+    let Some(hello_ms) = run_sample("hello") else {
+        eprintln!("lockui --bench-m0 failed (hello worker)");
+        return ExitCode::FAILURE;
+    };
+    println!(
+        "lockui M0 cold_start_before_ms={base_ms:.2} cold_start_after_hello_ms={hello_ms:.2} budget_ms=150"
+    );
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -414,6 +482,13 @@ fn main() -> ExitCode {
     if raw_args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if let Some(pos) = raw_args.iter().position(|a| a == "--bench-m0-worker") {
+        let with_hello = raw_args.get(pos + 1).is_some_and(|m| m == "hello");
+        return run_bench_m0_worker(with_hello);
+    }
+    if raw_args.iter().any(|a| a == "--bench-m0") {
+        return run_bench_m0();
     }
     let args = parse_args(raw_args);
     if args.unlock_all_paths {
@@ -428,7 +503,12 @@ fn main() -> ExitCode {
     run_lockui(&args)
 }
 
-fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockStrings) {
+fn configure_initial_window(
+    window: &LockWindow,
+    args: &CliArgs,
+    strings: &LockStrings,
+    hello_ctrl: Option<Arc<HelloUiController>>,
+) {
     let tokens = window.global::<Tokens>();
     tokens.set_dark_mode(args.dark);
     tokens.set_rtl(args.lang.is_rtl());
@@ -441,6 +521,9 @@ fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockS
             .map_or(96, |w| dpi_from_scale_factor(w.window().scale_factor()));
         if let Some(hwnd) = find_own_window_hwnd() {
             activate_centered_dialog(hwnd, target_pt, LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT, dpi);
+        }
+        if let Some(ctrl) = hello_ctrl {
+            spawn_hello_startup_probe(ctrl);
         }
     });
 
@@ -455,6 +538,8 @@ fn configure_initial_window(window: &LockWindow, args: &CliArgs, strings: &LockS
     window.set_cancel_label(strings.cancel_button.clone().into());
     window.set_show_password_label(strings.show_password_label.clone().into());
     window.set_hide_password_label(strings.hide_password_label.clone().into());
+    window.set_hello_label(strings.hello_button.clone().into());
+    window.set_hello_checking_label(strings.hello_checking.clone().into());
 }
 
 thread_local! {
@@ -469,6 +554,7 @@ fn start_lockout_countdown(
 ) {
     let deadline = Instant::now() + Duration::from_secs(lockout_remaining_secs);
     w.set_is_locked_out(true);
+    w.set_status_is_error(true);
     w.set_shake_toggle(!w.get_shake_toggle());
     w.set_error_text(format_lockout_countdown(lockout_remaining_secs, strings).into());
 
@@ -528,28 +614,152 @@ fn handle_verify_outcome(
             }
             let remaining = MAX_ATTEMPTS_BEFORE_CLOSE.saturating_sub(attempts);
             w.set_is_locked_out(false);
+            w.set_status_is_error(true);
             w.set_shake_toggle(!w.get_shake_toggle());
             w.set_error_text(format_attempts_left(remaining, strings_bg).into());
         }
         VerifyOutcome::UnlockIoFailed => {
             w.set_is_locked_out(false);
+            w.set_status_is_error(true);
             w.set_shake_toggle(!w.get_shake_toggle());
             w.set_error_text(strings_bg.unlock_io_failed.clone().into());
         }
         VerifyOutcome::ServiceUnavailable => {
             w.set_is_locked_out(false);
+            w.set_status_is_error(true);
             w.set_shake_toggle(!w.get_shake_toggle());
             w.set_error_text(strings_bg.service_offline.clone().into());
         }
     }
 }
 
-fn run_lockui(args: &CliArgs) -> ExitCode {
-    let target_pid = args.pid;
-    run_lockui_with_verifier(args, move |secret| verify_with_service(target_pid, secret))
+struct HelloUiController {
+    weak_ui: slint::Weak<LockWindow>,
+    unlocked: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    gate: Arc<HelloPromptGate>,
+    auth: Arc<dyn HelloAuthenticator>,
+    strings: LockStrings,
+    target_pid: u32,
 }
 
-fn run_lockui_with_verifier<F>(args: &CliArgs, verifier: F) -> ExitCode
+fn spawn_hello_startup_probe(ctrl: Arc<HelloUiController>) {
+    thread::spawn(move || {
+        let snap = ctrl.auth.query_capability();
+        let plan = evaluate_initial_hello_state(snap);
+        ctrl.auth.log_hello_event(
+            "lockui_hello_startup",
+            ctrl.target_pid,
+            if plan.button_visible {
+                "available"
+            } else {
+                "hidden_or_unavailable"
+            },
+            snap.diag_code,
+        );
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = ctrl.weak_ui.upgrade() else {
+                return;
+            };
+            if ctrl.unlocked.load(Ordering::Acquire) || ctrl.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            w.set_hello_visible(plan.button_visible);
+            if plan.ui_state != HelloUiState::Hidden
+                && !w.get_busy()
+                && !w.get_is_locked_out()
+                && w.get_error_text().is_empty()
+            {
+                w.set_status_is_error(plan.ui_state != HelloUiState::Available);
+                w.set_error_text(message_for_hello_state(plan.ui_state, &ctrl.strings).into());
+            }
+            if plan.button_visible
+                && !w.get_busy()
+                && !w.get_is_locked_out()
+                && ctrl.gate.claim_auto_prompt(plan.auto_prompt)
+            {
+                launch_hello_prompt(ctrl, &w);
+            }
+        });
+    });
+}
+
+fn launch_hello_prompt(ctrl: Arc<HelloUiController>, w: &LockWindow) {
+    w.set_hello_busy(true);
+    w.set_status_is_error(false);
+    w.set_error_text(message_for_hello_state(HelloUiState::Prompting, &ctrl.strings).into());
+    let hwnd = find_own_window_hwnd().unwrap_or(0);
+    prepare_hwnd_for_hello_prompt(hwnd);
+
+    thread::spawn(move || {
+        let result = perform_hello_unlock_roundtrip(ctrl.auth.as_ref(), hwnd, ctrl.target_pid);
+        let _ = slint::invoke_from_event_loop(move || {
+            ctrl.gate.finish_prompt();
+            let Some(w) = ctrl.weak_ui.upgrade() else {
+                return;
+            };
+            restore_lock_hwnd_topmost(hwnd);
+            w.set_hello_busy(false);
+            w.invoke_focus_pin_field();
+            if ctrl.unlocked.load(Ordering::Acquire) || ctrl.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            apply_hello_roundtrip_result(&ctrl, &w, result);
+        });
+    });
+}
+
+fn apply_hello_roundtrip_result(
+    ctrl: &Arc<HelloUiController>,
+    w: &LockWindow,
+    result: HelloRoundtripResult,
+) {
+    match result {
+        HelloRoundtripResult::Unlocked => {
+            ctrl.unlocked.store(true, Ordering::Release);
+            w.set_error_text(String::new().into());
+            w.set_unlocking_fade(true);
+            let _ = slint::quit_event_loop();
+        }
+        HelloRoundtripResult::LockedOut { remaining_secs } => {
+            start_lockout_countdown(w, ctrl.weak_ui.clone(), remaining_secs, &ctrl.strings);
+        }
+        HelloRoundtripResult::State {
+            ui_state,
+            hide_button,
+        } => {
+            if hide_button {
+                w.set_hello_visible(false);
+            }
+            if !w.get_is_locked_out() && !w.get_busy() {
+                w.set_status_is_error(!matches!(
+                    ui_state,
+                    HelloUiState::Available | HelloUiState::Cancelled | HelloUiState::Prompting
+                ));
+                w.set_error_text(message_for_hello_state(ui_state, &ctrl.strings).into());
+            }
+        }
+    }
+}
+
+fn exit_code_for_flags(unlocked: bool, cancelled: bool) -> ExitCode {
+    if unlocked {
+        ExitCode::SUCCESS
+    } else if cancelled {
+        ExitCode::from(2)
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run_lockui(args: &CliArgs) -> ExitCode {
+    let target_pid = args.pid;
+    run_lockui_with_verifier(args, true, move |secret| {
+        verify_with_service(target_pid, secret)
+    })
+}
+
+fn run_lockui_with_verifier<F>(args: &CliArgs, enable_hello: bool, verifier: F) -> ExitCode
 where
     F: Fn(&str) -> VerifyOutcome + Send + Sync + 'static,
 {
@@ -559,22 +769,41 @@ where
         return ExitCode::FAILURE;
     };
 
-    configure_initial_window(&window, args, &strings);
-
     let current_bounds = Arc::new(Mutex::new(args.bounds.unwrap_or(WindowBounds {
         left: 100,
         top: 100,
-        width: 420,
-        height: 290,
+        width: LOCK_DIALOG_WIDTH,
+        height: LOCK_DIALOG_HEIGHT,
     })));
-
-    if let Some(pipe_name) = args.overlay_pipe.clone() {
-        spawn_overlay_listener(&window, pipe_name, Arc::clone(&current_bounds));
-    }
 
     let unlocked = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let failed_attempts = Arc::new(AtomicU8::new(0));
+    let hello_gate = Arc::new(HelloPromptGate::new());
+
+    if let Some(pipe_name) = args.overlay_pipe.clone() {
+        spawn_overlay_listener(
+            &window,
+            pipe_name,
+            Arc::clone(&current_bounds),
+            Arc::clone(&hello_gate),
+        );
+    }
+
+    let hello_ctrl = enable_hello.then(|| {
+        Arc::new(HelloUiController {
+            weak_ui: window.as_weak(),
+            unlocked: Arc::clone(&unlocked),
+            cancelled: Arc::clone(&cancelled),
+            gate: Arc::clone(&hello_gate),
+            auth: Arc::new(ServiceHelloAuthenticator),
+            strings: strings.clone(),
+            target_pid: args.pid,
+        })
+    });
+
+    configure_initial_window(&window, args, &strings, hello_ctrl.clone());
+
     let verifier = Arc::new(verifier);
     let weak = window.as_weak();
     let unlocked_cb = Arc::clone(&unlocked);
@@ -588,12 +817,14 @@ where
             return;
         };
         if secret.is_empty() {
+            w.set_status_is_error(true);
             w.set_shake_toggle(!w.get_shake_toggle());
             w.set_error_text(strings_cb.wrong_credential.clone().into());
             return;
         }
 
         w.set_busy(true);
+        w.set_status_is_error(true);
         w.set_error_text(String::new().into());
         let secret_owned = secret.to_string();
         w.set_secret_input(String::new().into());
@@ -620,6 +851,18 @@ where
         });
     });
 
+    if let Some(ctrl_manual) = hello_ctrl {
+        window.on_hello_requested(move || {
+            let Some(w) = ctrl_manual.weak_ui.upgrade() else {
+                return;
+            };
+            if w.get_busy() || w.get_is_locked_out() || !ctrl_manual.gate.try_enter_prompt() {
+                return;
+            }
+            launch_hello_prompt(Arc::clone(&ctrl_manual), &w);
+        });
+    }
+
     let cancelled_close = Arc::clone(&cancelled);
     window.window().on_close_requested(move || {
         cancelled_close.store(true, Ordering::Release);
@@ -636,19 +879,17 @@ where
         return ExitCode::FAILURE;
     }
 
-    if unlocked.load(Ordering::Acquire) {
-        ExitCode::SUCCESS
-    } else if cancelled.load(Ordering::Acquire) {
-        ExitCode::from(2)
-    } else {
-        ExitCode::FAILURE
-    }
+    exit_code_for_flags(
+        unlocked.load(Ordering::Acquire),
+        cancelled.load(Ordering::Acquire),
+    )
 }
 
 fn spawn_overlay_listener(
     window: &LockWindow,
     pipe_name: String,
     bounds_state: Arc<Mutex<WindowBounds>>,
+    hello_gate: Arc<HelloPromptGate>,
 ) {
     let weak_win = window.as_weak();
     thread::spawn(move || {
@@ -661,7 +902,7 @@ fn spawn_overlay_listener(
             }
             if let Ok(frame) = server.read_frame() {
                 if let Ok(update) = OverlayUpdate::decode(&frame) {
-                    apply_overlay_update(&weak_win, &bounds_state, update);
+                    apply_overlay_update(&weak_win, &bounds_state, &hello_gate, update);
                 }
             }
             server.disconnect();
@@ -672,6 +913,7 @@ fn spawn_overlay_listener(
 fn apply_overlay_update(
     weak_win: &slint::Weak<LockWindow>,
     bounds_state: &Arc<Mutex<WindowBounds>>,
+    hello_gate: &Arc<HelloPromptGate>,
     update: OverlayUpdate,
 ) {
     let visible = update.visibility == WindowVisibility::Visible;
@@ -685,8 +927,12 @@ fn apply_overlay_update(
         None
     };
     let weak_ui = weak_win.clone();
+    let gate_ui = Arc::clone(hello_gate);
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = weak_ui.upgrade() {
+            if gate_ui.is_in_flight() {
+                return;
+            }
             let dpi = dpi_from_scale_factor(w.window().scale_factor());
             if let Some(hwnd) = find_own_window_hwnd() {
                 if visible {
@@ -781,7 +1027,7 @@ mod tests {
         let long_name = "VeryLongApplicationName".repeat(6);
         let parsed = parse_args(["--app".to_string(), long_name.clone()]);
         assert_eq!(parsed.app_name, long_name);
-        assert_eq!((LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT), (420, 360));
+        assert_eq!((LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT), (420, 372));
         assert_eq!(dpi_from_scale_factor(1.0), 96);
         assert_eq!(dpi_from_scale_factor(1.5), 144);
         assert_eq!(dpi_from_scale_factor(2.0), 192);
@@ -849,7 +1095,27 @@ mod tests {
             assert!(!s.attempts_left_plural_suffix.is_empty());
             assert!(!s.lockout_prefix.is_empty());
             assert!(!s.service_offline.is_empty());
+            assert!(!s.hello_button.is_empty());
+            assert!(!s.hello_checking.is_empty());
+            assert!(!s.hello_status_available.is_empty());
+            assert!(!s.hello_status_prompting.is_empty());
+            assert!(!s.hello_status_cancelled.is_empty());
+            assert!(!s.hello_status_device_not_present.is_empty());
+            assert!(!s.hello_status_not_configured.is_empty());
+            assert!(!s.hello_status_disabled_by_policy.is_empty());
+            assert!(!s.hello_status_device_busy.is_empty());
+            assert!(!s.hello_status_retries_exhausted.is_empty());
+            assert!(!s.hello_status_key_invalid.is_empty());
+            assert!(!s.hello_status_service_timeout.is_empty());
         }
+    }
+
+    #[test]
+    fn esc_cancel_and_password_unlock_exit_codes_remain_distinct() {
+        assert_eq!(exit_code_for_flags(true, false), ExitCode::SUCCESS);
+        assert_eq!(exit_code_for_flags(true, true), ExitCode::SUCCESS);
+        assert_eq!(exit_code_for_flags(false, true), ExitCode::from(2));
+        assert_eq!(exit_code_for_flags(false, false), ExitCode::FAILURE);
     }
 
     #[test]

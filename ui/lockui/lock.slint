@@ -2,6 +2,159 @@ import { Tokens } from "../tokens.slint";
 
 export { Tokens }
 
+component UnlockButton inherits FocusScope {
+    in property <bool> busy: false;
+    in property <bool> is-locked-out: false;
+    in property <string> label: "Unlock";
+    in property <string> checking-label: "Checking...";
+    callback activated();
+
+    height: Tokens.lock-button-height;
+    enabled: !root.busy && !root.is-locked-out;
+    accessible-role: button;
+    accessible-label: root.busy ? root.checking-label : root.label;
+
+    key-pressed(event) => {
+        if ((event.text == Key.Return || event.text == Key.Space) && !root.busy && !root.is-locked-out) {
+            root.activated();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: Tokens.lock-radius-control;
+        background: (root.busy || root.is-locked-out)
+            ? Tokens.lock-border-subtle
+            : (btn-touch.pressed
+                ? Tokens.lock-accent-to
+                : @linear-gradient(90deg, Tokens.lock-accent-from 0%, Tokens.lock-accent-to 100%));
+        border-width: root.has-focus ? Tokens.focus-ring : 0px;
+        border-color: Tokens.lock-text;
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: Tokens.space-sm;
+            padding-left: Tokens.space-sm;
+            padding-right: Tokens.space-sm;
+
+            Rectangle {
+                width: 18px;
+                height: parent.height;
+
+                Path {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 18px;
+                    height: 18px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    fill: (root.busy || root.is-locked-out) ? Tokens.lock-text-muted : Tokens.lock-on-accent;
+                    commands: "M 17 10 H 10 V 8 C 10 6.9 10.9 6 12 6 C 13.1 6 14 6.9 14 8 H 16 C 16 5.8 14.2 4 12 4 C 9.8 4 8 5.8 8 8 V 10 H 7 C 5.9 10 5 10.9 5 12 V 19 C 5 20.1 5.9 21 7 21 H 17 C 18.1 21 19 20.1 19 19 V 12 C 19 10.9 18.1 10 17 10 Z";
+                }
+            }
+
+            Text {
+                text: root.busy ? root.checking-label : root.label;
+                color: (root.busy || root.is-locked-out) ? Tokens.lock-text-muted : Tokens.lock-on-accent;
+                font-size: Tokens.font-body;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        btn-touch := TouchArea {
+            mouse-cursor: (root.busy || root.is-locked-out) ? default : pointer;
+            clicked => {
+                if (!root.busy && !root.is-locked-out) {
+                    root.activated();
+                }
+            }
+        }
+    }
+}
+
+component HelloButton inherits FocusScope {
+    in property <bool> busy: false;
+    in property <bool> hello-busy: false;
+    in property <bool> is-locked-out: false;
+    in property <string> label: "Use Windows Hello";
+    in property <string> checking-label: "Waiting for Hello...";
+    callback activated();
+
+    height: Tokens.lock-button-height;
+    enabled: !root.busy && !root.hello-busy && !root.is-locked-out;
+    accessible-role: button;
+    accessible-label: root.hello-busy ? root.checking-label : root.label;
+
+    key-pressed(event) => {
+        if ((event.text == Key.Return || event.text == Key.Space) && root.enabled) {
+            root.activated();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: Tokens.lock-radius-control;
+        background: !root.enabled
+            ? Tokens.lock-surface
+            : (hello-touch.pressed
+                ? Tokens.lock-bg
+                : (hello-touch.has-hover ? Tokens.lock-border-subtle : Tokens.lock-surface));
+        border-width: root.has-focus ? Tokens.focus-ring : 1px;
+        border-color: root.has-focus
+            ? Tokens.lock-accent-from
+            : (root.enabled ? Tokens.lock-border : Tokens.lock-border-subtle);
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: Tokens.space-sm;
+            padding-left: Tokens.space-sm;
+            padding-right: Tokens.space-sm;
+
+            Rectangle {
+                width: 18px;
+                height: parent.height;
+
+                Path {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 18px;
+                    height: 18px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    fill: root.enabled ? Tokens.lock-accent-from : Tokens.lock-text-muted;
+                    commands: "M 12 3 C 7.6 3 4 6.6 4 11 V 13 H 6 V 11 C 6 7.7 8.7 5 12 5 C 15.3 5 18 7.7 18 11 V 14 H 20 V 11 C 20 6.6 16.4 3 12 3 Z M 12 7 C 9.8 7 8 8.8 8 11 V 16 H 10 V 11 C 10 9.9 10.9 9 12 9 C 13.1 9 14 9.9 14 11 V 18 H 16 V 11 C 16 8.8 14.2 7 12 7 Z M 11 12 V 19 H 13 V 12 H 11 Z";
+                }
+            }
+
+            Text {
+                text: root.hello-busy ? root.checking-label : root.label;
+                color: root.enabled ? Tokens.lock-text : Tokens.lock-text-muted;
+                font-size: Tokens.font-body;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        hello-touch := TouchArea {
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => {
+                if (root.enabled) {
+                    root.activated();
+                }
+            }
+        }
+    }
+}
+
 export component LockWindow inherits Window {
     in property <string> app-name: "App";
     in property <string> title-prefix: "App";
@@ -13,16 +166,26 @@ export component LockWindow inherits Window {
     in property <string> cancel-label: "Cancel and close app";
     in property <string> show-password-label: "Show password";
     in property <string> hide-password-label: "Hide password";
+    in property <string> hello-label: "Use Windows Hello";
+    in property <string> hello-checking-label: "Waiting for Hello...";
     in-out property <string> secret-input: "";
     in-out property <string> error-text: "";
+    in-out property <bool> status-is-error: true;
     in-out property <bool> busy: false;
     in-out property <bool> is-locked-out: false;
+    in-out property <bool> hello-visible: false;
+    in-out property <bool> hello-busy: false;
     in-out property <bool> show-password: false;
     in-out property <bool> shake-toggle: false;
     in-out property <bool> unlocking-fade: false;
 
     callback unlock-submitted(string);
+    callback hello-requested();
     callback cancelled();
+
+    public function focus-pin-field() {
+        pin-field.focus();
+    }
 
     title: title-prefix + title-suffix;
     no-frame: true;
@@ -371,81 +534,67 @@ export component LockWindow inherits Window {
                     }
                 }
 
-                // Full-width Unlock button (tab stop #3).
-                unlock-btn := FocusScope {
+                // Action row: primary Unlock button, plus secondary Use Windows Hello button when active.
+                HorizontalLayout {
                     height: Tokens.lock-button-height;
-                    enabled: !root.busy && !root.is-locked-out;
-                    accessible-role: button;
-                    accessible-label: root.busy ? root.checking-label : root.unlock-label;
+                    spacing: Tokens.space-sm;
 
-                    key-pressed(event) => {
-                        if ((event.text == Key.Return || event.text == Key.Space) && !root.busy && !root.is-locked-out) {
+                    if (!Tokens.rtl): UnlockButton {
+                        horizontal-stretch: root.hello-visible ? 0.85 : 1.0;
+                        busy: root.busy;
+                        is-locked-out: root.is-locked-out;
+                        label: root.unlock-label;
+                        checking-label: root.checking-label;
+                        activated => {
                             root.unlock-submitted(root.secret-input);
-                            return accept;
                         }
-                        reject
                     }
 
-                    Rectangle {
-                        width: parent.width;
-                        height: parent.height;
-                        border-radius: Tokens.lock-radius-control;
-                        background: (root.busy || root.is-locked-out)
-                            ? Tokens.lock-border-subtle
-                            : (unlock-touch.pressed
-                                ? Tokens.lock-accent-to
-                                : @linear-gradient(90deg, Tokens.lock-accent-from 0%, Tokens.lock-accent-to 100%));
-                        border-width: unlock-btn.has-focus ? Tokens.focus-ring : 0px;
-                        border-color: Tokens.lock-text;
-
-                        HorizontalLayout {
-                            alignment: center;
-                            spacing: Tokens.space-sm;
-
-                            Rectangle {
-                                width: 18px;
-                                height: parent.height;
-
-                                Path {
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    width: 18px;
-                                    height: 18px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    fill: (root.busy || root.is-locked-out) ? Tokens.lock-text-muted : Tokens.lock-on-accent;
-                                    commands: "M 17 10 H 10 V 8 C 10 6.9 10.9 6 12 6 C 13.1 6 14 6.9 14 8 H 16 C 16 5.8 14.2 4 12 4 C 9.8 4 8 5.8 8 8 V 10 H 7 C 5.9 10 5 10.9 5 12 V 19 C 5 20.1 5.9 21 7 21 H 17 C 18.1 21 19 20.1 19 19 V 12 C 19 10.9 18.1 10 17 10 Z";
-                                }
-                            }
-
-                            Text {
-                                text: root.busy ? root.checking-label : root.unlock-label;
-                                color: (root.busy || root.is-locked-out) ? Tokens.lock-text-muted : Tokens.lock-on-accent;
-                                font-size: Tokens.font-body;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
+                    if (!Tokens.rtl && root.hello-visible): HelloButton {
+                        horizontal-stretch: 1.15;
+                        busy: root.busy;
+                        hello-busy: root.hello-busy;
+                        is-locked-out: root.is-locked-out;
+                        label: root.hello-label;
+                        checking-label: root.hello-checking-label;
+                        activated => {
+                            root.hello-requested();
                         }
+                    }
 
-                        unlock-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                if (!root.busy && !root.is-locked-out) {
-                                    root.unlock-submitted(root.secret-input);
-                                }
-                            }
+                    if (Tokens.rtl && root.hello-visible): HelloButton {
+                        horizontal-stretch: 1.15;
+                        busy: root.busy;
+                        hello-busy: root.hello-busy;
+                        is-locked-out: root.is-locked-out;
+                        label: root.hello-label;
+                        checking-label: root.hello-checking-label;
+                        activated => {
+                            root.hello-requested();
+                        }
+                    }
+
+                    if (Tokens.rtl): UnlockButton {
+                        horizontal-stretch: root.hello-visible ? 0.85 : 1.0;
+                        busy: root.busy;
+                        is-locked-out: root.is-locked-out;
+                        label: root.unlock-label;
+                        checking-label: root.checking-label;
+                        activated => {
+                            root.unlock-submitted(root.secret-input);
                         }
                     }
                 }
 
-                // Bottom status area: strictly real measured attempts/lockout/service-offline, otherwise empty.
+                // Fixed two-line status slot (zero height change when Hello or error text appears).
                 Text {
-                    height: 20px;
+                    height: 36px;
                     text: root.error-text;
-                    color: Tokens.lock-danger;
+                    color: root.status-is-error ? Tokens.lock-danger : Tokens.lock-text;
                     font-size: Tokens.font-caption;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                    wrap: word-wrap;
                     overflow: elide;
                 }
             }

@@ -1787,7 +1787,8 @@ fn dispatch_extra_request(
         | Request::HelloComplete { .. }
         | Request::HelloRegister { .. }
         | Request::HelloRevoke { .. }
-        | Request::HelloStatus { .. } => handle_hello_request(state, caller_sid, req),
+        | Request::HelloStatus { .. }
+        | Request::HelloSetAutoPrompt { .. } => handle_hello_request(state, caller_sid, req),
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -1843,6 +1844,11 @@ fn handle_hello_request(
             handle_hello_revoke_at(state, nonce, &secret, caller_sid, now)
         }
         Request::HelloStatus { nonce } => handle_hello_status_at(state, nonce, caller_sid),
+        Request::HelloSetAutoPrompt {
+            nonce,
+            secret,
+            enabled,
+        } => handle_hello_set_auto_prompt_at(state, nonce, &secret, enabled, now),
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -2289,6 +2295,57 @@ fn handle_hello_status_at(
         revoked,
         created_unix_secs,
         algorithm,
+        auto_prompt: guard.config.hello_auto_prompt,
+    }
+}
+
+fn handle_hello_set_auto_prompt_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    secret: &[u8],
+    enabled: bool,
+    now: u64,
+) -> Response {
+    let (allowed, lockout_remaining_secs) = verify_and_update_at(state, secret, None, now);
+    if !allowed {
+        log_hello_diag(
+            state,
+            "hello_set_auto_prompt",
+            0,
+            "password_denied",
+            0x8007_0005,
+        );
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs,
+        };
+    }
+    let Ok(mut guard) = state.lock() else {
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: 0,
+        };
+    };
+    guard.config.hello_auto_prompt = enabled;
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    let _ = save_atomic(&path_clone, &cfg_clone);
+    guard.log_diag(
+        "hello_set_auto_prompt",
+        0,
+        "hello",
+        None,
+        "windows_hello",
+        None,
+        if enabled { "enabled" } else { "disabled" },
+        0,
+    );
+    Response::CredentialResult {
+        nonce,
+        allowed: true,
+        lockout_remaining_secs: 0,
     }
 }
 
@@ -4368,8 +4425,25 @@ mod tests {
             handle_hello_status_at(&state, nonce, sid_a),
             Response::HelloStatusInfo {
                 registered: true,
+                auto_prompt: true,
                 ..
             }
+        ));
+        assert!(matches!(
+            handle_hello_set_auto_prompt_at(&state, nonce, b"4321", false, 1_001),
+            Response::CredentialResult { allowed: true, .. }
+        ));
+        assert!(matches!(
+            handle_hello_status_at(&state, nonce, sid_a),
+            Response::HelloStatusInfo {
+                registered: true,
+                auto_prompt: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            handle_hello_set_auto_prompt_at(&state, nonce, b"4321", true, 1_001),
+            Response::CredentialResult { allowed: true, .. }
         ));
         assert!(matches!(
             handle_hello_status_at(&state, nonce, sid_b),

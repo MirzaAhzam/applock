@@ -8,7 +8,7 @@ use std::mem::zeroed;
 use std::ptr;
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HMODULE};
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HMODULE, HWND};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -66,6 +66,85 @@ const IID_IASYNC_INFO: GUID = GUID {
     data3: 0x0000,
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
+
+const IID_IINITIALIZE_WITH_WINDOW: GUID = GUID {
+    data1: 0x3E68_D4BD,
+    data2: 0x7135,
+    data3: 0x4D10,
+    data4: [0x80, 0x18, 0x9F, 0xB6, 0xD9, 0xF3, 0x3F, 0xA1],
+};
+
+/// Production key name used by `AppLock` in Windows `KeyCredentialManager`.
+pub const APPLOCK_HELLO_KEY_NAME: &str = "AppLock.WindowsHello.V1";
+
+/// Fast startup capability snapshot for lock UI (skips `winbio.dll` driver enumeration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelloFastCapability {
+    /// `HRESULT` from querying `KeyCredentialManager.IsSupportedAsync`.
+    pub key_credential_hr: i32,
+    /// Result of `KeyCredentialManager.IsSupportedAsync`.
+    pub key_credential_supported: Option<bool>,
+    /// `HRESULT` from querying `UserConsentVerifier.CheckAvailabilityAsync`.
+    pub consent_verifier_hr: i32,
+    /// `UserConsentVerifierAvailability` (`0=Available, 1=DeviceNotPresent, 2=NotConfiguredForUser, 3=DisabledByPolicy, 4=DeviceBusy`).
+    pub consent_verifier_availability: Option<u32>,
+}
+
+/// Outcome of requesting a Windows Hello signature on the lock screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelloSignOutcome {
+    /// Signature obtained from `KeyCredential.RequestSignAsync`.
+    Signed {
+        /// Raw RSA signature bytes.
+        signature: Vec<u8>,
+        /// CNG algorithm matched locally against the exported public key, if checked (`1` or `2`).
+        detected_algorithm: Option<u8>,
+    },
+    /// User cancelled the Windows Hello prompt or chose password instead.
+    Cancelled {
+        /// Diagnostic `HRESULT` (or `0`).
+        hresult: i32,
+    },
+    /// Enrolled key was missing (`NotFound`), invalidated, or unusable; re-setup is required.
+    KeyNotFoundOrInvalid {
+        /// Optional `KeyCredentialStatus` code.
+        status: Option<u32>,
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Hardware/biometric sensor is not present on this device or session.
+    DeviceNotPresent {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Windows Hello is not configured for the signed-in Windows user.
+    NotConfiguredForUser {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Windows Hello is disabled by system/group policy.
+    DisabledByPolicy {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Biometric hardware is busy with another request.
+    DeviceBusy {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Too many failed biometric attempts; device requires PIN/password fallback.
+    RetriesExhausted {
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+    /// Unexpected `WinRT` / COM failure (safe fallback to password).
+    Failed {
+        /// Optional `KeyCredentialStatus` code.
+        status: Option<u32>,
+        /// Diagnostic `HRESULT`.
+        hresult: i32,
+    },
+}
 
 /// Diagnostic snapshot of Windows Hello capabilities on the current machine & session.
 #[derive(Debug, Clone)]
@@ -176,6 +255,177 @@ struct WinBioUnitSchema {
 }
 
 type FarProc = unsafe extern "system" fn() -> isize;
+
+/// Probes `KeyCredentialManager.IsSupportedAsync` and `UserConsentVerifier.CheckAvailabilityAsync`
+/// without loading `winbio.dll`, suitable for background lock-UI startup checks.
+#[must_use]
+pub fn probe_hello_availability_fast() -> HelloFastCapability {
+    let com_guard = ComRuntimeGuard::init();
+    if !com_guard.is_ready() {
+        return HelloFastCapability {
+            key_credential_hr: com_guard.init_hr,
+            key_credential_supported: None,
+            consent_verifier_hr: com_guard.init_hr,
+            consent_verifier_availability: None,
+        };
+    }
+    let (key_credential_hr, key_credential_supported) = probe_key_credential_supported();
+    let (consent_verifier_hr, consent_verifier_availability) = probe_user_consent_availability();
+    HelloFastCapability {
+        key_credential_hr,
+        key_credential_supported,
+        consent_verifier_hr,
+        consent_verifier_availability,
+    }
+}
+
+/// Signs `challenge` with the calling user's enrolled `AppLock.WindowsHello.V1` key on a
+/// dedicated STA thread, attempting `IInitializeWithWindow` parenting when `hwnd != 0`.
+#[must_use]
+pub fn sign_hello_challenge_for_hwnd(hwnd: isize, challenge: &[u8]) -> HelloSignOutcome {
+    let payload = challenge.to_vec();
+    std::thread::spawn(move || sign_hello_challenge_on_sta(hwnd, &payload))
+        .join()
+        .unwrap_or(HelloSignOutcome::Failed {
+            status: None,
+            hresult: -1,
+        })
+}
+
+unsafe fn try_initialize_with_window(obj: *mut c_void, hwnd: isize) {
+    type InitializeFn = unsafe extern "system" fn(*mut c_void, HWND) -> i32;
+    if hwnd == 0 || obj.is_null() {
+        return;
+    }
+    if let Ok(init_win) = com_query_interface(obj, &IID_IINITIALIZE_WITH_WINDOW) {
+        let vtbl = *(init_win.cast::<*const usize>());
+        let init_fn = std::mem::transmute::<usize, InitializeFn>(*vtbl.add(3));
+        let _ = init_fn(init_win, hwnd as HWND);
+        com_release(init_win);
+    }
+}
+
+fn sign_hello_challenge_on_sta(hwnd: isize, challenge: &[u8]) -> HelloSignOutcome {
+    let com = ComRuntimeGuard::init_sta();
+    if !com.is_ready() {
+        return HelloSignOutcome::Failed {
+            status: None,
+            hresult: com.init_hr,
+        };
+    }
+    // SAFETY: STA COM is initialized for this thread and all WinRT pointers are released before return.
+    unsafe {
+        let (o_hr, o_st, o_cred) = key_credential_open_for_hwnd(APPLOCK_HELLO_KEY_NAME, hwnd);
+        if o_hr < 0 || o_st != Some(0) || o_cred.is_null() {
+            if !o_cred.is_null() {
+                com_release(o_cred);
+            }
+            return classify_hello_sign_failure(o_st, o_hr, true);
+        }
+        try_initialize_with_window(o_cred, hwnd);
+        let out = key_credential_export_and_sign(o_cred, challenge);
+        com_release(o_cred);
+        if out.sign_hr >= 0 && out.sign_status == Some(0) {
+            if let Some(sig) = out.sig {
+                let detected_algorithm = out
+                    .pub_blob
+                    .as_deref()
+                    .and_then(|blob| detect_matching_alg(blob, challenge, &sig));
+                return HelloSignOutcome::Signed {
+                    signature: sig,
+                    detected_algorithm,
+                };
+            }
+        }
+        classify_hello_sign_failure(out.sign_status, out.sign_hr, false)
+    }
+}
+
+unsafe fn key_credential_open_for_hwnd(
+    key_name: &str,
+    hwnd: isize,
+) -> (i32, Option<u32>, *mut c_void) {
+    type OpenFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+    let Ok(name_hstr) = OwnedHString::new(key_name) else {
+        return (-1, None, ptr::null_mut());
+    };
+    let factory = match activate_winrt_factory(
+        "Windows.Security.Credentials.KeyCredentialManager",
+        &IID_IKEY_CREDENTIAL_MANAGER_STATICS,
+    ) {
+        Ok(f) => f,
+        Err(hr) => return (hr, None, ptr::null_mut()),
+    };
+    try_initialize_with_window(factory, hwnd);
+    let vtbl = *(factory.cast::<*const usize>());
+    let open_fn = std::mem::transmute::<usize, OpenFn>(*vtbl.add(9));
+    let mut op: *mut c_void = ptr::null_mut();
+    let hr_call = open_fn(factory, name_hstr.0, &raw mut op);
+    com_release(factory);
+    if hr_call < 0 || op.is_null() {
+        return (hr_call, None, ptr::null_mut());
+    }
+    extract_key_credential_retrieval(op)
+}
+
+fn detect_matching_alg(pub_blob: &[u8], challenge: &[u8], sig: &[u8]) -> Option<u8> {
+    if verify_cng_rsa_sha256_signature(pub_blob, challenge, sig, HelloSigAlg::RsaPkcs1Sha256)
+        .unwrap_or(false)
+    {
+        return Some(1);
+    }
+    if verify_cng_rsa_sha256_signature(pub_blob, challenge, sig, HelloSigAlg::RsaPssSha256)
+        .unwrap_or(false)
+    {
+        return Some(2);
+    }
+    None
+}
+
+fn classify_hello_sign_failure(
+    status: Option<u32>,
+    hr: i32,
+    during_open: bool,
+) -> HelloSignOutcome {
+    const HRESULT_ERROR_CANCELLED: i32 = -2_147_023_673; // 0x800704C7
+    const HRESULT_NTE_BAD_KEYSET: i32 = -2_146_893_802; // 0x80090016
+    const HRESULT_NTE_NOT_FOUND: i32 = -2_146_893_807; // 0x80090011
+    const HRESULT_NTE_INVALID_HANDLE: i32 = -2_146_893_820; // 0x80090024 -> mask checks below
+
+    if hr == HRESULT_ERROR_CANCELLED || matches!(status, Some(3 | 4)) {
+        return HelloSignOutcome::Cancelled { hresult: hr };
+    }
+    if matches!(status, Some(2)) {
+        return HelloSignOutcome::KeyNotFoundOrInvalid {
+            status,
+            hresult: hr,
+        };
+    }
+    if matches!(status, Some(6)) {
+        return HelloSignOutcome::RetriesExhausted { hresult: hr };
+    }
+    match probe_user_consent_availability().1 {
+        Some(1) => return HelloSignOutcome::DeviceNotPresent { hresult: hr },
+        Some(2) => return HelloSignOutcome::NotConfiguredForUser { hresult: hr },
+        Some(3) => return HelloSignOutcome::DisabledByPolicy { hresult: hr },
+        Some(4) => return HelloSignOutcome::DeviceBusy { hresult: hr },
+        _ => {}
+    }
+    if during_open
+        || hr == HRESULT_NTE_BAD_KEYSET
+        || hr == HRESULT_NTE_NOT_FOUND
+        || hr == HRESULT_NTE_INVALID_HANDLE
+    {
+        return HelloSignOutcome::KeyNotFoundOrInvalid {
+            status,
+            hresult: hr,
+        };
+    }
+    HelloSignOutcome::Failed {
+        status,
+        hresult: hr,
+    }
+}
 
 /// Probes current Windows Hello capabilities (package identity, `KeyCredentialManager`,
 /// `UserConsentVerifier`, and WBF `WinBio` fingerprint units/enrollments).
@@ -838,26 +1088,7 @@ unsafe fn key_credential_request_create(key_name: &str) -> (i32, Option<u32>, *m
 }
 
 unsafe fn key_credential_open(key_name: &str) -> (i32, Option<u32>, *mut c_void) {
-    type OpenFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
-    let Ok(name_hstr) = OwnedHString::new(key_name) else {
-        return (-1, None, ptr::null_mut());
-    };
-    let factory = match activate_winrt_factory(
-        "Windows.Security.Credentials.KeyCredentialManager",
-        &IID_IKEY_CREDENTIAL_MANAGER_STATICS,
-    ) {
-        Ok(f) => f,
-        Err(hr) => return (hr, None, ptr::null_mut()),
-    };
-    let vtbl = *(factory.cast::<*const usize>());
-    let open_fn = std::mem::transmute::<usize, OpenFn>(*vtbl.add(9));
-    let mut op: *mut c_void = ptr::null_mut();
-    let hr_call = open_fn(factory, name_hstr.0, &raw mut op);
-    com_release(factory);
-    if hr_call < 0 || op.is_null() {
-        return (hr_call, None, ptr::null_mut());
-    }
-    extract_key_credential_retrieval(op)
+    key_credential_open_for_hwnd(key_name, 0)
 }
 
 unsafe fn key_credential_delete(key_name: &str) -> i32 {
@@ -1155,6 +1386,28 @@ mod tests {
     fn probe_hello_environment_returns_without_crashing() {
         let rep = probe_hello_environment();
         assert!(!rep.consent_verifier_label.is_empty());
+        let fast = probe_hello_availability_fast();
+        assert!(fast.key_credential_hr <= 0 || fast.key_credential_supported.is_some());
+    }
+
+    #[test]
+    fn classify_hello_sign_failure_covers_key_and_cancel_variants() {
+        assert!(matches!(
+            classify_hello_sign_failure(Some(3), 0, false),
+            HelloSignOutcome::Cancelled { .. }
+        ));
+        assert!(matches!(
+            classify_hello_sign_failure(Some(4), 0, false),
+            HelloSignOutcome::Cancelled { .. }
+        ));
+        assert!(matches!(
+            classify_hello_sign_failure(Some(2), 0, true),
+            HelloSignOutcome::KeyNotFoundOrInvalid { status: Some(2), .. }
+        ));
+        assert!(matches!(
+            classify_hello_sign_failure(Some(6), 0, false),
+            HelloSignOutcome::RetriesExhausted { .. }
+        ));
     }
 
     #[test]
