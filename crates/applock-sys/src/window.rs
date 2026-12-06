@@ -18,12 +18,12 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW,
+    AllowSetForegroundWindow, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MSG,
+    TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE,
     WM_DESTROY, WM_ERASEBKGND, WM_GETTEXT, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
@@ -856,6 +856,55 @@ pub fn activate_centered_dialog(
 /// Centers `hwnd` on the primary monitor at 96 DPI, sets it topmost, and brings it to foreground.
 pub fn activate_center_window(hwnd: isize, width: i32, height: i32) {
     activate_centered_dialog(hwnd, None, width, height, 96);
+}
+
+/// Temporarily drops `HWND_TOPMOST` and allows Windows Security / `CredentialUIBroker`
+/// processes to take foreground activation above `hwnd` while a Windows Hello prompt is active.
+pub fn prepare_hwnd_for_hello_prompt(hwnd: isize) {
+    const ASFW_ANY: u32 = u32::MAX;
+    // SAFETY: `AllowSetForegroundWindow(ASFW_ANY)` is valid for any process; if `hwnd` is a live
+    // window, `SetWindowPos(HWND_NOTOPMOST)` yields z-order so the OS Hello modal cannot trap behind it.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if hwnd != 0 {
+            let raw_hwnd = hwnd as HWND;
+            if IsWindow(raw_hwnd) != 0 {
+                let _ = SetWindowPos(
+                    raw_hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = SetForegroundWindow(raw_hwnd);
+            }
+        }
+    }
+}
+
+/// Restores `HWND_TOPMOST` and foreground focus on `hwnd` after a Windows Hello prompt completes.
+pub fn restore_lock_hwnd_topmost(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: `raw_hwnd` is validated with `IsWindow` before restoring `HWND_TOPMOST` and focus.
+    unsafe {
+        if IsWindow(raw_hwnd) != 0 {
+            let _ = SetWindowPos(
+                raw_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = SetForegroundWindow(raw_hwnd);
+        }
+    }
 }
 
 unsafe extern "system" fn test_wnd_proc(

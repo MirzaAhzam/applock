@@ -22,7 +22,8 @@ const CONFIG_VERSION_V3: u16 = 3;
 const CONFIG_VERSION_V4: u16 = 4;
 const CONFIG_VERSION_V5: u16 = 5;
 const CONFIG_VERSION_V6: u16 = 6;
-const CONFIG_VERSION: u16 = 7;
+const CONFIG_VERSION_V7: u16 = 7;
+const CONFIG_VERSION: u16 = 8;
 const MAX_TAMPER_LOG_BYTES: u64 = 256 * 1024;
 
 /// Default auto-relock duration in minutes for newly locked/hidden vault items.
@@ -140,6 +141,8 @@ pub struct AppConfig {
     pub locked_paths: Vec<LockedPath>,
     /// Per-Windows-user (SID) Windows Hello registrations (`v7+`).
     pub hello_registrations: Vec<HelloRegistration>,
+    /// Auto-start Windows Hello when the lock popup opens (`v8+`, default `true`).
+    pub hello_auto_prompt: bool,
 }
 
 impl Default for AppConfig {
@@ -152,6 +155,7 @@ impl Default for AppConfig {
             locked_apps: Vec::new(),
             locked_paths: Vec::new(),
             hello_registrations: Vec::new(),
+            hello_auto_prompt: true,
         }
     }
 }
@@ -211,6 +215,7 @@ impl AppConfig {
             out.extend_from_slice(&policy_code.to_le_bytes());
         }
         encode_hello_registrations(&mut out, &self.hello_registrations)?;
+        out.push(u8::from(self.hello_auto_prompt));
         Ok(out)
     }
 
@@ -284,10 +289,24 @@ impl AppConfig {
         } else {
             Vec::new()
         };
-        let hello_registrations = if version >= CONFIG_VERSION {
+        let hello_registrations = if version >= CONFIG_VERSION_V7 {
             decode_hello_registrations(&mut cur)?
         } else {
             Vec::new()
+        };
+        let hello_auto_prompt = if version >= CONFIG_VERSION {
+            if cur.is_empty() {
+                return Err(CoreError::CorruptConfig);
+            }
+            let flag = match cur[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(CoreError::CorruptConfig),
+            };
+            cur = &cur[1..];
+            flag
+        } else {
+            true
         };
         if !cur.is_empty() {
             return Err(CoreError::CorruptConfig);
@@ -303,6 +322,7 @@ impl AppConfig {
             locked_apps,
             locked_paths,
             hello_registrations,
+            hello_auto_prompt,
         })
     }
 }
@@ -791,6 +811,7 @@ mod tests {
                 original_attrs: Some(0x10),
             }],
             hello_registrations: Vec::new(),
+            hello_auto_prompt: true,
         };
 
         save_atomic(&cfg_path, &cfg)?;
@@ -1087,6 +1108,7 @@ mod tests {
             RelockPolicy::OnWindowClose
         );
         assert!(migrated.hello_registrations.is_empty());
+        assert!(migrated.hello_auto_prompt);
         assert!(dir.join("config.bin.v6.bak").exists());
 
         let kp = TestRsaKeyPair::generate_rsa2048()?;
@@ -1098,6 +1120,7 @@ mod tests {
                 created_unix_secs: 1_700_000_123,
                 status: HelloKeyStatus::Active,
             }],
+            hello_auto_prompt: false,
             ..migrated
         };
         save_atomic(&cfg_path, &v7)?;
@@ -1105,6 +1128,28 @@ mod tests {
             return Err(CoreError::CorruptConfig);
         };
         assert_eq!(reloaded.hello_registrations, v7.hello_registrations);
+        assert!(!reloaded.hello_auto_prompt);
+
+        // Explicitly verify a raw v7 payload migrates to v8 with hello_auto_prompt = true.
+        let encoded_v7 = v7.encode()?;
+        let mut raw_v7 = Vec::with_capacity(encoded_v7.len().saturating_sub(1));
+        if let (Some(magic), Some(body)) = (
+            encoded_v7.get(..4),
+            encoded_v7.get(6..encoded_v7.len().saturating_sub(1)),
+        ) {
+            raw_v7.extend_from_slice(magic);
+            raw_v7.extend_from_slice(&CONFIG_VERSION_V7.to_le_bytes());
+            raw_v7.extend_from_slice(body);
+        }
+        let sealed_v7 = dpapi_protect_machine(&raw_v7)?;
+        write_synced(&cfg_path, &sealed_v7)?;
+        let ConfigLoadOutcome::Loaded(migrated_v7) = load_with_marker(&cfg_path, true)? else {
+            return Err(CoreError::CorruptConfig);
+        };
+        assert_eq!(migrated_v7.version, CONFIG_VERSION);
+        assert_eq!(migrated_v7.hello_registrations, v7.hello_registrations);
+        assert!(migrated_v7.hello_auto_prompt);
+        assert!(dir.join("config.bin.v7.bak").exists());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

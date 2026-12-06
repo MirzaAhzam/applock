@@ -412,6 +412,15 @@ pub enum Request {
         /// Per-request random nonce.
         nonce: [u8; 16],
     },
+    /// Enable or disable Windows Hello auto-prompt on lock popup open (`kind = 36`, requires password/PIN).
+    HelloSetAutoPrompt {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Master password/PIN required to change setting (redacted in `Debug`).
+        secret: Vec<u8>,
+        /// Whether Windows Hello should start automatically when the lock popup opens.
+        enabled: bool,
+    },
 }
 
 /// Outcome tag on `HelloComplete`: cryptographic signature submitted.
@@ -651,6 +660,12 @@ fn fmt_extra_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Request::HelloStatus { nonce } => {
             f.debug_struct("HelloStatus").field("nonce", nonce).finish()
         }
+        Request::HelloSetAutoPrompt { nonce, enabled, .. } => f
+            .debug_struct("HelloSetAutoPrompt")
+            .field("nonce", nonce)
+            .field("secret", &"[REDACTED]")
+            .field("enabled", enabled)
+            .finish(),
         _ => Ok(()),
     }
 }
@@ -800,6 +815,8 @@ pub enum Response {
         created_unix_secs: u64,
         /// Registered algorithm tag (`0` if unregistered).
         algorithm: u8,
+        /// Whether Windows Hello auto-starts when the lock popup opens (`v8+`).
+        auto_prompt: bool,
     },
     /// Generic protocol/validation error (never reveals internals).
     Error {
@@ -1102,6 +1119,16 @@ impl Request {
                 out.push(35);
                 out.extend_from_slice(nonce);
             }
+            Self::HelloSetAutoPrompt {
+                nonce,
+                secret,
+                enabled,
+            } => {
+                out.push(36);
+                out.extend_from_slice(nonce);
+                write_bytes(out, secret)?;
+                out.push(u8::from(*enabled));
+            }
             _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
@@ -1198,7 +1225,7 @@ impl Request {
             }
             14..=24 => decode_vault_request(kind, nonce, rest),
             25..=30 => decode_diag_and_instance_request(kind, nonce, rest),
-            31..=35 => decode_hello_request(kind, nonce, rest),
+            31..=36 => decode_hello_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -1336,6 +1363,20 @@ fn decode_hello_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Reques
                 return Err(IpcError::TrailingBytes);
             }
             Ok(Request::HelloStatus { nonce })
+        }
+        36 => {
+            let (secret_slice, tail) = read_bytes(rest)?;
+            if tail.len() > 1 {
+                return Err(IpcError::TrailingBytes);
+            }
+            if tail.is_empty() || tail[0] > 1 {
+                return Err(IpcError::MalformedPayload);
+            }
+            Ok(Request::HelloSetAutoPrompt {
+                nonce,
+                secret: secret_slice.to_vec(),
+                enabled: tail[0] == 1,
+            })
         }
         _ => Err(IpcError::UnknownKind(kind)),
     }
@@ -1629,6 +1670,7 @@ impl Response {
                 revoked,
                 created_unix_secs,
                 algorithm,
+                auto_prompt,
             } => {
                 out.push(114);
                 out.extend_from_slice(nonce);
@@ -1636,6 +1678,7 @@ impl Response {
                 out.push(u8::from(*revoked));
                 out.extend_from_slice(&created_unix_secs.to_le_bytes());
                 out.push(*algorithm);
+                out.push(u8::from(*auto_prompt));
             }
             Self::Error { nonce, code } => {
                 out.push(255);
@@ -1799,10 +1842,10 @@ fn decode_hello_challenge(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcE
 }
 
 fn decode_hello_status_info(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
-    if rest.len() > 11 {
+    if rest.len() > 12 {
         return Err(IpcError::TrailingBytes);
     }
-    if rest.len() < 11 || rest[0] > 1 || rest[1] > 1 {
+    if rest.len() < 12 || rest[0] > 1 || rest[1] > 1 || rest[11] > 1 {
         return Err(IpcError::MalformedPayload);
     }
     let created_unix_secs = u64::from_le_bytes([
@@ -1818,6 +1861,7 @@ fn decode_hello_status_info(nonce: [u8; 16], rest: &[u8]) -> Result<Response, Ip
         revoked: rest[1] == 1,
         created_unix_secs,
         algorithm,
+        auto_prompt: rest[11] == 1,
     })
 }
 
@@ -2471,6 +2515,11 @@ mod tests {
             reg_req,
             revoke_req,
             Request::HelloStatus { nonce },
+            Request::HelloSetAutoPrompt {
+                nonce,
+                secret: b"1234".to_vec(),
+                enabled: false,
+            },
         ] {
             let enc = req.encode()?;
             assert_eq!(Request::decode(&enc)?, req);
@@ -2489,6 +2538,7 @@ mod tests {
                 revoked: false,
                 created_unix_secs: 1_700_000_000,
                 algorithm: 2,
+                auto_prompt: true,
             },
         ] {
             let enc = resp.encode()?;
