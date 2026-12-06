@@ -136,6 +136,7 @@ pub fn dpapi_unprotect_machine(ciphertext: &[u8]) -> Result<Vec<u8>, WinError> {
     }
 }
 
+const STATUS_INVALID_PARAMETER: i32 = -1_073_741_811; // 0xC000000D
 const STATUS_INVALID_SIGNATURE: i32 = -1_073_700_864; // 0xC000A000
 const MIN_RSA_BITS: u32 = 2048;
 const MAX_RSA_BITS: u32 = 4096;
@@ -343,7 +344,7 @@ pub fn verify_cng_rsa_sha256_signature(
         let _ = BCryptCloseAlgorithmProvider(rsa_alg, 0);
         if st_ver == 0 {
             Ok(true)
-        } else if st_ver == STATUS_INVALID_SIGNATURE {
+        } else if st_ver == STATUS_INVALID_SIGNATURE || st_ver == STATUS_INVALID_PARAMETER {
             Ok(false)
         } else {
             Err(ntstatus_err(st_ver, "BCryptVerifySignature"))

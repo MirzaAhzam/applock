@@ -63,9 +63,7 @@ fn run_real_key_probe_cli() {
     println!();
     println!("Real Windows Hello Key Lifecycle Probe (--test-key)");
     println!("====================================================");
-    println!(
-        "If Windows Hello prompts for fingerprint/face/PIN, complete it (60s timeout)..."
-    );
+    println!("If Windows Hello prompts for fingerprint/face/PIN, complete it (60s timeout)...");
     let kt = run_dev_key_lifecycle_probe();
     println!(
         "1. RequestCreateAsync : status={:?} ({}) HRESULT=0x{:08X}",
@@ -98,10 +96,17 @@ fn run_real_key_probe_cli() {
         kt.cng_rejected_wrong_key,
         kt.cng_rejected_tampered_sig
     );
-    println!("6. DeleteAsync cleanup: HRESULT=0x{:08X}", hr_u32(kt.delete_hr));
+    println!(
+        "6. DeleteAsync cleanup: HRESULT=0x{:08X}",
+        hr_u32(kt.delete_hr)
+    );
     println!(
         "Overall Real Probe    : {} (failure_step={})",
-        if kt.full_flow_passed() { "PASS" } else { "FAIL" },
+        if kt.full_flow_passed() {
+            "PASS"
+        } else {
+            "FAIL"
+        },
         kt.failure_step
     );
 }

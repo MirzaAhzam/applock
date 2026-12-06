@@ -893,13 +893,20 @@ unsafe fn key_credential_delete(key_name: &str) -> i32 {
     hr_res
 }
 
+struct ExportAndSignOutput {
+    pub_hr: i32,
+    pub_blob: Option<Vec<u8>>,
+    sign_hr: i32,
+    sign_status: Option<u32>,
+    sig: Option<Vec<u8>>,
+}
+
 unsafe fn key_credential_export_and_sign(
     cred: *mut c_void,
     challenge: &[u8],
-) -> (i32, Option<Vec<u8>>, i32, Option<u32>, Option<Vec<u8>>) {
+) -> ExportAndSignOutput {
     type RetrieveBlobFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-    type SignAsyncFn =
-        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+    type SignAsyncFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
     type GetResultsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
     type GetBufFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
     type GetStatusFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
@@ -917,19 +924,37 @@ unsafe fn key_credential_export_and_sign(
     };
 
     let Ok(in_ibuf) = bytes_to_ibuffer(challenge) else {
-        return (hr_pub, pub_vec, -1, None, None);
+        return ExportAndSignOutput {
+            pub_hr: hr_pub,
+            pub_blob: pub_vec,
+            sign_hr: -1,
+            sign_status: None,
+            sig: None,
+        };
     };
     let req_sign = std::mem::transmute::<usize, SignAsyncFn>(*vtbl.add(9));
     let mut op: *mut c_void = ptr::null_mut();
     let hr_call = req_sign(cred, in_ibuf, &raw mut op);
     com_release(in_ibuf);
     if hr_call < 0 || op.is_null() {
-        return (hr_pub, pub_vec, hr_call, None, None);
+        return ExportAndSignOutput {
+            pub_hr: hr_pub,
+            pub_blob: pub_vec,
+            sign_hr: hr_call,
+            sign_status: None,
+            sig: None,
+        };
     }
     let hr_wait = wait_async_op_with_limit(op, 6_000, true);
     if hr_wait < 0 {
         com_release(op);
-        return (hr_pub, pub_vec, hr_wait, None, None);
+        return ExportAndSignOutput {
+            pub_hr: hr_pub,
+            pub_blob: pub_vec,
+            sign_hr: hr_wait,
+            sign_status: None,
+            sig: None,
+        };
     }
     let op_vtbl = *(op.cast::<*const usize>());
     let get_results = std::mem::transmute::<usize, GetResultsFn>(*op_vtbl.add(8));
@@ -937,23 +962,23 @@ unsafe fn key_credential_export_and_sign(
     let hr_res = get_results(op, &raw mut op_res);
     com_release(op);
     if hr_res < 0 || op_res.is_null() {
-        return (
-            hr_pub,
-            pub_vec,
-            if hr_res < 0 { hr_res } else { -1 },
-            None,
-            None,
-        );
+        return ExportAndSignOutput {
+            pub_hr: hr_pub,
+            pub_blob: pub_vec,
+            sign_hr: if hr_res < 0 { hr_res } else { -1 },
+            sign_status: None,
+            sig: None,
+        };
     }
     let res_vtbl = *(op_res.cast::<*const usize>());
     let get_buf = std::mem::transmute::<usize, GetBufFn>(*res_vtbl.add(6));
     let get_status = std::mem::transmute::<usize, GetStatusFn>(*res_vtbl.add(7));
     let mut status: u32 = u32::MAX;
-    let hr_st = get_status(op_res, &raw mut status);
-    let sig_vec = if hr_st >= 0 && status == 0 {
+    let hr_status = get_status(op_res, &raw mut status);
+    let sig_vec = if hr_status >= 0 && status == 0 {
         let mut sig_ibuf: *mut c_void = ptr::null_mut();
-        let hr_sb = get_buf(op_res, &raw mut sig_ibuf);
-        if hr_sb >= 0 && !sig_ibuf.is_null() {
+        let hr_sig_buf = get_buf(op_res, &raw mut sig_ibuf);
+        if hr_sig_buf >= 0 && !sig_ibuf.is_null() {
             let v = ibuffer_to_vec(sig_ibuf).ok();
             com_release(sig_ibuf);
             v
@@ -964,13 +989,13 @@ unsafe fn key_credential_export_and_sign(
         None
     };
     com_release(op_res);
-    (
-        hr_pub,
-        pub_vec,
-        if hr_st < 0 { hr_st } else { S_OK },
-        if hr_st >= 0 { Some(status) } else { None },
-        sig_vec,
-    )
+    ExportAndSignOutput {
+        pub_hr: hr_pub,
+        pub_blob: pub_vec,
+        sign_hr: if hr_status < 0 { hr_status } else { S_OK },
+        sign_status: if hr_status >= 0 { Some(status) } else { None },
+        sig: sig_vec,
+    }
 }
 
 /// Runs a safe, dev-only real Windows Hello key creation, `OpenAsync`, `RequestSignAsync`,
@@ -1033,16 +1058,20 @@ fn run_dev_key_lifecycle_probe_on_sta() -> HelloKeyTestReport {
             return rep;
         }
 
-        let (p_hr, pub_opt, s_hr, s_st, sig_opt) =
-            key_credential_export_and_sign(o_cred, &challenge);
+        let out = key_credential_export_and_sign(o_cred, &challenge);
         com_release(o_cred);
-        rep.export_hr = p_hr;
-        rep.sign_hr = s_hr;
-        rep.sign_status = s_st;
-        rep.sign_status_label = key_credential_status_label(s_st);
+        rep.export_hr = out.pub_hr;
+        rep.sign_hr = out.sign_hr;
+        rep.sign_status = out.sign_status;
+        rep.sign_status_label = key_credential_status_label(out.sign_status);
         rep.delete_hr = key_credential_delete(TEST_HELLO_KEY_NAME);
 
-        verify_probe_outputs(&mut rep, pub_opt.as_deref(), &challenge, sig_opt.as_deref());
+        verify_probe_outputs(
+            &mut rep,
+            out.pub_blob.as_deref(),
+            &challenge,
+            out.sig.as_deref(),
+        );
     }
     rep
 }
@@ -1068,13 +1097,9 @@ fn verify_probe_outputs(
     };
     rep.signature_len = sig.len();
 
-    let pkcs1_ok = verify_cng_rsa_sha256_signature(
-        pub_blob,
-        challenge,
-        sig,
-        HelloSigAlg::RsaPkcs1Sha256,
-    )
-    .unwrap_or(false);
+    let pkcs1_ok =
+        verify_cng_rsa_sha256_signature(pub_blob, challenge, sig, HelloSigAlg::RsaPkcs1Sha256)
+            .unwrap_or(false);
     let pss_ok =
         verify_cng_rsa_sha256_signature(pub_blob, challenge, sig, HelloSigAlg::RsaPssSha256)
             .unwrap_or(false);
