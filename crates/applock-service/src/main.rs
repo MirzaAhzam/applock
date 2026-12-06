@@ -10,6 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use applock_core::activity::{ActivityEntry, ActivityLog};
 use applock_core::auth::{hash_secret, verify_secret};
+use applock_core::authenticator::{
+    apply_auth_outcome, verify_hello_against_config, verify_secret_against_hashes, AuthMethod,
+    AuthTarget, HelloAlgorithm, HelloKeyStatus, HelloRegistration, VerifyReject,
+};
 use applock_core::config::{
     append_tamper_event, clear_vault_journal, load_with_marker, read_vault_journal, save_atomic,
     write_vault_journal, AppConfig, ConfigLoadOutcome, LockedPath, RelockPolicy, VaultJournalOp,
@@ -19,7 +23,9 @@ use applock_core::rules::{
     classify_app, is_critical_system_app, uwp_package_prefix_from_path, AppCategory, LockMode,
     LockedApp, RuleEngine,
 };
-use applock_ipc::{Request, Response, VaultPathInfo};
+use applock_ipc::{
+    Request, Response, VaultPathInfo, HELLO_OUTCOME_CANCELLED_OR_ERROR, HELLO_OUTCOME_SIGNED,
+};
 use applock_sys::crypto::fill_random;
 use applock_sys::etw::EtwSession;
 use applock_sys::pipe::{PipeServer, EVENT_PIPE_NAME, PIPE_NAME};
@@ -154,6 +160,15 @@ impl VaultTimerHub {
     }
 }
 
+struct PendingHelloChallenge {
+    sid: String,
+    target_pid: u32,
+    expires_at_unix_secs: u64,
+}
+
+const HELLO_CHALLENGE_TTL_SECS: u64 = 60;
+const MAX_PENDING_HELLO_CHALLENGES: usize = 64;
+
 struct ServiceState {
     config_path: PathBuf,
     config: AppConfig,
@@ -166,6 +181,7 @@ struct ServiceState {
     suspend_counts: HashMap<u32, u32>,
     unlocked_instances: HashMap<String, Vec<UnlockedInstance>>,
     relock_errors: HashMap<String, String>,
+    hello_challenges: HashMap<[u8; 32], PendingHelloChallenge>,
     vault_timer: Arc<VaultTimerHub>,
 }
 
@@ -478,50 +494,38 @@ fn verify_and_update_at(
     };
 
     // Run Argon2id outside the state mutex so fast `QueryAppLocked` IPC never stalls.
-    let ok_pw = pw_hash
-        .as_deref()
-        .is_some_and(|h| verify_secret(h, attempt));
-    let ok_pin = pin_hash
-        .as_deref()
-        .is_some_and(|h| verify_secret(h, attempt));
+    let verified = verify_secret_against_hashes(pw_hash.as_deref(), pin_hash.as_deref(), attempt);
 
     let Ok(mut guard) = state.lock() else {
         return (false, 30);
     };
-    let rem = guard.config.lockout.remaining_secs(now);
-    if rem > 0 {
-        return (false, rem);
-    }
-
-    if ok_pw || ok_pin {
-        guard.config.lockout.record_success();
-        if let Some(id) = app_id {
-            guard.rules.record_unlock(id, now);
-        }
-        let cfg_clone = guard.config.clone();
-        let path_clone = guard.config_path.clone();
-        guard.activity.append(&ActivityEntry {
+    let target = app_id.map_or(AuthTarget::Manager, |id| AuthTarget::App {
+        app_id: id.to_string(),
+    });
+    let ServiceState {
+        config,
+        rules,
+        config_path,
+        activity,
+        ..
+    } = &mut *guard;
+    let decision = apply_auth_outcome(config, rules, &target, verified, now);
+    if decision.allowed || decision.counts_as_failure {
+        let cfg_clone = config.clone();
+        let path_clone = config_path.clone();
+        activity.append(&ActivityEntry {
             timestamp_unix_secs: now,
             kind: "unlock".to_string(),
-            target: app_id.unwrap_or("manager").to_string(),
-            result: "allowed".to_string(),
+            target: target.activity_target().to_string(),
+            result: if decision.allowed {
+                "allowed".to_string()
+            } else {
+                "denied".to_string()
+            },
         });
         let _ = save_atomic(&path_clone, &cfg_clone);
-        (true, 0)
-    } else {
-        guard.config.lockout.record_failure(now);
-        let new_rem = guard.config.lockout.remaining_secs(now);
-        let cfg_clone = guard.config.clone();
-        let path_clone = guard.config_path.clone();
-        guard.activity.append(&ActivityEntry {
-            timestamp_unix_secs: now,
-            kind: "unlock".to_string(),
-            target: app_id.unwrap_or("manager").to_string(),
-            result: "denied".to_string(),
-        });
-        let _ = save_atomic(&path_clone, &cfg_clone);
-        (false, new_rem)
     }
+    (decision.allowed, decision.lockout_remaining_secs)
 }
 
 fn spawn_pipe_server(state: &Arc<Mutex<ServiceState>>) {
@@ -538,11 +542,12 @@ fn spawn_pipe_server(state: &Arc<Mutex<ServiceState>>) {
                     return;
                 };
                 loop {
-                    if server.accept().is_err() {
+                    let Ok(identity) = server.accept() else {
                         continue;
-                    }
+                    };
                     if let Ok(frame) = server.read_frame() {
-                        let resp = handle_ipc_frame(&worker_state, &frame);
+                        let resp =
+                            handle_ipc_frame_with_sid(&worker_state, &identity.user_sid, &frame);
                         if let Ok(bytes) = resp.encode() {
                             let _ = server.write_frame(&bytes);
                         }
@@ -715,19 +720,16 @@ fn drain_pending_pids(state: &Arc<Mutex<ServiceState>>, app_id: &str) -> Vec<Pen
         .unwrap_or_default()
 }
 
-fn handle_verify_credential(
+fn complete_app_unlock_side_effects(
     state: &Arc<Mutex<ServiceState>>,
-    nonce: [u8; 16],
     target_pid: u32,
-    secret: &[u8],
-) -> Response {
-    let resolved_app = resolve_matching_app_id(state, target_pid, now_unix_secs());
-    let (allowed, lockout_remaining_secs) =
-        verify_and_update(state, secret, resolved_app.as_deref());
+    resolved_app: Option<&str>,
+    allowed: bool,
+) {
     if allowed && target_pid != 0 {
         let mut to_resume = vec![target_pid];
         let mut strategy = "window_gate";
-        if let Some(app_id) = resolved_app.as_deref() {
+        if let Some(app_id) = resolved_app {
             for pending in drain_pending_pids(state, app_id) {
                 strategy = pending.strategy;
                 if pending.pid != target_pid {
@@ -741,7 +743,7 @@ fn handle_verify_credential(
             }
         }
         if let Ok(mut guard) = state.lock() {
-            if let Some(app_id) = resolved_app.as_deref() {
+            if let Some(app_id) = resolved_app {
                 guard.record_unlocked_instance(app_id, target_pid);
             }
             for &pid in &to_resume {
@@ -750,7 +752,7 @@ fn handle_verify_credential(
                     guard.log_diag(
                         "unlock",
                         pid,
-                        resolved_app.as_deref().unwrap_or("<unknown>"),
+                        resolved_app.unwrap_or("<unknown>"),
                         None,
                         strategy,
                         Some(0),
@@ -765,7 +767,7 @@ fn handle_verify_credential(
             guard.log_diag(
                 "unlock",
                 target_pid,
-                resolved_app.as_deref().unwrap_or("<unknown>"),
+                resolved_app.unwrap_or("<unknown>"),
                 None,
                 "verify",
                 guard.suspend_counts.get(&target_pid).copied(),
@@ -774,6 +776,18 @@ fn handle_verify_credential(
             );
         }
     }
+}
+
+fn handle_verify_credential(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    target_pid: u32,
+    secret: &[u8],
+) -> Response {
+    let resolved_app = resolve_matching_app_id(state, target_pid, now_unix_secs());
+    let (allowed, lockout_remaining_secs) =
+        verify_and_update(state, secret, resolved_app.as_deref());
+    complete_app_unlock_side_effects(state, target_pid, resolved_app.as_deref(), allowed);
     Response::CredentialResult {
         nonce,
         allowed,
@@ -1651,7 +1665,17 @@ fn handle_setup_initial_credential(state: &Arc<Mutex<ServiceState>>, secret: &[u
     true
 }
 
+#[cfg(test)]
 fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response {
+    let sid = applock_sys::security::current_user_sid().unwrap_or_default();
+    handle_ipc_frame_with_sid(state, &sid, frame)
+}
+
+fn handle_ipc_frame_with_sid(
+    state: &Arc<Mutex<ServiceState>>,
+    caller_sid: &str,
+    frame: &[u8],
+) -> Response {
     match Request::decode(frame) {
         Ok(Request::Ping { nonce }) => Response::Pong { nonce },
         Ok(Request::QueryAppLocked { nonce, app_id }) => {
@@ -1728,7 +1752,7 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
             nonce,
             ok: handle_cancel_lock(state, target_pid),
         },
-        Ok(other) => dispatch_extra_request(state, other),
+        Ok(other) => dispatch_extra_request(state, caller_sid, other),
         Err(_) => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -1736,7 +1760,11 @@ fn handle_ipc_frame(state: &Arc<Mutex<ServiceState>>, frame: &[u8]) -> Response 
     }
 }
 
-fn dispatch_extra_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Response {
+fn dispatch_extra_request(
+    state: &Arc<Mutex<ServiceState>>,
+    caller_sid: &str,
+    req: Request,
+) -> Response {
     match req {
         Request::LogDiagnostic { .. }
         | Request::InvalidateLocks { .. }
@@ -1755,10 +1783,512 @@ fn dispatch_extra_request(state: &Arc<Mutex<ServiceState>>, req: Request) -> Res
         | Request::RepairVaultMode { .. }
         | Request::SetPathRelockPolicy { .. }
         | Request::RelockPathNow { .. } => handle_vault_request(state, req),
+        Request::HelloBegin { .. }
+        | Request::HelloComplete { .. }
+        | Request::HelloRegister { .. }
+        | Request::HelloRevoke { .. }
+        | Request::HelloStatus { .. } => handle_hello_request(state, caller_sid, req),
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
         },
+    }
+}
+
+fn handle_hello_request(
+    state: &Arc<Mutex<ServiceState>>,
+    caller_sid: &str,
+    req: Request,
+) -> Response {
+    let now = now_unix_secs();
+    match req {
+        Request::HelloBegin { nonce, target_pid } => {
+            handle_hello_begin_at(state, nonce, target_pid, caller_sid, now)
+        }
+        Request::HelloComplete {
+            nonce,
+            target_pid,
+            challenge,
+            algorithm,
+            outcome_tag,
+            signature,
+        } => handle_hello_complete_at(
+            state,
+            nonce,
+            &HelloAttemptCtx {
+                caller_sid,
+                target_pid,
+                challenge,
+                algorithm,
+                outcome_tag,
+                signature: &signature,
+                now,
+            },
+        ),
+        Request::HelloRegister {
+            nonce,
+            secret,
+            algorithm,
+            public_key_blob,
+        } => handle_hello_register_at(
+            state,
+            nonce,
+            &secret,
+            algorithm,
+            public_key_blob,
+            caller_sid,
+            now,
+        ),
+        Request::HelloRevoke { nonce, secret } => {
+            handle_hello_revoke_at(state, nonce, &secret, caller_sid, now)
+        }
+        Request::HelloStatus { nonce } => handle_hello_status_at(state, nonce, caller_sid),
+        _ => Response::Error {
+            nonce: [0_u8; 16],
+            code: 400,
+        },
+    }
+}
+
+fn log_hello_diag(
+    state: &Arc<Mutex<ServiceState>>,
+    step: &str,
+    pid: u32,
+    result: &'static str,
+    code: u32,
+) {
+    if let Ok(guard) = state.lock() {
+        guard.log_diag(
+            step,
+            pid,
+            "hello",
+            None,
+            "windows_hello",
+            None,
+            result,
+            code,
+        );
+    }
+}
+
+fn handle_hello_begin_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    target_pid: u32,
+    caller_sid: &str,
+    now: u64,
+) -> Response {
+    let Ok(mut guard) = state.lock() else {
+        return Response::Error { nonce, code: 500 };
+    };
+    let rem = guard.config.lockout.remaining_secs(now);
+    if rem > 0 {
+        guard.log_diag(
+            "hello_begin",
+            target_pid,
+            "hello",
+            None,
+            "windows_hello",
+            None,
+            "locked_out",
+            423,
+        );
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: rem,
+        };
+    }
+    let Some(alg) = guard
+        .config
+        .hello_registrations
+        .iter()
+        .find(|r| r.status == HelloKeyStatus::Active && r.sid.eq_ignore_ascii_case(caller_sid))
+        .map(|r| r.algorithm)
+    else {
+        guard.log_diag(
+            "hello_begin",
+            target_pid,
+            "hello",
+            None,
+            "windows_hello",
+            None,
+            "not_registered",
+            0x8007_0490,
+        );
+        return Response::Error { nonce, code: 404 };
+    };
+    let mut challenge = [0_u8; 32];
+    if let Err(e) = fill_random(&mut challenge) {
+        guard.log_diag(
+            "hello_begin",
+            target_pid,
+            "hello",
+            None,
+            "windows_hello",
+            None,
+            "rng_error",
+            e.code,
+        );
+        return Response::Error { nonce, code: 500 };
+    }
+    guard
+        .hello_challenges
+        .retain(|_, ch| ch.expires_at_unix_secs > now);
+    if guard.hello_challenges.len() >= MAX_PENDING_HELLO_CHALLENGES {
+        if let Some(oldest_key) = guard
+            .hello_challenges
+            .iter()
+            .min_by_key(|(_, c)| c.expires_at_unix_secs)
+            .map(|(k, _)| *k)
+        {
+            guard.hello_challenges.remove(&oldest_key);
+        }
+    }
+    guard.hello_challenges.insert(
+        challenge,
+        PendingHelloChallenge {
+            sid: caller_sid.to_string(),
+            target_pid,
+            expires_at_unix_secs: now.saturating_add(HELLO_CHALLENGE_TTL_SECS),
+        },
+    );
+    guard.log_diag(
+        "hello_begin",
+        target_pid,
+        "hello",
+        None,
+        "windows_hello",
+        None,
+        "challenge_issued",
+        0,
+    );
+    Response::HelloChallenge {
+        nonce,
+        challenge,
+        expires_in_secs: u16::try_from(HELLO_CHALLENGE_TTL_SECS).unwrap_or(60),
+        algorithm: alg.to_u8(),
+    }
+}
+
+struct HelloAttemptCtx<'a> {
+    caller_sid: &'a str,
+    target_pid: u32,
+    challenge: [u8; 32],
+    algorithm: u8,
+    outcome_tag: u8,
+    signature: &'a [u8],
+    now: u64,
+}
+
+fn handle_hello_complete_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    attempt: &HelloAttemptCtx<'_>,
+) -> Response {
+    let Ok(_verify_guard) = AUTH_VERIFY_LOCK.lock() else {
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: 30,
+        };
+    };
+    let resolved_app = resolve_matching_app_id(state, attempt.target_pid, attempt.now);
+    let target = resolved_app
+        .as_deref()
+        .map_or(AuthTarget::Manager, |id| AuthTarget::App {
+            app_id: id.to_string(),
+        });
+    let Ok(mut guard) = state.lock() else {
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: 30,
+        };
+    };
+    // Always consume challenge immediately so any replay attempt fails closed.
+    let pending = guard.hello_challenges.remove(&attempt.challenge);
+    let outcome: Result<AuthMethod, VerifyReject> = match attempt.outcome_tag {
+        HELLO_OUTCOME_CANCELLED_OR_ERROR => Err(VerifyReject::CancelledOrDeviceError),
+        HELLO_OUTCOME_SIGNED => {
+            verify_pending_hello_challenge(&guard.config, pending.as_ref(), attempt)
+        }
+        _ => Err(VerifyReject::WrongCredential),
+    };
+
+    let ServiceState {
+        config,
+        rules,
+        config_path,
+        activity,
+        ..
+    } = &mut *guard;
+    let decision = apply_auth_outcome(config, rules, &target, outcome, attempt.now);
+    if decision.allowed || decision.counts_as_failure {
+        let cfg_clone = config.clone();
+        let path_clone = config_path.clone();
+        activity.append(&ActivityEntry {
+            timestamp_unix_secs: attempt.now,
+            kind: "hello_unlock".to_string(),
+            target: target.activity_target().to_string(),
+            result: if decision.allowed {
+                "allowed".to_string()
+            } else {
+                "denied".to_string()
+            },
+        });
+        let _ = save_atomic(&path_clone, &cfg_clone);
+    }
+    let (diag_res, diag_code) = if decision.allowed {
+        ("allowed", 0_u32)
+    } else if attempt.outcome_tag == HELLO_OUTCOME_CANCELLED_OR_ERROR {
+        ("cancelled", 0x8007_04C7)
+    } else {
+        ("denied", 0x8009_0006)
+    };
+    guard.log_diag(
+        "hello_complete",
+        attempt.target_pid,
+        target.activity_target(),
+        None,
+        "windows_hello",
+        None,
+        diag_res,
+        diag_code,
+    );
+    drop(guard);
+    complete_app_unlock_side_effects(
+        state,
+        attempt.target_pid,
+        resolved_app.as_deref(),
+        decision.allowed,
+    );
+    Response::CredentialResult {
+        nonce,
+        allowed: decision.allowed,
+        lockout_remaining_secs: decision.lockout_remaining_secs,
+    }
+}
+
+fn verify_pending_hello_challenge(
+    config: &AppConfig,
+    pending: Option<&PendingHelloChallenge>,
+    attempt: &HelloAttemptCtx<'_>,
+) -> Result<AuthMethod, VerifyReject> {
+    let Some(ch) = pending else {
+        return Err(VerifyReject::WrongCredential);
+    };
+    if ch.target_pid != attempt.target_pid
+        || !ch.sid.eq_ignore_ascii_case(attempt.caller_sid)
+        || attempt.now > ch.expires_at_unix_secs
+    {
+        return Err(VerifyReject::WrongCredential);
+    }
+    let Some(alg) = HelloAlgorithm::from_u8(attempt.algorithm) else {
+        return Err(VerifyReject::WrongCredential);
+    };
+    verify_hello_against_config(
+        config,
+        attempt.caller_sid,
+        &attempt.challenge,
+        attempt.signature,
+        alg,
+    )
+}
+
+fn handle_hello_register_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    secret: &[u8],
+    algorithm: u8,
+    public_key_blob: Vec<u8>,
+    caller_sid: &str,
+    now: u64,
+) -> Response {
+    let Some(alg) = HelloAlgorithm::from_u8(algorithm) else {
+        log_hello_diag(state, "hello_register", 0, "bad_algorithm", 87);
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: 0,
+        };
+    };
+    let reg = HelloRegistration {
+        sid: caller_sid.to_string(),
+        public_key_blob,
+        algorithm: alg,
+        created_unix_secs: now,
+        status: HelloKeyStatus::Active,
+    };
+    if reg.validate().is_err() {
+        log_hello_diag(state, "hello_register", 0, "bad_key_or_sid", 87);
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: 0,
+        };
+    }
+    let (allowed, lockout_remaining_secs) = verify_and_update_at(state, secret, None, now);
+    if !allowed {
+        log_hello_diag(state, "hello_register", 0, "password_denied", 0x8007_0005);
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs,
+        };
+    }
+    let Ok(mut guard) = state.lock() else {
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: 0,
+        };
+    };
+    guard
+        .config
+        .hello_registrations
+        .retain(|r| !r.sid.eq_ignore_ascii_case(caller_sid));
+    guard.config.hello_registrations.push(reg);
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    if let Err(e) = save_atomic(&path_clone, &cfg_clone) {
+        guard.log_diag(
+            "hello_register",
+            0,
+            "hello",
+            None,
+            "windows_hello",
+            None,
+            "save_error",
+            1,
+        );
+        let _ = e;
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: 0,
+        };
+    }
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now,
+        kind: "hello_register".to_string(),
+        target: "windows_hello".to_string(),
+        result: "registered".to_string(),
+    });
+    guard.log_diag(
+        "hello_register",
+        0,
+        "hello",
+        None,
+        "windows_hello",
+        None,
+        "registered",
+        0,
+    );
+    Response::CredentialResult {
+        nonce,
+        allowed: true,
+        lockout_remaining_secs: 0,
+    }
+}
+
+fn handle_hello_revoke_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    secret: &[u8],
+    caller_sid: &str,
+    now: u64,
+) -> Response {
+    let (allowed, lockout_remaining_secs) = verify_and_update_at(state, secret, None, now);
+    if !allowed {
+        log_hello_diag(state, "hello_revoke", 0, "password_denied", 0x8007_0005);
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs,
+        };
+    }
+    let Ok(mut guard) = state.lock() else {
+        return Response::CredentialResult {
+            nonce,
+            allowed: false,
+            lockout_remaining_secs: 0,
+        };
+    };
+    let mut found = false;
+    for reg in &mut guard.config.hello_registrations {
+        if reg.sid.eq_ignore_ascii_case(caller_sid) {
+            reg.status = HelloKeyStatus::Revoked;
+            found = true;
+        }
+    }
+    guard
+        .hello_challenges
+        .retain(|_, c| !c.sid.eq_ignore_ascii_case(caller_sid));
+    let cfg_clone = guard.config.clone();
+    let path_clone = guard.config_path.clone();
+    let _ = save_atomic(&path_clone, &cfg_clone);
+    guard.activity.append(&ActivityEntry {
+        timestamp_unix_secs: now,
+        kind: "hello_revoke".to_string(),
+        target: "windows_hello".to_string(),
+        result: if found { "revoked" } else { "not_registered" }.to_string(),
+    });
+    guard.log_diag(
+        "hello_revoke",
+        0,
+        "hello",
+        None,
+        "windows_hello",
+        None,
+        if found { "revoked" } else { "not_found" },
+        if found { 0 } else { 0x8007_0490 },
+    );
+    Response::CredentialResult {
+        nonce,
+        allowed: found,
+        lockout_remaining_secs: 0,
+    }
+}
+
+fn handle_hello_status_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    caller_sid: &str,
+) -> Response {
+    let Ok(guard) = state.lock() else {
+        return Response::Error { nonce, code: 500 };
+    };
+    let rec = guard
+        .config
+        .hello_registrations
+        .iter()
+        .find(|r| r.sid.eq_ignore_ascii_case(caller_sid));
+    let (registered, revoked, created_unix_secs, algorithm) = match rec {
+        Some(r) => (
+            r.status == HelloKeyStatus::Active,
+            r.status == HelloKeyStatus::Revoked,
+            r.created_unix_secs,
+            r.algorithm.to_u8(),
+        ),
+        None => (false, false, 0, 0),
+    };
+    guard.log_diag(
+        "hello_status",
+        0,
+        "hello",
+        None,
+        "windows_hello",
+        None,
+        if registered { "active" } else { "inactive" },
+        0,
+    );
+    Response::HelloStatusInfo {
+        nonce,
+        registered,
+        revoked,
+        created_unix_secs,
+        algorithm,
     }
 }
 
@@ -2509,6 +3039,7 @@ fn run_service(args: &[String]) -> ExitCode {
         suspend_counts: HashMap::new(),
         unlocked_instances: HashMap::new(),
         relock_errors: HashMap::new(),
+        hello_challenges: HashMap::new(),
         vault_timer,
     }));
     enable_vault_privileges();
@@ -2806,6 +3337,7 @@ mod tests {
             agent_diag,
             tamper_locked: false,
             relock_errors: HashMap::new(),
+            hello_challenges: HashMap::new(),
             vault_timer: Arc::new(VaultTimerHub::new()),
         }));
         Some((state, dir))
@@ -3146,6 +3678,7 @@ mod tests {
             agent_diag: DiagnosticLog::new(dir.join("agent-diag.jsonl")),
             tamper_locked: false,
             relock_errors: HashMap::new(),
+            hello_challenges: HashMap::new(),
             vault_timer: Arc::new(VaultTimerHub::new()),
         }));
         assert!(matches!(
@@ -3781,5 +4314,302 @@ mod tests {
             1800
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hello_register_auth_sid_isolation_and_cancel_rules() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use applock_sys::crypto::TestRsaKeyPair;
+
+        let Some((state, dir)) = test_service_state(b"4321") else {
+            return Ok(());
+        };
+        let kp = TestRsaKeyPair::generate_rsa2048()?;
+        let sid_a = "S-1-5-21-111-222-333-1001";
+        let sid_b = "S-1-5-21-111-222-333-1002";
+        let nonce = [21_u8; 16];
+
+        assert!(matches!(
+            handle_ipc_frame_with_sid(&state, sid_a, b"badframe"),
+            Response::Error { code: 400, .. }
+        ));
+
+        let bad_reg = handle_hello_register_at(
+            &state,
+            nonce,
+            b"wrong",
+            1,
+            kp.public_blob.clone(),
+            sid_a,
+            1_000,
+        );
+        assert!(matches!(
+            bad_reg,
+            Response::CredentialResult { allowed: false, .. }
+        ));
+        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 1);
+
+        let ok_reg = handle_hello_register_at(
+            &state,
+            nonce,
+            b"4321",
+            1,
+            kp.public_blob.clone(),
+            sid_a,
+            1_001,
+        );
+        assert!(matches!(
+            ok_reg,
+            Response::CredentialResult { allowed: true, .. }
+        ));
+        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 0);
+
+        assert!(matches!(
+            handle_hello_status_at(&state, nonce, sid_a),
+            Response::HelloStatusInfo {
+                registered: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            handle_hello_status_at(&state, nonce, sid_b),
+            Response::HelloStatusInfo {
+                registered: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            handle_hello_begin_at(&state, nonce, 0, sid_b, 1_002),
+            Response::Error { code: 404, .. }
+        ));
+
+        verify_hello_cancel_and_unlock(&state, nonce, sid_a, &kp)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn verify_hello_cancel_and_unlock(
+        state: &Arc<Mutex<ServiceState>>,
+        nonce: [u8; 16],
+        sid_a: &str,
+        kp: &applock_sys::crypto::TestRsaKeyPair,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Response::HelloChallenge { challenge, .. } =
+            handle_hello_begin_at(state, nonce, 0, sid_a, 1_003)
+        else {
+            return Err("expected HelloChallenge".into());
+        };
+        let cancel_resp = handle_hello_complete_at(
+            state,
+            nonce,
+            &HelloAttemptCtx {
+                caller_sid: sid_a,
+                target_pid: 0,
+                challenge,
+                algorithm: 1,
+                outcome_tag: HELLO_OUTCOME_CANCELLED_OR_ERROR,
+                signature: &[],
+                now: 1_004,
+            },
+        );
+        assert!(matches!(
+            cancel_resp,
+            Response::CredentialResult {
+                allowed: false,
+                lockout_remaining_secs: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            state.lock().map_or(99, |g| g.config.lockout.failed_count),
+            0
+        );
+
+        let Response::HelloChallenge { challenge: c2, .. } =
+            handle_hello_begin_at(state, nonce, 0, sid_a, 1_005)
+        else {
+            return Err("expected HelloChallenge".into());
+        };
+        let sig2 = kp.sign(&c2, applock_sys::crypto::HelloSigAlg::RsaPkcs1Sha256)?;
+        let unlock_resp = handle_hello_complete_at(
+            state,
+            nonce,
+            &HelloAttemptCtx {
+                caller_sid: sid_a,
+                target_pid: 0,
+                challenge: c2,
+                algorithm: 1,
+                outcome_tag: HELLO_OUTCOME_SIGNED,
+                signature: &sig2,
+                now: 1_006,
+            },
+        );
+        assert!(matches!(
+            unlock_resp,
+            Response::CredentialResult { allowed: true, .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn hello_rejects_wrong_sid_replay_expired_wrong_key_old_nonce_and_logs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use applock_sys::crypto::{HelloSigAlg, TestRsaKeyPair};
+
+        let Some((state, dir)) = test_service_state(b"4321") else {
+            return Ok(());
+        };
+        let kp1 = TestRsaKeyPair::generate_rsa2048()?;
+        let kp_wrong = TestRsaKeyPair::generate_rsa2048()?;
+        let sid_a = "S-1-5-21-555-666-777-1001";
+        let sid_b = "S-1-5-21-555-666-777-1002";
+        let nonce = [22_u8; 16];
+
+        assert!(matches!(
+            handle_hello_register_at(
+                &state,
+                nonce,
+                b"4321",
+                2,
+                kp1.public_blob.clone(),
+                sid_a,
+                2_000,
+            ),
+            Response::CredentialResult { allowed: true, .. }
+        ));
+
+        let Response::HelloChallenge { challenge: c1, .. } =
+            handle_hello_begin_at(&state, nonce, 0, sid_a, 2_001)
+        else {
+            return Err("expected challenge".into());
+        };
+        let sig1 = kp1.sign(&c1, HelloSigAlg::RsaPssSha256)?;
+        assert!(matches!(
+            handle_hello_complete_at(
+                &state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid_b,
+                    target_pid: 0,
+                    challenge: c1,
+                    algorithm: 2,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &sig1,
+                    now: 2_002,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+        assert!(matches!(
+            handle_hello_complete_at(
+                &state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid_a,
+                    target_pid: 0,
+                    challenge: c1,
+                    algorithm: 2,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &sig1,
+                    now: 2_003,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+
+        let Response::HelloChallenge {
+            challenge: c_exp, ..
+        } = handle_hello_begin_at(&state, nonce, 0, sid_a, 2_004)
+        else {
+            return Err("expected challenge".into());
+        };
+        let sig_exp = kp1.sign(&c_exp, HelloSigAlg::RsaPssSha256)?;
+        assert!(matches!(
+            handle_hello_complete_at(
+                &state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid_a,
+                    target_pid: 0,
+                    challenge: c_exp,
+                    algorithm: 2,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &sig_exp,
+                    now: 2_065,
+                },
+            ),
+            Response::CredentialResult {
+                allowed: false,
+                lockout_remaining_secs: 30,
+                ..
+            }
+        ));
+
+        verify_hello_wrong_key_old_nonce_and_revoke(&state, nonce, sid_a, &kp1, &kp_wrong)?;
+        let diag_text = std::fs::read_to_string(dir.join("service-diag.jsonl"))?;
+        assert!(diag_text.contains("hello_register") && diag_text.contains("hello_complete"));
+        assert!(!diag_text.contains("4321"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn verify_hello_wrong_key_old_nonce_and_revoke(
+        state: &Arc<Mutex<ServiceState>>,
+        nonce: [u8; 16],
+        sid_a: &str,
+        kp1: &applock_sys::crypto::TestRsaKeyPair,
+        kp_wrong: &applock_sys::crypto::TestRsaKeyPair,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use applock_sys::crypto::HelloSigAlg;
+
+        let unknown_sig = kp1.sign(&[88_u8; 32], HelloSigAlg::RsaPssSha256)?;
+        assert!(matches!(
+            handle_hello_complete_at(
+                state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid_a,
+                    target_pid: 0,
+                    challenge: [88_u8; 32],
+                    algorithm: 2,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &unknown_sig,
+                    now: 2_100,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+        let Response::HelloChallenge {
+            challenge: c_wk, ..
+        } = handle_hello_begin_at(state, nonce, 0, sid_a, 2_170)
+        else {
+            return Err("expected challenge".into());
+        };
+        let wrong_sig = kp_wrong.sign(&c_wk, HelloSigAlg::RsaPssSha256)?;
+        assert!(matches!(
+            handle_hello_complete_at(
+                state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid_a,
+                    target_pid: 0,
+                    challenge: c_wk,
+                    algorithm: 2,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &wrong_sig,
+                    now: 2_171,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+        assert!(matches!(
+            handle_hello_revoke_at(state, nonce, b"wrong", sid_a, 2_500),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+        assert!(matches!(
+            handle_hello_revoke_at(state, nonce, b"4321", sid_a, 4_350),
+            Response::CredentialResult { allowed: true, .. }
+        ));
+        Ok(())
     }
 }

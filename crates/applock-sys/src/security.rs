@@ -8,22 +8,25 @@ use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HLOCAL,
+    CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HLOCAL,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-    SetNamedSecurityInfoW, SE_FILE_OBJECT, SE_REGISTRY_KEY,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT, SE_REGISTRY_KEY,
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, CreateWellKnownSid, EqualSid, GetAce, GetAclInformation,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::{to_wide_null, WinError};
@@ -118,6 +121,90 @@ fn has_install_marker_in(root: HKEY, subkey: &str) -> Result<bool, WinError> {
         });
     }
     Ok(reg_type == REG_DWORD && data == 1)
+}
+
+/// Returns the string SID (e.g. `S-1-5-21-...`) of the Windows user token owning `pid`.
+///
+/// # Errors
+/// Returns `WinError` if opening the process or querying its token user fails.
+pub fn query_process_user_sid(pid: u32) -> Result<String, WinError> {
+    if pid == 0 {
+        return Err(WinError {
+            code: 87,
+            context: "query_process_user_sid(pid=0)",
+        });
+    }
+    // SAFETY: Process/token handles are checked non-null and closed before returning;
+    // `ConvertSidToStringSidW` allocates `wide_sid` which is freed via `LocalFree`.
+    unsafe {
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return Err(WinError {
+                code: GetLastError(),
+                context: "OpenProcess(USER_SID)",
+            });
+        }
+        let mut token = ptr::null_mut();
+        let ok_tok = OpenProcessToken(proc_handle, TOKEN_QUERY, &raw mut token);
+        let tok_err = GetLastError();
+        let _ = CloseHandle(proc_handle);
+        if ok_tok == 0 || token.is_null() {
+            return Err(WinError {
+                code: tok_err,
+                context: "OpenProcessToken(USER_SID)",
+            });
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut needed);
+        if needed == 0 || needed > 1024 {
+            let err = GetLastError();
+            let _ = CloseHandle(token);
+            return Err(WinError {
+                code: err,
+                context: "GetTokenInformation(size)",
+            });
+        }
+        let mut buf = vec![0_u8; usize::try_from(needed).unwrap_or(0)];
+        let ok_info = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &raw mut needed,
+        );
+        let info_err = GetLastError();
+        let _ = CloseHandle(token);
+        if ok_info == 0 {
+            return Err(WinError {
+                code: info_err,
+                context: "GetTokenInformation(TokenUser)",
+            });
+        }
+        let token_user = ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut wide_sid: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &raw mut wide_sid) == 0 || wide_sid.is_null()
+        {
+            return Err(WinError {
+                code: GetLastError(),
+                context: "ConvertSidToStringSidW",
+            });
+        }
+        let mut len = 0_usize;
+        while len < 256 && *wide_sid.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(wide_sid, len));
+        LocalFree(wide_sid as HLOCAL);
+        Ok(sid_str)
+    }
+}
+
+/// Returns the string SID of the current process's Windows user token.
+///
+/// # Errors
+/// Returns `WinError` if querying the current process token fails.
+pub fn current_user_sid() -> Result<String, WinError> {
+    query_process_user_sid(crate::current_process_id())
 }
 
 /// Creates/updates `HKLM\SOFTWARE\AppLock\Installed = 1` with a `SYSTEM`/`Administrators`-only ACL.
@@ -437,6 +524,13 @@ mod tests {
 
         clear_install_marker_in(HKEY_CURRENT_USER, &test_subkey)?;
         assert!(!has_install_marker_in(HKEY_CURRENT_USER, &test_subkey)?);
+        Ok(())
+    }
+
+    #[test]
+    fn current_user_sid_is_well_formed_s_1() -> Result<(), WinError> {
+        let sid = current_user_sid()?;
+        assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
         Ok(())
     }
 }
