@@ -856,7 +856,7 @@ mod tests {
             cancel: &Arc<AtomicBool>,
         ) -> HelloSignOutcome {
             if cancel.load(Ordering::Acquire) {
-                return HelloSignOutcome::Cancelled;
+                return HelloSignOutcome::Cancelled { hresult: -2_147_023_673 };
             }
             self.sign.clone()
         }
@@ -1177,7 +1177,7 @@ mod tests {
         let mock_rate_limited = MockHelloAuth::new(
             active_snap,
             HelloBeginResult::RateLimited,
-            HelloSignOutcome::Cancelled,
+            HelloSignOutcome::Cancelled { hresult: -2_147_023_673 },
             HelloCompleteResult::Allowed,
         );
         assert_eq!(

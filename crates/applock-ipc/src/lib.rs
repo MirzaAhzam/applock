@@ -746,10 +746,6 @@ fn fmt_hello_and_policy_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fm
             .field("path", path)
             .field("require_password_only", require_password_only)
             .finish(),
-        Request::ListAppPasswordPolicies { nonce } => f
-            .debug_struct("ListAppPasswordPolicies")
-            .field("nonce", nonce)
-            .finish(),
         Request::CanHelloUnlock {
             nonce,
             target_pid,
@@ -774,6 +770,16 @@ fn fmt_hello_and_policy_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fm
             .field("algorithm", algorithm)
             .field("outcome_tag", outcome_tag)
             .field("signature_len", &signature.len())
+            .finish(),
+        other => fmt_hello_diag_request(other, f),
+    }
+}
+
+fn fmt_hello_diag_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match req {
+        Request::ListAppPasswordPolicies { nonce } => f
+            .debug_struct("ListAppPasswordPolicies")
+            .field("nonce", nonce)
             .finish(),
         Request::ListHelloDiagnostics { nonce } => f
             .debug_struct("ListHelloDiagnostics")
@@ -2009,18 +2015,7 @@ impl Response {
                 out.push(*algorithm);
                 out.push(u8::from(*auto_prompt));
             }
-            Self::DiagnosticLines { nonce, lines } => {
-                if lines.len() > MAX_DIAGNOSTIC_LINES {
-                    return Err(IpcError::MalformedPayload);
-                }
-                out.push(RESP_DIAGNOSTIC_LINES);
-                out.extend_from_slice(nonce);
-                let count = u16::try_from(lines.len()).unwrap_or(0);
-                out.extend_from_slice(&count.to_le_bytes());
-                for line in lines {
-                    write_bytes(out, line.as_bytes())?;
-                }
-            }
+            Self::DiagnosticLines { nonce, lines } => encode_diagnostic_lines(out, *nonce, lines)?,
             Self::Error { nonce, code } => {
                 out.push(255);
                 out.extend_from_slice(nonce);
@@ -2205,6 +2200,24 @@ fn decode_hello_status_info(nonce: [u8; 16], rest: &[u8]) -> Result<Response, Ip
         algorithm,
         auto_prompt: rest[11] == 1,
     })
+}
+
+fn encode_diagnostic_lines(
+    out: &mut Vec<u8>,
+    nonce: [u8; 16],
+    lines: &[String],
+) -> Result<(), IpcError> {
+    if lines.len() > MAX_DIAGNOSTIC_LINES {
+        return Err(IpcError::MalformedPayload);
+    }
+    out.push(RESP_DIAGNOSTIC_LINES);
+    out.extend_from_slice(&nonce);
+    let count = u16::try_from(lines.len()).unwrap_or(0);
+    out.extend_from_slice(&count.to_le_bytes());
+    for line in lines {
+        write_bytes(out, line.as_bytes())?;
+    }
+    Ok(())
 }
 
 fn decode_diagnostic_lines(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
