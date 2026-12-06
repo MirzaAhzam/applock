@@ -378,10 +378,9 @@ fn decode_locked_apps(cur: &mut &[u8], version: u16) -> Result<Vec<LockedApp>, C
     Ok(locked_apps)
 }
 
-fn decode_path_metadata(
-    cur: &mut &[u8],
-    version: u16,
-) -> Result<(u32, u64, Option<String>, Option<String>, Option<u32>), CoreError> {
+type DecodedPathMeta = (u32, u64, Option<String>, Option<String>, Option<u32>);
+
+fn decode_path_metadata(cur: &mut &[u8], version: u16) -> Result<DecodedPathMeta, CoreError> {
     if version < CONFIG_VERSION_V3 {
         return Ok((0, 0, None, None, None));
     }

@@ -256,6 +256,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     let lock_s = LockStrings::load(lang);
     let mgr_s = ManagerStrings::load(lang);
     window.global::<Tokens>().set_rtl(lang.is_rtl());
+    apply_hello_strings(window, &mgr_s);
     window.set_window_title(mgr_s.title.into());
     window.set_setup_title(mgr_s.setup_title.into());
     window.set_setup_prompt(mgr_s.setup_prompt.into());
@@ -322,8 +323,7 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_relock_60m_label(mgr_s.relock_60m.into());
     window.set_relock_never_label(mgr_s.relock_never.into());
     window.set_password_only_label(mgr_s.hello_require_password_item.into());
-    window.set_limits_hello(mgr_s.limits_hello.clone().into());
-    apply_hello_strings(window, &mgr_s);
+    window.set_limits_hello(mgr_s.limits_hello.into());
 }
 
 fn apply_hello_strings(window: &ManagerWindow, mgr_s: &ManagerStrings) {
