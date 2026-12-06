@@ -1,10 +1,13 @@
 //! Local-only Windows named pipe server and client with explicit ACLs and PID verification.
 
+use std::mem::{size_of, zeroed};
 use std::ptr;
+use std::ffi::c_void;
 
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
@@ -12,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
@@ -280,6 +284,86 @@ fn write_pipe_frame(handle: HANDLE, data: &[u8]) -> Result<(), WinError> {
     Ok(())
 }
 
+#[repr(C)]
+struct WinTrustFileInfo {
+    cb_struct: u32,
+    pcwsz_file_path: *const u16,
+    h_file: HANDLE,
+    pg_known_subject: *const GUID,
+}
+
+#[repr(C)]
+struct WinTrustData {
+    cb_struct: u32,
+    p_policy_callback_data: *mut c_void,
+    p_sip_client_data: *mut c_void,
+    dw_ui_choice: u32,
+    fdw_revocation_checks: u32,
+    dw_union_choice: u32,
+    p_file: *mut WinTrustFileInfo,
+    dw_state_action: u32,
+    h_wvt_state_data: HANDLE,
+    pwsz_url_reference: *const u16,
+    dw_prov_flags: u32,
+    dw_ui_context: u32,
+    p_signature_settings: *mut c_void,
+}
+
+/// Checks whether `exe_path` carries a valid OS-verified Authenticode signature via `WinVerifyTrust`.
+#[must_use]
+pub fn verify_authenticode_signature(exe_path: &str) -> bool {
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WINTRUST_ACTION_GENERIC_VERIFY_V2: GUID = GUID {
+        data1: 0x00AA_C56B,
+        data2: 0xCD44,
+        data3: 0x11D0,
+        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
+    type FarProc = unsafe extern "system" fn() -> isize;
+    type WinVerifyTrustFn = unsafe extern "system" fn(HWND, *mut GUID, *mut WinTrustData) -> i32;
+
+    if exe_path.trim().is_empty() {
+        return false;
+    }
+    let dll_w = to_wide_null("wintrust.dll");
+    let path_w = to_wide_null(exe_path);
+    // SAFETY: Dynamically loads `wintrust.dll` and invokes `WinVerifyTrust` on valid stack structs.
+    unsafe {
+        let hmod = LoadLibraryW(dll_w.as_ptr());
+        if hmod.is_null() {
+            return false;
+        }
+        let Some(proc) = GetProcAddress(hmod, c"WinVerifyTrust".as_ptr().cast()) else {
+            let _ = FreeLibrary(hmod);
+            return false;
+        };
+        let win_verify_trust = std::mem::transmute::<FarProc, WinVerifyTrustFn>(proc);
+        let mut file_info = WinTrustFileInfo {
+            cb_struct: u32::try_from(size_of::<WinTrustFileInfo>()).unwrap_or(0),
+            pcwsz_file_path: path_w.as_ptr(),
+            h_file: ptr::null_mut(),
+            pg_known_subject: ptr::null(),
+        };
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let mut data: WinTrustData = zeroed();
+        data.cb_struct = u32::try_from(size_of::<WinTrustData>()).unwrap_or(0);
+        data.dw_ui_choice = WTD_UI_NONE;
+        data.fdw_revocation_checks = WTD_REVOKE_NONE;
+        data.dw_union_choice = WTD_CHOICE_FILE;
+        data.p_file = &raw mut file_info;
+        data.dw_state_action = WTD_STATEACTION_VERIFY;
+        let rc = win_verify_trust(ptr::null_mut(), &raw mut action, &raw mut data);
+        data.dw_state_action = WTD_STATEACTION_CLOSE;
+        let _ = win_verify_trust(ptr::null_mut(), &raw mut action, &raw mut data);
+        let _ = FreeLibrary(hmod);
+        rc == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +425,15 @@ mod tests {
         };
         assert_eq!(msg, b"lock_event");
         Ok(())
+    }
+
+    #[test]
+    fn verify_authenticode_signature_rejects_missing_or_unsigned_files() {
+        assert!(!verify_authenticode_signature(""));
+        assert!(!verify_authenticode_signature(r"C:\__nonexistent__\fake.exe"));
+        let p = std::env::temp_dir().join(format!("applock_unsigned_{}.exe", std::process::id()));
+        let _ = std::fs::write(&p, b"MZfake");
+        assert!(!verify_authenticode_signature(&p.to_string_lossy()));
+        let _ = std::fs::remove_file(&p);
     }
 }

@@ -865,6 +865,7 @@ export component ManagerWindow inherits Window {
     in property <string> hello-hint-finger: "";
     in property <string> hello-hint-face: "";
     in property <string> hello-honest-note: "";
+    in property <string> hello-diag-btn-label: "Save Hello diagnostic";
 
     // Limits tab
     in property <string> limits-intro: "";
@@ -938,6 +939,7 @@ export component ManagerWindow inherits Window {
     callback reregister-hello-clicked(string);
     callback toggle-hello-auto-prompt(bool, string);
     callback open-hello-settings(int);
+    callback save-hello-diag-clicked();
     callback toggle-language();
     callback toggle-theme();
     callback refresh-activity();
@@ -2222,6 +2224,54 @@ export component ManagerWindow inherits Window {
                                             font-size: Tokens.font-caption;
                                             wrap: word-wrap;
                                             horizontal-alignment: Tokens.rtl ? right : left;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: Tokens.rtl ? end : start;
+
+                                    Rectangle {
+                                        width: 190px;
+                                        height: 32px;
+                                        background: Tokens.bg;
+                                        border-color: diag-focus.has-focus ? Tokens.accent : Tokens.border;
+                                        border-width: diag-focus.has-focus ? Tokens.focus-ring : 1px;
+                                        border-radius: Tokens.radius-control;
+                                        opacity: !root.hello-busy ? 1.0 : 0.6;
+                                        accessible-role: button;
+                                        accessible-label: root.hello-diag-btn-label;
+
+                                        diag-focus := FocusScope {
+                                            enabled: !root.hello-busy;
+                                            key-pressed(event) => {
+                                                if (event.text == Key.Return || event.text == " ") {
+                                                    root.save-hello-diag-clicked();
+                                                    accept
+                                                }
+                                                reject
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            enabled: !root.hello-busy;
+                                            mouse-cursor: !root.hello-busy ? pointer : default;
+                                            clicked => {
+                                                root.save-hello-diag-clicked();
+                                            }
+                                        }
+
+                                        Text {
+                                            x: Tokens.space-xs;
+                                            width: parent.width - Tokens.space-xs * 2;
+                                            height: 100%;
+                                            text: root.hello-diag-btn-label;
+                                            color: Tokens.text;
+                                            font-size: Tokens.font-caption;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            overflow: elide;
                                         }
                                     }
                                 }

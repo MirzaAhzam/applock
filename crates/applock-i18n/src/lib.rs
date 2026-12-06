@@ -395,6 +395,12 @@ pub struct ManagerStrings {
     pub hello_honest_note: String,
     /// Short checkbox label on Apps and Folders rows for password-only enforcement.
     pub hello_require_password_item: String,
+    /// Button saving non-secret Windows Hello diagnostic report to a text file.
+    pub hello_diag_btn: String,
+    /// Confirmation message shown after saving the Hello diagnostic report.
+    pub hello_diag_saved: String,
+    /// Error message shown when writing the Hello diagnostic report fails.
+    pub hello_diag_failed: String,
     /// Honest limits tab bullet covering Windows Hello PIN fallback.
     pub limits_hello: String,
 }
@@ -570,6 +576,12 @@ impl ManagerStrings {
             "Windows Hello prompts may also accept your Windows PIN, and AppLock cannot restrict them to biometrics only. Your AppLock password or PIN stays the root of trust, between convenience and security.",
         );
         self.hello_require_password_item = get("mgr_hello_require_password_item", "Password only");
+        self.hello_diag_btn = get("mgr_hello_diag_btn", "Save Hello diagnostic");
+        self.hello_diag_saved = get("mgr_hello_diag_saved", "Hello diagnostic saved.");
+        self.hello_diag_failed = get(
+            "mgr_hello_diag_failed",
+            "Could not save Hello diagnostic.",
+        );
         self.limits_hello = get(
             "mgr_limits_hello",
             "Windows Hello prompts are convenience between usability and security: Windows may accept your Windows PIN inside the prompt, and AppLock cannot restrict it to biometrics only. Use Password only on sensitive apps or folders.",
@@ -730,6 +742,9 @@ mod tests {
                 &mgr.hello_open_face,
                 &mgr.hello_honest_note,
                 &mgr.hello_require_password_item,
+                &mgr.hello_diag_btn,
+                &mgr.hello_diag_saved,
+                &mgr.hello_diag_failed,
                 &mgr.limits_hello,
             ] {
                 assert!(!field.is_empty());

@@ -44,7 +44,8 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHChangeNotify, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE,
@@ -1541,6 +1542,46 @@ pub fn browse_any_file_dialog() -> Option<String> {
     }
 }
 
+/// Opens a native Windows Save File dialog for exporting diagnostic `.txt` logs.
+#[must_use]
+pub fn browse_save_text_dialog(default_name: &str) -> Option<String> {
+    let mut file_buf = vec![0_u16; MAX_PATH as usize * 2];
+    let wide_default: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = wide_default.len().min(file_buf.len().saturating_sub(1));
+    file_buf[..copy_len].copy_from_slice(&wide_default[..copy_len]);
+    let filter = to_wide_null("Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0");
+    let title = to_wide_null("Save Windows Hello diagnostic report");
+    let def_ext = to_wide_null("txt");
+
+    // SAFETY: `OPENFILENAMEW` is zero-initialized with valid buffers.
+    unsafe {
+        let mut ofn: OPENFILENAMEW = zeroed();
+        ofn.lStructSize = u32::try_from(size_of::<OPENFILENAMEW>()).unwrap_or(0);
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = u32::try_from(file_buf.len()).unwrap_or(260);
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.lpstrDefExt = def_ext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if GetSaveFileNameW(&raw mut ofn) == 0 {
+            return None;
+        }
+    }
+
+    let end = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..end])
+        .trim()
+        .to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 /// Opens a native Windows folder picker and returns the selected directory path.
 #[must_use]
 pub fn browse_folder_dialog() -> Option<String> {
@@ -1565,6 +1606,46 @@ pub fn browse_folder_dialog() -> Option<String> {
         .position(|&c| c == 0)
         .unwrap_or(path_buf.len());
     let path = String::from_utf16_lossy(&path_buf[..end])
+        .trim()
+        .to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+/// Opens a native Windows Save File dialog for exporting diagnostic `.txt` logs.
+#[must_use]
+pub fn browse_save_text_dialog(default_name: &str) -> Option<String> {
+    let mut file_buf = vec![0_u16; MAX_PATH as usize * 2];
+    let wide_default: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = wide_default.len().min(file_buf.len().saturating_sub(1));
+    file_buf[..copy_len].copy_from_slice(&wide_default[..copy_len]);
+    let filter = to_wide_null("Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0");
+    let title = to_wide_null("Save Windows Hello diagnostic report");
+    let def_ext = to_wide_null("txt");
+
+    // SAFETY: `OPENFILENAMEW` is zero-initialized with valid buffers.
+    unsafe {
+        let mut ofn: OPENFILENAMEW = zeroed();
+        ofn.lStructSize = u32::try_from(size_of::<OPENFILENAMEW>()).unwrap_or(0);
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = u32::try_from(file_buf.len()).unwrap_or(260);
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.lpstrDefExt = def_ext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if GetSaveFileNameW(&raw mut ofn) == 0 {
+            return None;
+        }
+    }
+
+    let end = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..end])
         .trim()
         .to_string();
     if path.is_empty() {

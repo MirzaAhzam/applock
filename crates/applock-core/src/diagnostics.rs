@@ -104,6 +104,12 @@ impl DiagnosticLog {
         }
     }
 
+    /// Returns the active diagnostic log file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Appends one `DiagnosticRecord`, rotating `.jsonl -> .jsonl.1 -> .jsonl.2` at `max_bytes`.
     pub fn append(&self, record: &DiagnosticRecord) {
         let line = record.to_json_line();

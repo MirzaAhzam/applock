@@ -29,7 +29,9 @@ use applock_ipc::{
 };
 use applock_sys::crypto::fill_random;
 use applock_sys::etw::EtwSession;
-use applock_sys::pipe::{PipeServer, EVENT_PIPE_NAME, PIPE_NAME};
+use applock_sys::pipe::{
+    verify_authenticode_signature, ClientIdentity, PipeServer, EVENT_PIPE_NAME, PIPE_NAME,
+};
 use applock_sys::process::{
     collect_process_tree, current_cpu_time_100ns, current_private_memory_bytes, is_process_alive,
     launch_hidden_command, peak_commit_memory_bytes, query_image_path, query_parent_pid,
@@ -169,6 +171,9 @@ struct PendingHelloChallenge {
 
 const HELLO_CHALLENGE_TTL_SECS: u64 = 60;
 const MAX_PENDING_HELLO_CHALLENGES: usize = 64;
+const HELLO_BEGIN_WINDOW_SECS: u64 = 10;
+const HELLO_BEGIN_MAX_ATTEMPTS: usize = 8;
+const MAX_HELLO_DIAG_RETURN: usize = 40;
 
 struct ServiceState {
     config_path: PathBuf,
@@ -183,6 +188,7 @@ struct ServiceState {
     unlocked_instances: HashMap<String, Vec<UnlockedInstance>>,
     relock_errors: HashMap<String, String>,
     hello_challenges: HashMap<[u8; 32], PendingHelloChallenge>,
+    hello_begin_history: HashMap<String, Vec<u64>>,
     vault_timer: Arc<VaultTimerHub>,
 }
 
@@ -530,10 +536,93 @@ fn verify_and_update_at(
     (decision.allowed, decision.lockout_remaining_secs)
 }
 
-fn spawn_pipe_server(state: &Arc<Mutex<ServiceState>>) {
+fn current_exe_trusted_dir_and_signed() -> (Option<PathBuf>, bool) {
+    let Ok(exe) = env::current_exe() else {
+        return (None, false);
+    };
+    let signed = verify_authenticode_signature(&exe.to_string_lossy());
+    let dir = exe.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    (dir, signed)
+}
+
+fn authorize_pipe_client(
+    identity: &ClientIdentity,
+    trusted_dir: Option<&Path>,
+    service_signed: bool,
+    allow_e2e_client: bool,
+    client_signed: impl FnOnce(&str) -> bool,
+) -> Result<(), &'static str> {
+    if identity.pid == 0 {
+        return Err("missing_pid");
+    }
+    if !identity.user_sid.starts_with("S-1-") {
+        return Err("missing_sid");
+    }
+    let Some(expected_dir) = trusted_dir else {
+        return Err("service_dir_unknown");
+    };
+    let canon_exe =
+        std::fs::canonicalize(&identity.image_path).map_err(|_| "image_unresolvable")?;
+    if canon_exe.parent() != Some(expected_dir) {
+        return Err("untrusted_dir");
+    }
+    let file_name = canon_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or("missing_exe_name")?;
+    let allowed_exe = matches!(
+        file_name.as_str(),
+        "applock-agent.exe" | "applock-lockui.exe" | "applock-manager.exe"
+    ) || (allow_e2e_client && file_name == "applock-e2e.exe");
+    if !allowed_exe {
+        return Err("disallowed_executable");
+    }
+    if service_signed && !client_signed(&identity.image_path) {
+        return Err("unsigned_client");
+    }
+    Ok(())
+}
+
+fn reject_unauthorized_pipe_client(
+    state: &Arc<Mutex<ServiceState>>,
+    server: &PipeServer,
+    identity: &ClientIdentity,
+    reason: &'static str,
+) {
+    let exe_name = Path::new(&identity.image_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown");
+    if let Ok(guard) = state.lock() {
+        guard.log_diag(
+            "ipc_auth",
+            identity.pid,
+            exe_name,
+            None,
+            "pipe_acl",
+            None,
+            reason,
+            0x8007_0005,
+        );
+    }
+    if let Ok(bytes) = (Response::Error {
+        nonce: [0_u8; 16],
+        code: 403,
+    })
+    .encode()
+    {
+        let _ = server.write_frame(&bytes);
+    }
+    server.disconnect();
+}
+
+fn spawn_pipe_server(state: &Arc<Mutex<ServiceState>>, allow_e2e_client: bool) {
     const PIPE_WORKERS: usize = 4;
+    let (trusted_dir, service_signed) = current_exe_trusted_dir_and_signed();
     for worker_idx in 0..PIPE_WORKERS {
         let worker_state = Arc::clone(state);
+        let worker_dir = trusted_dir.clone();
         let _ = thread::Builder::new()
             .name(format!("applock-ipc-{worker_idx}"))
             .spawn(move || {
@@ -547,6 +636,16 @@ fn spawn_pipe_server(state: &Arc<Mutex<ServiceState>>) {
                     let Ok(identity) = server.accept() else {
                         continue;
                     };
+                    if let Err(reason) = authorize_pipe_client(
+                        &identity,
+                        worker_dir.as_deref(),
+                        service_signed,
+                        allow_e2e_client,
+                        verify_authenticode_signature,
+                    ) {
+                        reject_unauthorized_pipe_client(&worker_state, &server, &identity, reason);
+                        continue;
+                    }
                     if let Ok(frame) = server.read_frame() {
                         let resp =
                             handle_ipc_frame_with_sid(&worker_state, &identity.user_sid, &frame);
@@ -1877,6 +1976,7 @@ fn dispatch_extra_request(
         Request::ListAppPasswordPolicies { nonce } => {
             list_app_password_policies_response(state, nonce)
         }
+        Request::ListHelloDiagnostics { nonce } => list_hello_diagnostics_response(state, nonce),
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -2031,6 +2131,78 @@ fn issue_pending_hello_challenge(
     );
 }
 
+fn is_hello_allowed_for_target(
+    config: &AppConfig,
+    app_id: Option<&str>,
+    raw_path: Option<&str>,
+) -> bool {
+    if let Some(path) = raw_path.map(str::trim).filter(|p| !p.is_empty()) {
+        return !path_requires_password_only(config, path);
+    }
+    !app_id.is_some_and(|id| is_hello_blocked_for_app(config, id))
+}
+
+fn record_hello_begin_rate_limit(guard: &mut ServiceState, caller_sid: &str, now: u64) -> bool {
+    let cutoff = now.saturating_sub(HELLO_BEGIN_WINDOW_SECS);
+    if guard.hello_begin_history.len() > 32 {
+        guard.hello_begin_history.retain(|_, ts| {
+            ts.retain(|&t| t >= cutoff);
+            !ts.is_empty()
+        });
+    }
+    let key = caller_sid.to_ascii_uppercase();
+    let timestamps = guard.hello_begin_history.entry(key).or_default();
+    timestamps.retain(|&t| t >= cutoff);
+    if timestamps.len() >= HELLO_BEGIN_MAX_ATTEMPTS {
+        return false;
+    }
+    timestamps.push(now);
+    true
+}
+
+fn collect_sanitized_hello_diag_lines(path: &Path, out: &mut Vec<String>) {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let relevant = lower.contains("\"event\":\"hello")
+            || lower.contains("\"event\":\"ipc_auth\"")
+            || lower.contains("\"strategy\":\"windows_hello\"");
+        let unsafe_field = lower.contains("secret")
+            || lower.contains("pin_hash")
+            || lower.contains("password")
+            || lower.contains("signature")
+            || lower.contains("public_key");
+        if relevant && !unsafe_field {
+            let truncated: String = trimmed.chars().take(360).collect();
+            out.push(truncated);
+        }
+    }
+}
+
+fn list_hello_diagnostics_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) -> Response {
+    let (svc_path, agent_path) = match state.lock() {
+        Ok(guard) => (
+            guard.service_diag.path().to_path_buf(),
+            guard.agent_diag.path().to_path_buf(),
+        ),
+        Err(_) => return Response::Error { nonce, code: 500 },
+    };
+    let mut lines = Vec::new();
+    collect_sanitized_hello_diag_lines(&svc_path, &mut lines);
+    collect_sanitized_hello_diag_lines(&agent_path, &mut lines);
+    if lines.len() > MAX_HELLO_DIAG_RETURN {
+        let start = lines.len().saturating_sub(MAX_HELLO_DIAG_RETURN);
+        lines.drain(..start);
+    }
+    Response::DiagnosticLines { nonce, lines }
+}
+
 fn handle_hello_begin_at(
     state: &Arc<Mutex<ServiceState>>,
     nonce: [u8; 16],
@@ -2042,10 +2214,7 @@ fn handle_hello_begin_at(
     let Ok(mut guard) = state.lock() else {
         return Response::Error { nonce, code: 500 };
     };
-    if resolved_app
-        .as_deref()
-        .is_some_and(|id| is_hello_blocked_for_app(&guard.config, id))
-    {
+    if !is_hello_allowed_for_target(&guard.config, resolved_app.as_deref(), None) {
         guard.log_diag(
             "hello_begin",
             target_pid,
@@ -2075,6 +2244,19 @@ fn handle_hello_begin_at(
             allowed: false,
             lockout_remaining_secs: rem,
         };
+    }
+    if !record_hello_begin_rate_limit(&mut guard, caller_sid, now) {
+        guard.log_diag(
+            "hello_begin",
+            target_pid,
+            "hello",
+            None,
+            "windows_hello",
+            None,
+            "rate_limited",
+            429,
+        );
+        return Response::Error { nonce, code: 429 };
     }
     let Some(alg) = guard
         .config
@@ -2155,10 +2337,7 @@ fn handle_hello_complete_at(
     };
     // Always consume challenge immediately so any replay attempt fails closed.
     let pending = guard.hello_challenges.remove(&attempt.challenge);
-    if resolved_app
-        .as_deref()
-        .is_some_and(|id| is_hello_blocked_for_app(&guard.config, id))
-    {
+    if !is_hello_allowed_for_target(&guard.config, resolved_app.as_deref(), None) {
         guard.log_diag(
             "hello_complete",
             attempt.target_pid,
@@ -2383,18 +2562,10 @@ fn handle_can_hello_unlock_at(
     if !active_hello {
         return Response::Ack { nonce, ok: false };
     }
-    if !path.trim().is_empty() {
-        return Response::Ack {
-            nonce,
-            ok: !path_requires_password_only(&guard.config, path),
-        };
-    }
-    let app_blocked = resolved_app
-        .as_deref()
-        .is_some_and(|id| is_hello_blocked_for_app(&guard.config, id));
+    let path_opt = (!path.trim().is_empty()).then_some(path);
     Response::Ack {
         nonce,
-        ok: !app_blocked,
+        ok: is_hello_allowed_for_target(&guard.config, resolved_app.as_deref(), path_opt),
     }
 }
 
@@ -2420,7 +2591,7 @@ fn handle_hello_unlock_path_at(
             };
         };
         let pending = guard.hello_challenges.remove(&attempt.challenge);
-        if path_requires_password_only(&guard.config, raw_path) {
+        if !is_hello_allowed_for_target(&guard.config, None, Some(raw_path)) {
             guard.log_diag(
                 "hello_unlock_path",
                 0,
@@ -3385,6 +3556,7 @@ fn suspend_classic_or_tree_etw(
 
 fn run_service(args: &[String]) -> ExitCode {
     let (config_path, diag_override, apps_override) = parse_service_args(args);
+    let allow_e2e_client = diag_override.is_some();
     let (config, tamper_locked) = load_or_init_config(&config_path, &apps_override);
     let rules = RuleEngine::from_apps(&config.locked_apps);
     let diag_dir = diag_override.unwrap_or_else(|| diag_dir_from_config(&config_path));
@@ -3414,13 +3586,14 @@ fn run_service(args: &[String]) -> ExitCode {
         unlocked_instances: HashMap::new(),
         relock_errors: HashMap::new(),
         hello_challenges: HashMap::new(),
+        hello_begin_history: HashMap::new(),
         vault_timer,
     }));
     enable_vault_privileges();
     reconcile_vault_on_startup(&state);
     spawn_vault_timer_worker(&state);
 
-    spawn_pipe_server(&state);
+    spawn_pipe_server(&state, allow_e2e_client);
 
     let (tx, rx) = std::sync::mpsc::channel::<(u32, String)>();
     let state_etw = Arc::clone(&state);
@@ -3712,6 +3885,7 @@ mod tests {
             tamper_locked: false,
             relock_errors: HashMap::new(),
             hello_challenges: HashMap::new(),
+            hello_begin_history: HashMap::new(),
             vault_timer: Arc::new(VaultTimerHub::new()),
         }));
         Some((state, dir))
@@ -4053,6 +4227,7 @@ mod tests {
             tamper_locked: false,
             relock_errors: HashMap::new(),
             hello_challenges: HashMap::new(),
+            hello_begin_history: HashMap::new(),
             vault_timer: Arc::new(VaultTimerHub::new()),
         }));
         assert!(matches!(
@@ -5135,6 +5310,248 @@ mod tests {
             ),
             Response::CredentialResult { allowed: false, .. }
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn hello_concurrent_pids_fast_switch_and_restart_fail_closed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use applock_sys::crypto::{HelloSigAlg, TestRsaKeyPair};
+
+        let Some((state, dir)) = test_service_state(b"4321") else {
+            return Ok(());
+        };
+        let kp = TestRsaKeyPair::generate_rsa2048()?;
+        let sid = "S-1-5-21-777-888-999-1001";
+        let sid_other = "S-1-5-21-777-888-999-1002";
+        let nonce = [41_u8; 16];
+        assert!(matches!(
+            handle_hello_register_at(&state, nonce, b"4321", 1, kp.public_blob.clone(), sid, 100),
+            Response::CredentialResult { allowed: true, .. }
+        ));
+
+        let Response::HelloChallenge { challenge: c_a, .. } =
+            handle_hello_begin_at(&state, nonce, 101, sid, 200)
+        else {
+            return Err("expected challenge for pid 101".into());
+        };
+        let Response::HelloChallenge { challenge: c_b, .. } =
+            handle_hello_begin_at(&state, nonce, 202, sid, 200)
+        else {
+            return Err("expected challenge for pid 202".into());
+        };
+        assert_ne!(c_a, c_b);
+        let sig_a = kp.sign(&c_a, HelloSigAlg::RsaPkcs1Sha256)?;
+        assert!(matches!(
+            handle_hello_complete_at(
+                &state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid,
+                    target_pid: 202,
+                    challenge: c_a,
+                    algorithm: 1,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &sig_a,
+                    now: 201,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+        let sig_b = kp.sign(&c_b, HelloSigAlg::RsaPkcs1Sha256)?;
+        assert!(matches!(
+            handle_hello_complete_at(
+                &state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid_other,
+                    target_pid: 202,
+                    challenge: c_b,
+                    algorithm: 1,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &sig_b,
+                    now: 201,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+
+        let Response::HelloChallenge {
+            challenge: stale_before_restart,
+            ..
+        } = handle_hello_begin_at(&state, nonce, 303, sid, 300)
+        else {
+            return Err("expected pre-restart challenge".into());
+        };
+        let stale_sig = kp.sign(&stale_before_restart, HelloSigAlg::RsaPkcs1Sha256)?;
+        if let Ok(mut g) = state.lock() {
+            g.hello_challenges.clear();
+        }
+        assert!(matches!(
+            handle_hello_complete_at(
+                &state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid,
+                    target_pid: 303,
+                    challenge: stale_before_restart,
+                    algorithm: 1,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &stale_sig,
+                    now: 301,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn hello_rate_limit_revoked_key_and_diag_sanitization(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use applock_sys::crypto::{HelloSigAlg, TestRsaKeyPair};
+
+        let Some((state, dir)) = test_service_state(b"4321") else {
+            return Ok(());
+        };
+        let kp = TestRsaKeyPair::generate_rsa2048()?;
+        let sid = "S-1-5-21-777-888-999-1001";
+        let nonce = [42_u8; 16];
+        assert!(matches!(
+            handle_hello_register_at(&state, nonce, b"4321", 1, kp.public_blob.clone(), sid, 100),
+            Response::CredentialResult { allowed: true, .. }
+        ));
+
+        for i in 0..HELLO_BEGIN_MAX_ATTEMPTS {
+            let pid = 400 + u32::try_from(i).unwrap_or(0);
+            assert!(matches!(
+                handle_hello_begin_at(&state, nonce, pid, sid, 500),
+                Response::HelloChallenge { .. }
+            ));
+        }
+        assert!(matches!(
+            handle_hello_begin_at(&state, nonce, 499, sid, 500),
+            Response::Error { code: 429, .. }
+        ));
+        assert_eq!(
+            state.lock().map_or(0, |g| g.config.lockout.remaining_secs(500)),
+            0
+        );
+
+        let Response::HelloChallenge {
+            challenge: c_pre_revoke,
+            ..
+        } = handle_hello_begin_at(&state, nonce, 555, sid, 600)
+        else {
+            return Err("expected pre-revoke challenge".into());
+        };
+        let sig_pre_revoke = kp.sign(&c_pre_revoke, HelloSigAlg::RsaPkcs1Sha256)?;
+        assert!(matches!(
+            handle_hello_revoke_at(&state, nonce, b"4321", sid, 601),
+            Response::CredentialResult { allowed: true, .. }
+        ));
+        assert!(matches!(
+            handle_hello_complete_at(
+                &state,
+                nonce,
+                &HelloAttemptCtx {
+                    caller_sid: sid,
+                    target_pid: 555,
+                    challenge: c_pre_revoke,
+                    algorithm: 1,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: &sig_pre_revoke,
+                    now: 602,
+                },
+            ),
+            Response::CredentialResult { allowed: false, .. }
+        ));
+
+        if let Ok(g) = state.lock() {
+            g.agent_diag
+                .append_raw_line(r#"{"time":1,"event":"hello_ui","secret":"must_not_leak"}"#);
+        }
+        let Response::DiagnosticLines { lines, .. } =
+            list_hello_diagnostics_response(&state, nonce)
+        else {
+            return Err("expected DiagnosticLines".into());
+        };
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|l| !l.contains("must_not_leak")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn authorize_pipe_client_enforces_fr_tamp_05() -> Result<(), Box<dyn std::error::Error>> {
+        let mut nonce = [0_u8; 16];
+        let _ = applock_sys::crypto::fill_random(&mut nonce);
+        let dir = std::env::temp_dir().join(format!("applock_ipc_auth_{:02x?}", &nonce[..4]));
+        let other_dir = dir.join("other");
+        std::fs::create_dir_all(&other_dir)?;
+        let trusted = std::fs::canonicalize(&dir)?;
+        let lockui_exe = dir.join("applock-lockui.exe");
+        let e2e_exe = dir.join("applock-e2e.exe");
+        let unknown_exe = dir.join("evil.exe");
+        let foreign_lockui = other_dir.join("applock-lockui.exe");
+        for p in [&lockui_exe, &e2e_exe, &unknown_exe, &foreign_lockui] {
+            std::fs::write(p, b"stub")?;
+        }
+
+        let id_ok = ClientIdentity {
+            pid: 42,
+            image_path: lockui_exe.to_string_lossy().into_owned(),
+            user_sid: "S-1-5-21-1-2-3-1001".to_string(),
+        };
+        assert!(authorize_pipe_client(&id_ok, Some(&trusted), false, false, |_| false).is_ok());
+        assert_eq!(
+            authorize_pipe_client(&id_ok, Some(&trusted), true, false, |_| false),
+            Err("unsigned_client")
+        );
+        assert!(authorize_pipe_client(&id_ok, Some(&trusted), true, false, |_| true).is_ok());
+
+        let mut bad_pid = id_ok.clone();
+        bad_pid.pid = 0;
+        assert_eq!(
+            authorize_pipe_client(&bad_pid, Some(&trusted), false, false, |_| true),
+            Err("missing_pid")
+        );
+
+        let mut bad_sid = id_ok.clone();
+        bad_sid.user_sid.clear();
+        assert_eq!(
+            authorize_pipe_client(&bad_sid, Some(&trusted), false, false, |_| true),
+            Err("missing_sid")
+        );
+
+        let mut wrong_dir = id_ok.clone();
+        wrong_dir.image_path = foreign_lockui.to_string_lossy().into_owned();
+        assert_eq!(
+            authorize_pipe_client(&wrong_dir, Some(&trusted), false, false, |_| true),
+            Err("untrusted_dir")
+        );
+
+        let mut evil = id_ok.clone();
+        evil.image_path = unknown_exe.to_string_lossy().into_owned();
+        assert_eq!(
+            authorize_pipe_client(&evil, Some(&trusted), false, false, |_| true),
+            Err("disallowed_executable")
+        );
+
+        let e2e = ClientIdentity {
+            pid: 99,
+            image_path: e2e_exe.to_string_lossy().into_owned(),
+            user_sid: "S-1-5-21-1-2-3-1001".to_string(),
+        };
+        assert_eq!(
+            authorize_pipe_client(&e2e, Some(&trusted), false, false, |_| true),
+            Err("disallowed_executable")
+        );
+        assert!(authorize_pipe_client(&e2e, Some(&trusted), false, true, |_| true).is_ok());
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

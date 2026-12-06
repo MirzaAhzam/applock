@@ -90,7 +90,7 @@ Priority: **P0** = must ship in that release, **P1** = should, **P2** = nice to 
 | FR-AUTH-02 | **Password** hashed with Argon2id (per-install random salt). | P0 | Hash and salt only on disk; the plaintext is wiped from memory after use. |
 | FR-AUTH-03 | **PIN**, 4 to 8 digits, Argon2id. | P0 | PIN pad with keyboard and mouse. |
 | FR-AUTH-04 | **Escalating lockout** on wrong attempts: 30 s, 1 m, 5 m, 30 m, counted by the service and kept across reboots. | P0 | Restarting the lock UI or the PC does not reset the counter. |
-| FR-AUTH-05 | **Windows Hello** (fingerprint, face, Hello PIN) through `UserConsentVerifier`. Shown only if the device supports it. | P1 (v1.0) | Option hidden on devices without Hello; fallback to password/PIN always available. |
+| FR-AUTH-05 | **Windows Hello** (fingerprint, face, Hello PIN) through `KeyCredentialManager` RSA-2048 challenge-response (with `UserConsentVerifier` availability probe). Shown only if configured, enabled, and supported by the local session. | P1 (v1.0) | Option hidden when disabled, unconfigured, or in Remote Desktop (`SM_REMOTESESSION`); fallback to password/PIN always available. |
 | FR-AUTH-06 | **Recovery codes:** 10 one-time codes, shown once at setup, stored only as hashes. Each works once. | P0 for v1.0 | Used code is rejected on second use; regenerate needs authentication. |
 | FR-AUTH-07 | **Email recovery:** OAuth 2.0 / OIDC with PKCE through the system browser (Google and Microsoft). Reset is allowed only if the verified email equals the registered email. Forces a fresh sign-in (`prompt=login`). | P1 (v1.0) | Works without any server of ours. Wrong account is rejected. |
 | FR-AUTH-08 | **Change password / PIN / recovery email** (needs current credential). | P0 | Old credential stops working immediately. |
@@ -104,7 +104,7 @@ Priority: **P0** = must ship in that release, **P1** = should, **P2** = nice to 
 | FR-TAMP-02 | Opening the Manager needs authentication. | P0 | Config is unreadable to standard users. |
 | FR-TAMP-03 | Uninstall needs authentication. | P1 | Installer's uninstall path asks for the AppLock credential. |
 | FR-TAMP-04 | Config files carry a restrictive ACL; each write is atomic; integrity is checked on load. | P0 | A tampered config is detected and the previous valid copy is restored; the event is logged. |
-| FR-TAMP-05 | IPC accepts only our own signed binaries and validates every message. | P0 | A fake client cannot unlock an app (tested). |
+| FR-TAMP-05 | IPC accepts only our own AppLock binaries (verifying kernel PID, token SID, canonical install directory, binary allowlist, and `WinVerifyTrust` Authenticode whenever binaries are signed) and validates every message. Full Authenticode enforcement activates once a signing certificate is configured. | P0 | A fake or untrusted-path client cannot connect or unlock an app (tested). |
 
 ### 5.4 Files, folders and disks (v2.0)
 
@@ -287,7 +287,7 @@ Visual and copy rules live in `DESIGN.md`. Screens:
 | **Safe Mode / USB boot / offline disk read** | **No** (for apps) | Mitigation: BitLocker plus BIOS password. Secure Vault protects files even offline. |
 | **Task Manager "End task" of AppLock service** | Partly | Standard users cannot; admins can. Watchdog restarts; log records it. |
 | Process starts a few milliseconds before being frozen | Accepted | Freeze happens at process creation; a tiny window exists and is measured in M0. A kernel driver (v2.x) closes it. |
-| Windows Hello result is produced in the user session | Accepted | Hello is convenience between usability and security: Windows Hello prompts may also accept your Windows PIN, and AppLock cannot restrict Windows Hello to biometrics only. Password and PIN stay the root of trust, with a per-item "always require password" option on apps and folders. |
+| Windows Hello result is produced in the user session | Accepted | Hello is convenience between usability and security: Windows Hello prompts may also accept your Windows PIN, and AppLock cannot restrict Windows Hello to biometrics only. Remote Desktop sessions (`SM_REMOTESESSION`) disable Hello automatically and require AppLock password/PIN; unpackaged Win32 `KeyCredential` availability depends on Windows OS configuration. Password and PIN stay the root of trust, with a per-item "always require password" option on apps and folders. |
 | Folder auto-relock open handles & replace-save editors | Accepted | Windows NTFS permissions are checked on open, so files already open continue working until closed, and editors that save by replacing files may fail after auto-relock. |
 | Store / UWP apps (`WindowsApps` / `SystemApps`) | Window gate only | AppLock hides Store app windows instead of freezing the process. Taskbar preview and Alt+Tab can flash briefly before hiding; toast banners/Action Center previews are masked best-effort per AUMID; audio playback, background data sync, and network connections continue running while locked. |
 

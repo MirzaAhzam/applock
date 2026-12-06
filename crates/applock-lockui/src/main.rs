@@ -25,9 +25,9 @@ use applock_sys::window::{
     prepare_hwnd_for_hello_prompt, restore_lock_hwnd_topmost, WindowBounds,
 };
 use hello::{
-    evaluate_initial_hello_state, message_for_hello_state, perform_hello_unlock_roundtrip,
-    HelloAuthenticator, HelloPromptGate, HelloRoundtripResult, HelloUiState,
-    ServiceHelloAuthenticator,
+    evaluate_initial_hello_state, message_for_hello_state,
+    perform_hello_unlock_roundtrip_cancellable, HelloAuthenticator, HelloPromptGate,
+    HelloRoundtripResult, HelloUiState, ServiceHelloAuthenticator,
 };
 
 const LOCK_DIALOG_WIDTH: i32 = 420;
@@ -641,6 +641,7 @@ fn handle_verify_outcome(
 struct HelloUiShared {
     unlocked: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    hello_cancel: Arc<AtomicBool>,
     gate: Arc<HelloPromptGate>,
     auth: Arc<dyn HelloAuthenticator>,
     strings: LockStrings,
@@ -704,9 +705,15 @@ fn launch_hello_prompt(
     w.set_error_text(message_for_hello_state(HelloUiState::Prompting, &shared.strings).into());
     let hwnd = find_own_window_hwnd().unwrap_or(0);
     prepare_hwnd_for_hello_prompt(hwnd);
+    shared.hello_cancel.store(false, Ordering::Release);
 
     thread::spawn(move || {
-        let result = perform_hello_unlock_roundtrip(shared.auth.as_ref(), hwnd, shared.target_pid);
+        let result = perform_hello_unlock_roundtrip_cancellable(
+            shared.auth.as_ref(),
+            hwnd,
+            shared.target_pid,
+            &shared.hello_cancel,
+        );
         let _ = slint::invoke_from_event_loop(move || {
             shared.gate.finish_prompt();
             let Some(w) = weak_ui.upgrade() else {
@@ -785,6 +792,7 @@ fn wire_unlock_callbacks<F>(
     strings: LockStrings,
     unlocked: &Arc<AtomicBool>,
     cancelled: &Arc<AtomicBool>,
+    hello_cancel: &Arc<AtomicBool>,
     hello_shared: Option<Arc<HelloUiShared>>,
     verifier: F,
 ) where
@@ -794,6 +802,7 @@ fn wire_unlock_callbacks<F>(
     let weak = window.as_weak();
     let unlocked_cb = Arc::clone(unlocked);
     let cancelled_unlock = Arc::clone(cancelled);
+    let hello_cancel_unlock = Arc::clone(hello_cancel);
     let failed_attempts = Arc::new(AtomicU8::new(0));
 
     window.on_unlock_submitted(move |secret| {
@@ -816,12 +825,16 @@ fn wire_unlock_callbacks<F>(
         let weak_ui = weak.clone();
         let unlocked_bg = Arc::clone(&unlocked_cb);
         let cancelled_bg = Arc::clone(&cancelled_unlock);
+        let hello_cancel_bg = Arc::clone(&hello_cancel_unlock);
         let attempts_bg = Arc::clone(&failed_attempts);
         let strings_bg = strings.clone();
         let verifier_bg = Arc::clone(&verifier);
 
         thread::spawn(move || {
             let outcome = verifier_bg(&secret_owned);
+            if matches!(outcome, VerifyOutcome::Allowed) {
+                hello_cancel_bg.store(true, Ordering::Release);
+            }
             let _ = slint::invoke_from_event_loop(move || {
                 handle_verify_outcome(
                     &weak_ui,
@@ -869,6 +882,7 @@ where
     })));
     let unlocked = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
+    let hello_cancel = Arc::new(AtomicBool::new(false));
     let hello_gate = Arc::new(HelloPromptGate::new());
 
     if let Some(pipe_name) = args.overlay_pipe.clone() {
@@ -888,6 +902,7 @@ where
         Arc::new(HelloUiShared {
             unlocked: Arc::clone(&unlocked),
             cancelled: Arc::clone(&cancelled),
+            hello_cancel: Arc::clone(&hello_cancel),
             gate: Arc::clone(&hello_gate),
             auth,
             strings: strings.clone(),
@@ -901,20 +916,25 @@ where
         strings,
         &unlocked,
         &cancelled,
+        &hello_cancel,
         hello_shared,
         verifier,
     );
 
     let cancelled_close = Arc::clone(&cancelled);
+    let hello_cancel_close = Arc::clone(&hello_cancel);
     window.window().on_close_requested(move || {
         cancelled_close.store(true, Ordering::Release);
+        hello_cancel_close.store(true, Ordering::Release);
         let _ = slint::quit_event_loop();
         slint::CloseRequestResponse::HideWindow
     });
 
     let cancelled_cb = Arc::clone(&cancelled);
+    let hello_cancel_cb = Arc::clone(&hello_cancel);
     window.on_cancelled(move || {
         cancelled_cb.store(true, Ordering::Release);
+        hello_cancel_cb.store(true, Ordering::Release);
         let _ = slint::quit_event_loop();
     });
 

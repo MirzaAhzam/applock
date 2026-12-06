@@ -22,8 +22,8 @@ use applock_sys::apps::{
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PIPE_NAME};
 use applock_sys::vault_acl::{
-    browse_any_file_dialog, browse_folder_dialog, is_onedrive_or_sync_path, open_ms_settings_uri,
-    register_explorer_context_menu,
+    browse_any_file_dialog, browse_folder_dialog, browse_save_text_dialog,
+    is_onedrive_or_sync_path, open_ms_settings_uri, register_explorer_context_menu,
 };
 use applock_sys::window::{
     blit_rgba_opaque_gdi, clear_gdi_paint_pending, find_own_window_hwnd, force_window_repaint,
@@ -344,6 +344,7 @@ fn apply_hello_strings(window: &ManagerWindow, mgr_s: &ManagerStrings) {
     window.set_hello_hint_finger(mgr_s.hello_hint_finger.clone().into());
     window.set_hello_hint_face(mgr_s.hello_hint_face.clone().into());
     window.set_hello_honest_note(mgr_s.hello_honest_note.clone().into());
+    window.set_hello_diag_btn_label(mgr_s.hello_diag_btn.clone().into());
 }
 
 fn fetch_locked_apps() -> AppLockCache {
@@ -958,6 +959,40 @@ fn wire_hello_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Language>
             2 => open_ms_settings_uri(hello::URI_FACE_SETUP, Some(hello::URI_SIGNIN_OPTIONS)),
             _ => open_ms_settings_uri(hello::URI_SIGNIN_OPTIONS, None),
         };
+    });
+
+    let weak_diag = window.as_weak();
+    let lang_diag = Rc::clone(current_lang);
+    window.on_save_hello_diag_clicked(move || {
+        let Some(path) = browse_save_text_dialog("applock-hello-diagnostic.txt") else {
+            return;
+        };
+        let Some(w) = weak_diag.upgrade() else {
+            return;
+        };
+        w.set_hello_busy(true);
+        let weak_bg = weak_diag.clone();
+        let lang = lang_diag.get();
+        thread::spawn(move || {
+            let report = hello::build_hello_diagnostic_report(&hello::RealManagerHelloBackend);
+            let ok = std::fs::write(&path, report).is_ok();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = weak_bg.upgrade() {
+                    let mgr_s = ManagerStrings::load(lang);
+                    w.set_hello_busy(false);
+                    w.set_hello_action_is_error(!ok);
+                    w.set_hello_action_status(
+                        if ok {
+                            mgr_s.hello_diag_saved
+                        } else {
+                            mgr_s.hello_diag_failed
+                        }
+                        .into(),
+                    );
+                    trigger_full_repaint(&w);
+                }
+            });
+        });
     });
 }
 
@@ -1809,11 +1844,35 @@ fn ensure_agent_running() {
     }
 }
 
+fn run_hello_diag_cli(out_path: Option<&str>) -> ExitCode {
+    let report = hello::build_hello_diagnostic_report(&hello::RealManagerHelloBackend);
+    match out_path {
+        Some(path) => match std::fs::write(path, &report) {
+            Ok(()) => {
+                println!("Hello diagnostic saved: {path}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Failed to save Hello diagnostic: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        None => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if let Some(pos) = raw_args.iter().position(|a| a == "--hello-diag") {
+        let out_path = raw_args.get(pos + 1).filter(|s| !s.starts_with('-'));
+        return run_hello_diag_cli(out_path.map(String::as_str));
     }
     ensure_agent_running();
     let args = parse_args(raw_args);

@@ -1,12 +1,15 @@
 //! Windows Hello challenge-response controller, state mapping, and diagnostic logging for `LockUI`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use applock_i18n::LockStrings;
 use applock_ipc::{Request, Response, HELLO_OUTCOME_CANCELLED_OR_ERROR, HELLO_OUTCOME_SIGNED};
 use applock_sys::crypto::fill_random;
 use applock_sys::hello::{
-    probe_hello_availability_fast, sign_hello_challenge_for_hwnd, HelloSignOutcome,
+    probe_hello_availability_fast, sign_hello_challenge_for_hwnd,
+    sign_hello_challenge_for_hwnd_cancellable, HelloSignOutcome,
 };
 use applock_sys::pipe::{PipeClient, PIPE_NAME};
 
@@ -100,6 +103,8 @@ pub enum HelloBeginResult {
     NotRegistered,
     /// Service policy requires master PIN/password for this item.
     BlockedByPolicy,
+    /// Too many Hello attempts in a short window (`HTTP 429`).
+    RateLimited,
     /// Service IPC unreachable or timed out.
     TimeoutOrOffline {
         /// Diagnostic error code.
@@ -156,6 +161,15 @@ pub trait HelloAuthenticator: Send + Sync + 'static {
     fn begin_challenge(&self, target_pid: u32) -> HelloBeginResult;
     /// Signs `challenge` with the enrolled Windows Hello key parented/anchored to `hwnd`.
     fn sign_challenge(&self, hwnd: isize, challenge: &[u8]) -> HelloSignOutcome;
+    /// Signs `challenge` while watching `cancel` so popup close/unlock aborts pending `WinRT` work.
+    fn sign_challenge_cancellable(
+        &self,
+        hwnd: isize,
+        challenge: &[u8],
+        _cancel: &Arc<AtomicBool>,
+    ) -> HelloSignOutcome {
+        self.sign_challenge(hwnd, challenge)
+    }
     /// Submits the signature or clean cancel/error notification to the service.
     fn complete_challenge(
         &self,
@@ -169,11 +183,16 @@ pub trait HelloAuthenticator: Send + Sync + 'static {
     fn log_hello_event(&self, step: &str, target_pid: u32, result: &str, code: i32);
 }
 
-/// Tracks single-shot startup auto-prompt and re-entrancy protection for Hello attempts.
+/// Minimum cooldown between consecutive manual Hello attempts after one finishes.
+pub const HELLO_RETRY_COOLDOWN_MS: u64 = 1_200;
+
+/// Tracks single-shot startup auto-prompt, re-entrancy protection, and retry cooldown.
 #[derive(Debug, Default)]
 pub struct HelloPromptGate {
     auto_prompt_consumed: AtomicBool,
     in_flight: AtomicBool,
+    current_is_auto: AtomicBool,
+    last_manual_finish_at: Mutex<Option<Instant>>,
 }
 
 impl HelloPromptGate {
@@ -183,6 +202,8 @@ impl HelloPromptGate {
         Self {
             auto_prompt_consumed: AtomicBool::new(false),
             in_flight: AtomicBool::new(false),
+            current_is_auto: AtomicBool::new(false),
+            last_manual_finish_at: Mutex::new(None),
         }
     }
 
@@ -194,16 +215,52 @@ impl HelloPromptGate {
         if self.auto_prompt_consumed.swap(true, Ordering::AcqRel) {
             return false;
         }
-        self.try_enter_prompt()
+        if self.in_flight.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.current_is_auto.store(true, Ordering::Release);
+        true
     }
 
-    /// Attempts to start a manual Hello prompt when none is currently in progress.
+    /// Attempts to start a manual Hello prompt when none is active and cooldown elapsed.
     pub fn try_enter_prompt(&self) -> bool {
-        !self.in_flight.swap(true, Ordering::AcqRel)
+        self.try_enter_prompt_at(Instant::now())
+    }
+
+    /// Deterministic clock variant of [`Self::try_enter_prompt`].
+    pub fn try_enter_prompt_at(&self, now: Instant) -> bool {
+        if self.in_flight.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let in_cooldown = self
+            .last_manual_finish_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|last| {
+                now.saturating_duration_since(last) < Duration::from_millis(HELLO_RETRY_COOLDOWN_MS)
+            });
+        if in_cooldown {
+            self.in_flight.store(false, Ordering::Release);
+            return false;
+        }
+        self.current_is_auto.store(false, Ordering::Release);
+        true
     }
 
     /// Marks the active Hello prompt finished.
     pub fn finish_prompt(&self) {
+        self.finish_prompt_at(Instant::now());
+    }
+
+    /// Deterministic clock variant of [`Self::finish_prompt`].
+    pub fn finish_prompt_at(&self, now: Instant) {
+        let was_auto = self.current_is_auto.swap(false, Ordering::AcqRel);
+        if !was_auto {
+            if let Ok(mut g) = self.last_manual_finish_at.lock() {
+                *g = Some(now);
+            }
+        }
         self.in_flight.store(false, Ordering::Release);
     }
 
@@ -298,6 +355,23 @@ pub fn perform_hello_unlock_roundtrip(
     hwnd: isize,
     target_pid: u32,
 ) -> HelloRoundtripResult {
+    let cancel = Arc::new(AtomicBool::new(false));
+    perform_hello_unlock_roundtrip_cancellable(auth, hwnd, target_pid, &cancel)
+}
+
+/// Cancellable variant of [`perform_hello_unlock_roundtrip`] watched by popup close/unlock hooks.
+pub fn perform_hello_unlock_roundtrip_cancellable(
+    auth: &dyn HelloAuthenticator,
+    hwnd: isize,
+    target_pid: u32,
+    cancel: &Arc<AtomicBool>,
+) -> HelloRoundtripResult {
+    if cancel.load(Ordering::Acquire) {
+        return HelloRoundtripResult::State {
+            ui_state: HelloUiState::Cancelled,
+            hide_button: false,
+        };
+    }
     let (challenge, registered_alg) = match auth.begin_challenge(target_pid) {
         HelloBeginResult::Challenge {
             challenge,
@@ -326,6 +400,13 @@ pub fn perform_hello_unlock_roundtrip(
                 hide_button: true,
             };
         }
+        HelloBeginResult::RateLimited => {
+            auth.log_hello_event("lockui_hello_begin", target_pid, "rate_limited", 429);
+            return HelloRoundtripResult::State {
+                ui_state: HelloUiState::DeviceBusy,
+                hide_button: false,
+            };
+        }
         HelloBeginResult::TimeoutOrOffline { code } => {
             auth.log_hello_event("lockui_hello_begin", target_pid, "service_timeout", code);
             return HelloRoundtripResult::State {
@@ -335,7 +416,7 @@ pub fn perform_hello_unlock_roundtrip(
         }
     };
 
-    let sign_outcome = auth.sign_challenge(hwnd, &challenge);
+    let sign_outcome = auth.sign_challenge_cancellable(hwnd, &challenge, cancel);
     match sign_outcome {
         HelloSignOutcome::Signed {
             signature,
@@ -627,12 +708,25 @@ impl HelloAuthenticator for ServiceHelloAuthenticator {
                 nonce: resp_nonce,
                 code: 404,
             }) if resp_nonce == nonce => HelloBeginResult::NotRegistered,
+            Some(Response::Error {
+                nonce: resp_nonce,
+                code: 429,
+            }) if resp_nonce == nonce => HelloBeginResult::RateLimited,
             _ => HelloBeginResult::TimeoutOrOffline { code: 0x5B4 },
         }
     }
 
     fn sign_challenge(&self, hwnd: isize, challenge: &[u8]) -> HelloSignOutcome {
         sign_hello_challenge_for_hwnd(hwnd, challenge)
+    }
+
+    fn sign_challenge_cancellable(
+        &self,
+        hwnd: isize,
+        challenge: &[u8],
+        cancel: &Arc<AtomicBool>,
+    ) -> HelloSignOutcome {
+        sign_hello_challenge_for_hwnd_cancellable(hwnd, challenge, cancel)
     }
 
     fn complete_challenge(
@@ -752,6 +846,18 @@ mod tests {
         }
 
         fn sign_challenge(&self, _hwnd: isize, _challenge: &[u8]) -> HelloSignOutcome {
+            self.sign.clone()
+        }
+
+        fn sign_challenge_cancellable(
+            &self,
+            _hwnd: isize,
+            _challenge: &[u8],
+            cancel: &Arc<AtomicBool>,
+        ) -> HelloSignOutcome {
+            if cancel.load(Ordering::Acquire) {
+                return HelloSignOutcome::Cancelled;
+            }
             self.sign.clone()
         }
 
@@ -1045,5 +1151,67 @@ mod tests {
                 rendered.push(msg);
             }
         }
+    }
+
+    #[test]
+    fn retry_cooldown_rate_limit_and_mid_sign_cancel_behave_cleanly() {
+        let gate = HelloPromptGate::new();
+        let t0 = Instant::now();
+        assert!(gate.try_enter_prompt_at(t0));
+        gate.finish_prompt_at(t0);
+        // Immediate retry inside 1200ms cooldown is blocked.
+        assert!(!gate.try_enter_prompt_at(t0 + Duration::from_millis(500)));
+        // Retry once cooldown passes is allowed.
+        assert!(gate.try_enter_prompt_at(t0 + Duration::from_millis(HELLO_RETRY_COOLDOWN_MS)));
+        gate.finish_prompt_at(t0 + Duration::from_millis(HELLO_RETRY_COOLDOWN_MS));
+
+        let active_snap = HelloCapabilitySnapshot {
+            service_status: HelloServiceStatus::Active {
+                auto_prompt: true,
+                algorithm: 1,
+            },
+            key_credential_supported: Some(true),
+            consent_availability: Some(0),
+            diag_code: 0,
+        };
+        let mock_rate_limited = MockHelloAuth::new(
+            active_snap,
+            HelloBeginResult::RateLimited,
+            HelloSignOutcome::Cancelled,
+            HelloCompleteResult::Allowed,
+        );
+        assert_eq!(
+            perform_hello_unlock_roundtrip(&mock_rate_limited, 0, 77),
+            HelloRoundtripResult::State {
+                ui_state: HelloUiState::DeviceBusy,
+                hide_button: false,
+            }
+        );
+
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let mock_cancel = MockHelloAuth::new(
+            active_snap,
+            HelloBeginResult::Challenge {
+                challenge: [3_u8; 32],
+                algorithm: 1,
+            },
+            HelloSignOutcome::Signed {
+                signature: vec![1; 256],
+                detected_algorithm: Some(1),
+            },
+            HelloCompleteResult::Allowed,
+        );
+        assert_eq!(
+            perform_hello_unlock_roundtrip_cancellable(&mock_cancel, 0, 88, &cancel_flag),
+            HelloRoundtripResult::State {
+                ui_state: HelloUiState::Cancelled,
+                hide_button: false,
+            }
+        );
+        assert!(mock_cancel
+            .completed_tags
+            .lock()
+            .map(|t| t.is_empty())
+            .unwrap_or(false));
     }
 }
