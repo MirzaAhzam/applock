@@ -578,10 +578,7 @@ impl ManagerStrings {
         self.hello_require_password_item = get("mgr_hello_require_password_item", "Password only");
         self.hello_diag_btn = get("mgr_hello_diag_btn", "Save Hello diagnostic");
         self.hello_diag_saved = get("mgr_hello_diag_saved", "Hello diagnostic saved.");
-        self.hello_diag_failed = get(
-            "mgr_hello_diag_failed",
-            "Could not save Hello diagnostic.",
-        );
+        self.hello_diag_failed = get("mgr_hello_diag_failed", "Could not save Hello diagnostic.");
         self.limits_hello = get(
             "mgr_limits_hello",
             "Windows Hello prompts are convenience between usability and security: Windows may accept your Windows PIN inside the prompt, and AppLock cannot restrict it to biometrics only. Use Password only on sensitive apps or folders.",

@@ -334,9 +334,6 @@ struct WinBioUnitSchema {
 
 type FarProc = unsafe extern "system" fn() -> isize;
 
-/// Probes `KeyCredentialManager.IsSupportedAsync` and `UserConsentVerifier.CheckAvailabilityAsync`
-/// without loading `winbio.dll`, suitable for background lock-UI startup checks.
-#[must_use]
 /// Returns `true` when the current session is a Remote Desktop (`SM_REMOTESESSION`) session.
 #[must_use]
 pub fn is_remote_desktop_session() -> bool {

@@ -1924,9 +1924,11 @@ fn run_lockui_retry_loop(
                     let _ = active_overlays.lock().map(|mut g| g.remove(&overlay_key));
                     return;
                 }
-                if let Some(action) =
-                    next_lockui_crash_action(&mut rapid_failures, outcome.is_none(), started.elapsed())
-                {
+                if let Some(action) = next_lockui_crash_action(
+                    &mut rapid_failures,
+                    outcome.is_none(),
+                    started.elapsed(),
+                ) {
                     finish(action);
                     return;
                 }

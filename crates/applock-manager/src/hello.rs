@@ -597,7 +597,11 @@ pub fn build_hello_diagnostic_report(backend: &dyn ManagerHelloBackend) -> Strin
     let mut out = String::with_capacity(1024);
     let _ = writeln!(out, "AppLock Windows Hello Diagnostic Report");
     let _ = writeln!(out, "=======================================");
-    let _ = writeln!(out, "Version                  : {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        out,
+        "Version                  : {}",
+        env!("CARGO_PKG_VERSION")
+    );
     let _ = writeln!(out, "Remote Desktop Session   : {}", d.remote_session);
     let _ = writeln!(
         out,

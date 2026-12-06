@@ -10,6 +10,8 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
 const MAGIC: &[u8; 4] = b"APLK";
 const HEADER_LEN: usize = 4 + 2 + 1 + 16; // magic + version + kind + nonce
+const MAX_DIAGNOSTIC_LINES: usize = 64;
+const RESP_DIAGNOSTIC_LINES: u8 = 115;
 
 /// Error returned when encoding or decoding an IPC frame fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2008,11 +2010,14 @@ impl Response {
                 out.push(u8::from(*auto_prompt));
             }
             Self::DiagnosticLines { nonce, lines } => {
-                out.push(115);
+                if lines.len() > MAX_DIAGNOSTIC_LINES {
+                    return Err(IpcError::MalformedPayload);
+                }
+                out.push(RESP_DIAGNOSTIC_LINES);
                 out.extend_from_slice(nonce);
-                let count = u16::try_from(lines.len().min(64)).unwrap_or(64);
+                let count = u16::try_from(lines.len()).unwrap_or(0);
                 out.extend_from_slice(&count.to_le_bytes());
-                for line in lines.iter().take(usize::from(count)) {
+                for line in lines {
                     write_bytes(out, line.as_bytes())?;
                 }
             }
@@ -2207,7 +2212,7 @@ fn decode_diagnostic_lines(nonce: [u8; 16], rest: &[u8]) -> Result<Response, Ipc
         return Err(IpcError::MalformedPayload);
     }
     let count = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
-    if count > 64 {
+    if count > MAX_DIAGNOSTIC_LINES {
         return Err(IpcError::MalformedPayload);
     }
     let mut cursor = &rest[2..];
@@ -3005,10 +3010,13 @@ mod tests {
         }
         .encode()?;
         // Corrupt line count field to exceed MAX_DIAGNOSTIC_LINES.
-        if valid_resp.len() >= 19 {
-            valid_resp[17] = u8::try_from(MAX_DIAGNOSTIC_LINES + 5).unwrap_or(u8::MAX);
+        if valid_resp.len() > HEADER_LEN {
+            valid_resp[HEADER_LEN] = u8::try_from(MAX_DIAGNOSTIC_LINES + 5).unwrap_or(u8::MAX);
         }
-        assert_eq!(Response::decode(&valid_resp), Err(IpcError::MalformedPayload));
+        assert_eq!(
+            Response::decode(&valid_resp),
+            Err(IpcError::MalformedPayload)
+        );
 
         for len in 0..17 {
             let mut probe = vec![RESP_DIAGNOSTIC_LINES; len + 1];

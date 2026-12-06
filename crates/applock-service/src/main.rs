@@ -5409,8 +5409,8 @@ mod tests {
     }
 
     #[test]
-    fn hello_rate_limit_revoked_key_and_diag_sanitization(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn hello_rate_limit_revoked_key_and_diag_sanitization() -> Result<(), Box<dyn std::error::Error>>
+    {
         use applock_sys::crypto::{HelloSigAlg, TestRsaKeyPair};
 
         let Some((state, dir)) = test_service_state(b"4321") else {
@@ -5436,7 +5436,9 @@ mod tests {
             Response::Error { code: 429, .. }
         ));
         assert_eq!(
-            state.lock().map_or(0, |g| g.config.lockout.remaining_secs(500)),
+            state
+                .lock()
+                .map_or(0, |g| g.config.lockout.remaining_secs(500)),
             0
         );
 

@@ -1,8 +1,8 @@
 //! Local-only Windows named pipe server and client with explicit ACLs and PID verification.
 
+use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
-use std::ffi::c_void;
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
@@ -430,7 +430,9 @@ mod tests {
     #[test]
     fn verify_authenticode_signature_rejects_missing_or_unsigned_files() {
         assert!(!verify_authenticode_signature(""));
-        assert!(!verify_authenticode_signature(r"C:\__nonexistent__\fake.exe"));
+        assert!(!verify_authenticode_signature(
+            r"C:\__nonexistent__\fake.exe"
+        ));
         let p = std::env::temp_dir().join(format!("applock_unsigned_{}.exe", std::process::id()));
         let _ = std::fs::write(&p, b"MZfake");
         assert!(!verify_authenticode_signature(&p.to_string_lossy()));
