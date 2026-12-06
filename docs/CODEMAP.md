@@ -23,6 +23,7 @@
 - **Credential system:** `crates/applock-core/src/auth.rs` (Argon2id + `subtle` constant-time verify), `crates/applock-core/src/lockout.rs` (lockout), `crates/applock-core/src/config.rs` (DPAPI storage), verified solely in `crates/applock-service/src/main.rs`.
 
 ## Recent Work
+- Windows Hello real-PC verification (`PR #68`): `hello-diag --test-key` (`RequestCreateAsync`/`OpenAsync`/`RetrievePublicKey`/`RequestSignAsync`/`DeleteAsync`), CNG `STATUS_INVALID_PARAMETER` (`0xC000000D`) rejection hardening, mutated-nonce service test, and ADR-0002 hardware-verified status.
 - Windows Hello foundation (`v7` config + migration, ADR-0002): unified `authenticator.rs`, per-SID `HelloRegistration`, Windows CNG `BCryptVerifySignature`, single-use 60s challenge-response IPC (`HelloBegin`/`HelloComplete`/`HelloRegister`/`HelloRevoke`/`HelloStatus`), security tests, and dev `hello-diag`.
 - Service concurrency & audit fixes: serialized Argon2id verify (`AUTH_VERIFY_LOCK`) for atomic 4-worker lockout and 1x peak RAM, 3-sample waitable-timer M0 idle CPU + peak RAM metrics, and Store-app honest limits in `PRD.md` and Manager UI.
 - Vault auto-relock (`v6` config + migration): per-item relock policy dropdown (`5m` default, `1..60m`, `Never`, folders `When window closes`), waitable-timer service relock + startup/lock/sleep relock, and `EVENT_OBJECT_DESTROY` 3s Explorer window-close watcher.
