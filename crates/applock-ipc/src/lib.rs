@@ -367,7 +367,61 @@ pub enum Request {
         /// Target file or folder path (UTF-8).
         path: String,
     },
+    /// Request a single-use 60-second Windows Hello challenge nonce (`kind = 31`).
+    HelloBegin {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Frozen process ID (`0` when unlocking AppLock Manager or vault session).
+        target_pid: u32,
+    },
+    /// Submit signed Hello challenge or explicit cancel/device-error outcome (`kind = 32`).
+    HelloComplete {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Frozen process ID (`0` for Manager/vault).
+        target_pid: u32,
+        /// 32-byte server challenge returned by `HelloChallenge`.
+        challenge: [u8; 32],
+        /// Algorithm tag (`1 = RsaPkcs1Sha256`, `2 = RsaPssSha256`).
+        algorithm: u8,
+        /// Outcome (`0 = Signed`, `1 = CancelledOrDeviceError`).
+        outcome_tag: u8,
+        /// Signature bytes when `outcome_tag == 0` (must be empty when cancelled/error).
+        signature: Vec<u8>,
+    },
+    /// Register a Windows Hello public key (`BCRYPT_RSAPUBLIC_BLOB`) for the calling user (`kind = 33`).
+    HelloRegister {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Master password/PIN required to authorize registration (redacted in `Debug`).
+        secret: Vec<u8>,
+        /// Algorithm tag (`1 = RsaPkcs1Sha256`, `2 = RsaPssSha256`).
+        algorithm: u8,
+        /// Public key formatted as CNG `BCRYPT_RSAPUBLIC_BLOB` (`<= 2048` bytes).
+        public_key_blob: Vec<u8>,
+    },
+    /// Revoke the calling user's Windows Hello registration (`kind = 34`).
+    HelloRevoke {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Master password/PIN required to revoke registration (redacted in `Debug`).
+        secret: Vec<u8>,
+    },
+    /// Query Windows Hello registration status for the calling user SID (`kind = 35`).
+    HelloStatus {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+    },
 }
+
+/// Outcome tag on `HelloComplete`: cryptographic signature submitted.
+pub const HELLO_OUTCOME_SIGNED: u8 = 0;
+/// Outcome tag on `HelloComplete`: user cancelled or hardware unavailable (no lockout increment).
+pub const HELLO_OUTCOME_CANCELLED_OR_ERROR: u8 = 1;
+/// Maximum allowed Windows Hello CNG public key blob length in IPC frames.
+pub const HELLO_MAX_KEY_BLOB_BYTES: usize = 2048;
+/// Maximum allowed Windows Hello RSA signature length in IPC frames.
+pub const HELLO_MAX_SIG_BYTES: usize = 1024;
 
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -557,6 +611,47 @@ fn fmt_extra_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("nonce", nonce)
             .field("path", path)
             .finish(),
+        Request::HelloBegin { nonce, target_pid } => f
+            .debug_struct("HelloBegin")
+            .field("nonce", nonce)
+            .field("target_pid", target_pid)
+            .finish(),
+        Request::HelloComplete {
+            nonce,
+            target_pid,
+            algorithm,
+            outcome_tag,
+            signature,
+            ..
+        } => f
+            .debug_struct("HelloComplete")
+            .field("nonce", nonce)
+            .field("target_pid", target_pid)
+            .field("algorithm", algorithm)
+            .field("outcome_tag", outcome_tag)
+            .field("signature_len", &signature.len())
+            .finish(),
+        Request::HelloRegister {
+            nonce,
+            algorithm,
+            public_key_blob,
+            ..
+        } => f
+            .debug_struct("HelloRegister")
+            .field("nonce", nonce)
+            .field("secret", &"[REDACTED]")
+            .field("algorithm", algorithm)
+            .field("key_len", &public_key_blob.len())
+            .finish(),
+        Request::HelloRevoke { nonce, .. } => f
+            .debug_struct("HelloRevoke")
+            .field("nonce", nonce)
+            .field("secret", &"[REDACTED]")
+            .finish(),
+        Request::HelloStatus { nonce } => f
+            .debug_struct("HelloStatus")
+            .field("nonce", nonce)
+            .finish(),
         _ => Ok(()),
     }
 }
@@ -682,6 +777,30 @@ pub enum Response {
         nonce: [u8; 16],
         /// Vault entries.
         entries: Vec<VaultPathInfo>,
+    },
+    /// Challenge issued in response to `HelloBegin` (`kind = 113`).
+    HelloChallenge {
+        /// Matching request nonce.
+        nonce: [u8; 16],
+        /// Single-use 32-byte OS-CSPRNG challenge.
+        challenge: [u8; 32],
+        /// Challenge validity window in seconds (default `60`).
+        expires_in_secs: u16,
+        /// Registered key algorithm (`1 = PKCS1-SHA256`, `2 = PSS-SHA256`).
+        algorithm: u8,
+    },
+    /// Windows Hello status summary for the calling user (`kind = 114`).
+    HelloStatusInfo {
+        /// Matching request nonce.
+        nonce: [u8; 16],
+        /// `true` when an active registration exists for this Windows user SID.
+        registered: bool,
+        /// `true` when registration existed previously and is currently revoked.
+        revoked: bool,
+        /// Creation Unix timestamp in seconds (`0` if never registered).
+        created_unix_secs: u64,
+        /// Registered algorithm tag (`0` if unregistered).
+        algorithm: u8,
     },
     /// Generic protocol/validation error (never reveals internals).
     Error {
@@ -918,6 +1037,72 @@ impl Request {
                 out.extend_from_slice(nonce);
                 write_bytes(out, path.as_bytes())?;
             }
+            _ => return self.encode_hello_body(out),
+        }
+        Ok(())
+    }
+
+    fn encode_hello_body(&self, out: &mut Vec<u8>) -> Result<(), IpcError> {
+        match self {
+            Self::HelloBegin { nonce, target_pid } => {
+                out.push(31);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(&target_pid.to_le_bytes());
+            }
+            Self::HelloComplete {
+                nonce,
+                target_pid,
+                challenge,
+                algorithm,
+                outcome_tag,
+                signature,
+            } => {
+                if !matches!(*algorithm, 1 | 2) || *outcome_tag > HELLO_OUTCOME_CANCELLED_OR_ERROR {
+                    return Err(IpcError::MalformedPayload);
+                }
+                if *outcome_tag == HELLO_OUTCOME_SIGNED
+                    && (signature.is_empty() || signature.len() > HELLO_MAX_SIG_BYTES)
+                {
+                    return Err(IpcError::MalformedPayload);
+                }
+                if *outcome_tag == HELLO_OUTCOME_CANCELLED_OR_ERROR && !signature.is_empty() {
+                    return Err(IpcError::MalformedPayload);
+                }
+                out.push(32);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(&target_pid.to_le_bytes());
+                out.extend_from_slice(challenge);
+                out.push(*algorithm);
+                out.push(*outcome_tag);
+                write_bytes(out, signature)?;
+            }
+            Self::HelloRegister {
+                nonce,
+                secret,
+                algorithm,
+                public_key_blob,
+            } => {
+                if !matches!(*algorithm, 1 | 2)
+                    || public_key_blob.len() < 24
+                    || public_key_blob.len() > HELLO_MAX_KEY_BLOB_BYTES
+                {
+                    return Err(IpcError::MalformedPayload);
+                }
+                out.push(33);
+                out.extend_from_slice(nonce);
+                write_bytes(out, secret)?;
+                out.push(*algorithm);
+                write_bytes(out, public_key_blob)?;
+            }
+            Self::HelloRevoke { nonce, secret } => {
+                out.push(34);
+                out.extend_from_slice(nonce);
+                write_bytes(out, secret)?;
+            }
+            Self::HelloStatus { nonce } => {
+                out.push(35);
+                out.extend_from_slice(nonce);
+            }
             _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
@@ -1014,6 +1199,7 @@ impl Request {
             }
             14..=24 => decode_vault_request(kind, nonce, rest),
             25..=30 => decode_diag_and_instance_request(kind, nonce, rest),
+            31..=35 => decode_hello_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -1101,6 +1287,93 @@ fn decode_diag_and_instance_request(
         }
         _ => Err(IpcError::UnknownKind(kind)),
     }
+}
+
+fn decode_hello_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
+    match kind {
+        31 => {
+            if rest.len() != 4 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let target_pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            Ok(Request::HelloBegin { nonce, target_pid })
+        }
+        32 => decode_hello_complete(nonce, rest),
+        33 => {
+            let (secret_slice, tail) = read_bytes(rest)?;
+            if tail.is_empty() {
+                return Err(IpcError::MalformedPayload);
+            }
+            let algorithm = tail[0];
+            if !matches!(algorithm, 1 | 2) {
+                return Err(IpcError::MalformedPayload);
+            }
+            let (key_slice, end) = read_bytes(&tail[1..])?;
+            if !end.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            if key_slice.len() < 24 || key_slice.len() > HELLO_MAX_KEY_BLOB_BYTES {
+                return Err(IpcError::MalformedPayload);
+            }
+            Ok(Request::HelloRegister {
+                nonce,
+                secret: secret_slice.to_vec(),
+                algorithm,
+                public_key_blob: key_slice.to_vec(),
+            })
+        }
+        34 => {
+            let (secret_slice, tail) = read_bytes(rest)?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::HelloRevoke {
+                nonce,
+                secret: secret_slice.to_vec(),
+            })
+        }
+        35 => {
+            if !rest.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::HelloStatus { nonce })
+        }
+        _ => Err(IpcError::UnknownKind(kind)),
+    }
+}
+
+fn decode_hello_complete(nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
+    if rest.len() < 38 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let target_pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    let mut challenge = [0_u8; 32];
+    challenge.copy_from_slice(&rest[4..36]);
+    let algorithm = rest[36];
+    let outcome_tag = rest[37];
+    if !matches!(algorithm, 1 | 2) || outcome_tag > HELLO_OUTCOME_CANCELLED_OR_ERROR {
+        return Err(IpcError::MalformedPayload);
+    }
+    let (sig_slice, tail) = read_bytes(&rest[38..])?;
+    if !tail.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    if outcome_tag == HELLO_OUTCOME_SIGNED
+        && (sig_slice.is_empty() || sig_slice.len() > HELLO_MAX_SIG_BYTES)
+    {
+        return Err(IpcError::MalformedPayload);
+    }
+    if outcome_tag == HELLO_OUTCOME_CANCELLED_OR_ERROR && !sig_slice.is_empty() {
+        return Err(IpcError::MalformedPayload);
+    }
+    Ok(Request::HelloComplete {
+        nonce,
+        target_pid,
+        challenge,
+        algorithm,
+        outcome_tag,
+        signature: sig_slice.to_vec(),
+    })
 }
 
 fn decode_mode_secret(nonce: [u8; 16], rest: &[u8], is_repair: bool) -> Result<Request, IpcError> {
@@ -1336,6 +1609,35 @@ impl Response {
                     write_bytes(out, item.relock_error.as_bytes())?;
                 }
             }
+            Self::HelloChallenge {
+                nonce,
+                challenge,
+                expires_in_secs,
+                algorithm,
+            } => {
+                if !matches!(*algorithm, 1 | 2) {
+                    return Err(IpcError::MalformedPayload);
+                }
+                out.push(113);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(challenge);
+                out.extend_from_slice(&expires_in_secs.to_le_bytes());
+                out.push(*algorithm);
+            }
+            Self::HelloStatusInfo {
+                nonce,
+                registered,
+                revoked,
+                created_unix_secs,
+                algorithm,
+            } => {
+                out.push(114);
+                out.extend_from_slice(nonce);
+                out.push(u8::from(*registered));
+                out.push(u8::from(*revoked));
+                out.extend_from_slice(&created_unix_secs.to_le_bytes());
+                out.push(*algorithm);
+            }
             Self::Error { nonce, code } => {
                 out.push(255);
                 out.extend_from_slice(nonce);
@@ -1425,6 +1727,8 @@ impl Response {
             110 => decode_locked_paths(nonce, rest),
             111 => decode_vault_status(nonce, rest),
             112 => decode_vault_paths(nonce, rest),
+            113 => decode_hello_challenge(nonce, rest),
+            114 => decode_hello_status_info(nonce, rest),
             255 => {
                 if rest.len() != 2 {
                     return Err(IpcError::MalformedPayload);
@@ -1470,6 +1774,51 @@ fn decode_vault_status(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcErro
         win32_code,
         reason_tag,
         repaired_count,
+    })
+}
+
+fn decode_hello_challenge(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
+    if rest.len() > 35 {
+        return Err(IpcError::TrailingBytes);
+    }
+    if rest.len() < 35 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let mut challenge = [0_u8; 32];
+    challenge.copy_from_slice(&rest[..32]);
+    let expires_in_secs = u16::from_le_bytes([rest[32], rest[33]]);
+    let algorithm = rest[34];
+    if !matches!(algorithm, 1 | 2) {
+        return Err(IpcError::MalformedPayload);
+    }
+    Ok(Response::HelloChallenge {
+        nonce,
+        challenge,
+        expires_in_secs,
+        algorithm,
+    })
+}
+
+fn decode_hello_status_info(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
+    if rest.len() > 11 {
+        return Err(IpcError::TrailingBytes);
+    }
+    if rest.len() < 11 || rest[0] > 1 || rest[1] > 1 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let created_unix_secs = u64::from_le_bytes([
+        rest[2], rest[3], rest[4], rest[5], rest[6], rest[7], rest[8], rest[9],
+    ]);
+    let algorithm = rest[10];
+    if !matches!(algorithm, 0..=2) {
+        return Err(IpcError::MalformedPayload);
+    }
+    Ok(Response::HelloStatusInfo {
+        nonce,
+        registered: rest[0] == 1,
+        revoked: rest[1] == 1,
+        created_unix_secs,
+        algorithm,
     })
 }
 
@@ -2078,6 +2427,105 @@ mod tests {
             entry_json: "bad\nline".to_string(),
         };
         assert_eq!(bad_diag.encode(), Err(IpcError::MalformedPayload));
+        Ok(())
+    }
+
+    #[test]
+    fn hello_ipc_frames_roundtrip_reject_malformed_and_redact_secrets() -> Result<(), IpcError> {
+        let nonce = [15_u8; 16];
+        let challenge = [7_u8; 32];
+        let reg = Request::HelloRegister {
+            nonce,
+            secret: b"super-secret-pin".to_vec(),
+            algorithm: 1,
+            public_key_blob: vec![0x52_u8; 32],
+        };
+        assert!(!format!("{reg:?}").contains("super-secret-pin"));
+
+        let rev = Request::HelloRevoke {
+            nonce,
+            secret: b"super-secret-pin".to_vec(),
+        };
+        assert!(!format!("{rev:?}").contains("super-secret-pin"));
+
+        for req in [
+            Request::HelloBegin {
+                nonce,
+                target_pid: 42,
+            },
+            Request::HelloComplete {
+                nonce,
+                target_pid: 42,
+                challenge,
+                algorithm: 2,
+                outcome_tag: HELLO_OUTCOME_SIGNED,
+                signature: vec![0xAB_u8; 256],
+            },
+            Request::HelloComplete {
+                nonce,
+                target_pid: 0,
+                challenge,
+                algorithm: 1,
+                outcome_tag: HELLO_OUTCOME_CANCELLED_OR_ERROR,
+                signature: Vec::new(),
+            },
+            reg,
+            rev,
+            Request::HelloStatus { nonce },
+        ] {
+            let enc = req.encode()?;
+            assert_eq!(Request::decode(&enc)?, req);
+        }
+
+        for resp in [
+            Response::HelloChallenge {
+                nonce,
+                challenge,
+                expires_in_secs: 60,
+                algorithm: 1,
+            },
+            Response::HelloStatusInfo {
+                nonce,
+                registered: true,
+                revoked: false,
+                created_unix_secs: 1_700_000_000,
+                algorithm: 2,
+            },
+        ] {
+            let enc = resp.encode()?;
+            assert_eq!(Response::decode(&enc)?, resp);
+        }
+
+        // Reject malformed outcome / oversized key / cancel with non-empty signature.
+        let bad_cancel = Request::HelloComplete {
+            nonce,
+            target_pid: 0,
+            challenge,
+            algorithm: 1,
+            outcome_tag: HELLO_OUTCOME_CANCELLED_OR_ERROR,
+            signature: vec![1, 2, 3],
+        };
+        assert_eq!(bad_cancel.encode(), Err(IpcError::MalformedPayload));
+
+        let bad_algo = Request::HelloRegister {
+            nonce,
+            secret: b"1234".to_vec(),
+            algorithm: 9,
+            public_key_blob: vec![1; 32],
+        };
+        assert_eq!(bad_algo.encode(), Err(IpcError::MalformedPayload));
+
+        let truncated_challenge = Response::HelloChallenge {
+            nonce,
+            challenge,
+            expires_in_secs: 60,
+            algorithm: 1,
+        }
+        .encode()?;
+        assert_eq!(
+            Response::decode(&truncated_challenge[..truncated_challenge.len() - 1]),
+            Err(IpcError::MalformedPayload)
+        );
         Ok(())
     }
 }

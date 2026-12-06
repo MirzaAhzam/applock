@@ -10,6 +10,7 @@ use std::path::Path;
 
 use applock_sys::crypto::{dpapi_protect_machine, dpapi_unprotect_machine};
 
+use crate::authenticator::{HelloAlgorithm, HelloKeyStatus, HelloRegistration};
 use crate::lockout::LockoutState;
 use crate::rules::{LockMode, LockedApp};
 use crate::CoreError;
@@ -20,7 +21,8 @@ const CONFIG_VERSION_V2: u16 = 2;
 const CONFIG_VERSION_V3: u16 = 3;
 const CONFIG_VERSION_V4: u16 = 4;
 const CONFIG_VERSION_V5: u16 = 5;
-const CONFIG_VERSION: u16 = 6;
+const CONFIG_VERSION_V6: u16 = 6;
+const CONFIG_VERSION: u16 = 7;
 const MAX_TAMPER_LOG_BYTES: u64 = 256 * 1024;
 
 /// Default auto-relock duration in minutes for newly locked/hidden vault items.
@@ -136,6 +138,8 @@ pub struct AppConfig {
     pub locked_apps: Vec<LockedApp>,
     /// Protected folders and files (Quick Lock).
     pub locked_paths: Vec<LockedPath>,
+    /// Per-Windows-user (SID) Windows Hello registrations (`v7+`).
+    pub hello_registrations: Vec<HelloRegistration>,
 }
 
 impl Default for AppConfig {
@@ -147,6 +151,7 @@ impl Default for AppConfig {
             lockout: LockoutState::default(),
             locked_apps: Vec::new(),
             locked_paths: Vec::new(),
+            hello_registrations: Vec::new(),
         }
     }
 }
@@ -205,6 +210,7 @@ impl AppConfig {
             let policy_code = lp.relock_policy.normalize_for(lp.is_dir).to_code();
             out.extend_from_slice(&policy_code.to_le_bytes());
         }
+        encode_hello_registrations(&mut out, &self.hello_registrations)?;
         Ok(out)
     }
 
@@ -278,6 +284,11 @@ impl AppConfig {
         } else {
             Vec::new()
         };
+        let hello_registrations = if version >= CONFIG_VERSION {
+            decode_hello_registrations(&mut cur)?
+        } else {
+            Vec::new()
+        };
         if !cur.is_empty() {
             return Err(CoreError::CorruptConfig);
         }
@@ -291,6 +302,7 @@ impl AppConfig {
             },
             locked_apps,
             locked_paths,
+            hello_registrations,
         })
     }
 }
@@ -370,7 +382,7 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
         } else {
             false
         };
-        let relock_policy = if version >= CONFIG_VERSION {
+        let relock_policy = if version >= CONFIG_VERSION_V6 {
             if cur.len() < 2 {
                 return Err(CoreError::CorruptConfig);
             }
@@ -396,6 +408,79 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
         });
     }
     Ok(locked_paths)
+}
+
+fn encode_hello_registrations(
+    out: &mut Vec<u8>,
+    regs: &[HelloRegistration],
+) -> Result<(), CoreError> {
+    let count = u32::try_from(regs.len()).map_err(|_| CoreError::CorruptConfig)?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for reg in regs {
+        reg.validate()?;
+        write_str(out, &reg.sid)?;
+        write_bytes_u16(out, &reg.public_key_blob)?;
+        out.push(reg.algorithm.to_u8());
+        out.extend_from_slice(&reg.created_unix_secs.to_le_bytes());
+        out.push(reg.status.to_u8());
+    }
+    Ok(())
+}
+
+fn decode_hello_registrations(cur: &mut &[u8]) -> Result<Vec<HelloRegistration>, CoreError> {
+    if cur.len() < 4 {
+        return Err(CoreError::CorruptConfig);
+    }
+    let count = usize::try_from(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]])).unwrap_or(0);
+    *cur = &cur[4..];
+    if count > 256 {
+        return Err(CoreError::CorruptConfig);
+    }
+    let mut regs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let sid = read_str(cur)?;
+        let public_key_blob = read_bytes_u16(cur, 2048)?;
+        if cur.len() < 10 {
+            return Err(CoreError::CorruptConfig);
+        }
+        let algorithm = HelloAlgorithm::from_u8(cur[0]).ok_or(CoreError::CorruptConfig)?;
+        let created_unix_secs = u64::from_le_bytes([
+            cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7], cur[8],
+        ]);
+        let status = HelloKeyStatus::from_u8(cur[9]).ok_or(CoreError::CorruptConfig)?;
+        *cur = &cur[10..];
+        let reg = HelloRegistration {
+            sid,
+            public_key_blob,
+            algorithm,
+            created_unix_secs,
+            status,
+        };
+        reg.validate()?;
+        regs.push(reg);
+    }
+    Ok(regs)
+}
+
+fn write_bytes_u16(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CoreError> {
+    let len = u16::try_from(bytes.len()).map_err(|_| CoreError::CorruptConfig)?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn read_bytes_u16(cur: &mut &[u8], max_len: usize) -> Result<Vec<u8>, CoreError> {
+    if cur.len() < 2 {
+        return Err(CoreError::CorruptConfig);
+    }
+    let len = usize::from(u16::from_le_bytes([cur[0], cur[1]]));
+    *cur = &cur[2..];
+    if len > max_len || cur.len() < len {
+        return Err(CoreError::CorruptConfig);
+    }
+    let out = cur[..len].to_vec();
+    *cur = &cur[len..];
+    Ok(out)
 }
 
 /// Crash-recovery journal entry for in-flight Quick Lock / Unlock mutations.
@@ -928,29 +1013,94 @@ mod tests {
         );
         assert!(dir.join("config.bin.v5.bak").exists());
 
-        let mut bad_v6 = AppConfig {
-            locked_paths: vec![LockedPath {
-                path: r"C:\Users\Test\Bad".to_string(),
-                is_dir: true,
-                locked: true,
-                hidden_mode: false,
-                relock_policy: RelockPolicy::Never,
-                volume_serial: 0,
-                file_id: 0,
-                original_sddl: None,
-                original_owner: None,
-                original_attrs: None,
-            }],
-            ..AppConfig::default()
-        }
-        .encode()?;
-        let len = bad_v6.len();
-        bad_v6[len - 2..].copy_from_slice(&999_u16.to_le_bytes());
+        let mut v6_bad = Vec::new();
+        v6_bad.extend_from_slice(CONFIG_MAGIC);
+        v6_bad.extend_from_slice(&6_u16.to_le_bytes());
+        v6_bad.push(0);
+        v6_bad.push(0);
+        v6_bad.extend_from_slice(&0_u32.to_le_bytes());
+        v6_bad.push(0);
+        v6_bad.extend_from_slice(&0_u32.to_le_bytes());
+        v6_bad.extend_from_slice(&1_u32.to_le_bytes());
+        write_str(&mut v6_bad, r"C:\Users\Test\Bad")?;
+        v6_bad.push(1);
+        v6_bad.push(1);
+        v6_bad.extend_from_slice(&0_u32.to_le_bytes());
+        v6_bad.extend_from_slice(&0_u64.to_le_bytes());
+        v6_bad.push(0);
+        v6_bad.push(0);
+        v6_bad.push(0);
+        v6_bad.push(0);
+        v6_bad.extend_from_slice(&999_u16.to_le_bytes());
         assert!(matches!(
-            AppConfig::decode(&bad_v6),
+            AppConfig::decode(&v6_bad),
             Err(CoreError::CorruptConfig)
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v6_config_migrates_to_v7_with_backup_and_hello_roundtrip() -> Result<(), CoreError> {
+        use applock_sys::crypto::TestRsaKeyPair;
+
+        let dir = std::env::temp_dir().join(format!("applock_migrate_v6_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let mut v6 = Vec::new();
+        v6.extend_from_slice(CONFIG_MAGIC);
+        v6.extend_from_slice(&6_u16.to_le_bytes());
+        write_opt_str(&mut v6, Some("pw_phc_stub"))?;
+        write_opt_str(&mut v6, None)?;
+        v6.extend_from_slice(&1_u32.to_le_bytes());
+        v6.push(0);
+        v6.extend_from_slice(&1_u32.to_le_bytes());
+        write_str(&mut v6, "notepad.exe")?;
+        v6.push(1);
+        v6.extend_from_slice(&120_u64.to_le_bytes());
+        v6.extend_from_slice(&1_u32.to_le_bytes());
+        write_str(&mut v6, r"C:\Users\Test\Tax")?;
+        v6.push(1);
+        v6.push(1);
+        v6.extend_from_slice(&55_u32.to_le_bytes());
+        v6.extend_from_slice(&66_u64.to_le_bytes());
+        v6.push(0);
+        v6.push(0);
+        v6.push(0);
+        v6.push(0); // hidden_mode = false
+        v6.extend_from_slice(&0_u16.to_le_bytes()); // OnWindowClose
+
+        let cfg_path = dir.join("config.bin");
+        let sealed_v6 = dpapi_protect_machine(&v6)?;
+        write_synced(&cfg_path, &sealed_v6)?;
+        let ConfigLoadOutcome::Loaded(migrated) = load_with_marker(&cfg_path, true)? else {
+            return Err(CoreError::CorruptConfig);
+        };
+        assert_eq!(migrated.version, CONFIG_VERSION);
+        assert_eq!(migrated.password_hash.as_deref(), Some("pw_phc_stub"));
+        assert_eq!(migrated.locked_apps.len(), 1);
+        assert_eq!(migrated.locked_paths[0].relock_policy, RelockPolicy::OnWindowClose);
+        assert!(migrated.hello_registrations.is_empty());
+        assert!(dir.join("config.bin.v6.bak").exists());
+
+        let kp = TestRsaKeyPair::generate_rsa2048()?;
+        let v7 = AppConfig {
+            hello_registrations: vec![HelloRegistration {
+                sid: "S-1-5-21-1000-2000-3000-1001".to_string(),
+                public_key_blob: kp.public_blob.clone(),
+                algorithm: HelloAlgorithm::RsaPssSha256,
+                created_unix_secs: 1_700_000_123,
+                status: HelloKeyStatus::Active,
+            }],
+            ..migrated
+        };
+        save_atomic(&cfg_path, &v7)?;
+        let ConfigLoadOutcome::Loaded(reloaded) = load_with_marker(&cfg_path, true)? else {
+            return Err(CoreError::CorruptConfig);
+        };
+        assert_eq!(reloaded.hello_registrations, v7.hello_registrations);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

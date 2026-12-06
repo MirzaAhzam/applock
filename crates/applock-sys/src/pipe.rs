@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_WAIT,
 };
 
-use crate::{process::query_image_path, to_wide_null, WinError};
+use crate::{process::query_image_path, security::query_process_user_sid, to_wide_null, WinError};
 
 /// Default local named pipe path for `AppLock` IPC.
 pub const PIPE_NAME: &str = r"\\.\pipe\AppLockIpcV1";
@@ -35,6 +35,8 @@ pub struct ClientIdentity {
     pub pid: u32,
     /// Full executable path of the client process.
     pub image_path: String,
+    /// Windows user SID owning the client process token (`S-1-5-...`).
+    pub user_sid: String,
 }
 
 /// Named-pipe server instance with an explicit local-only ACL.
@@ -125,7 +127,12 @@ impl PipeServer {
                 });
             }
             let image_path = query_image_path(pid).unwrap_or_default();
-            Ok(ClientIdentity { pid, image_path })
+            let user_sid = query_process_user_sid(pid).unwrap_or_default();
+            Ok(ClientIdentity {
+                pid,
+                image_path,
+                user_sid,
+            })
         }
     }
 

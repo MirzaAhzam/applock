@@ -14,6 +14,10 @@ path = "src/main.rs"
 name = "applock-e2e"
 path = "src/bin/e2e.rs"
 
+[[bin]]
+name = "hello-diag"
+path = "src/bin/hello_diag.rs"
+
 [dependencies]
 applock-ipc = { path = "../../crates/applock-ipc" }
 applock-sys = { path = "../../crates/applock-sys" }
