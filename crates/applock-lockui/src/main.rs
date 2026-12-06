@@ -461,16 +461,21 @@ fn run_bench_m0() -> ExitCode {
             .parse::<f64>()
             .ok()
     };
-    let Some(base_ms) = run_sample("baseline") else {
-        eprintln!("lockui --bench-m0 failed (baseline worker)");
+    let median3 = |mode: &str| -> Option<f64> {
+        let mut vals = [run_sample(mode)?, run_sample(mode)?, run_sample(mode)?];
+        vals.sort_by(f64::total_cmp);
+        vals.get(1).copied()
+    };
+    let Some(first_cold_ms) = run_sample("baseline") else {
+        eprintln!("lockui --bench-m0 failed (warmup worker)");
         return ExitCode::FAILURE;
     };
-    let Some(hello_ms) = run_sample("hello") else {
-        eprintln!("lockui --bench-m0 failed (hello worker)");
+    let (Some(base_ms), Some(hello_ms)) = (median3("baseline"), median3("hello")) else {
+        eprintln!("lockui --bench-m0 failed (median worker)");
         return ExitCode::FAILURE;
     };
     println!(
-        "lockui M0 cold_start_before_ms={base_ms:.2} cold_start_after_hello_ms={hello_ms:.2} budget_ms=150"
+        "lockui M0 cold_start_before_ms={base_ms:.2} cold_start_after_hello_ms={hello_ms:.2} first_disk_cold_ms={first_cold_ms:.2} budget_ms=150"
     );
     ExitCode::SUCCESS
 }
@@ -767,57 +772,21 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
     })
 }
 
-fn run_lockui_with_verifier<F>(args: &CliArgs, enable_hello: bool, verifier: F) -> ExitCode
-where
+fn wire_unlock_callbacks<F>(
+    window: &LockWindow,
+    strings: LockStrings,
+    unlocked: &Arc<AtomicBool>,
+    cancelled: &Arc<AtomicBool>,
+    hello_shared: Option<Arc<HelloUiShared>>,
+    verifier: F,
+) where
     F: Fn(&str) -> VerifyOutcome + Send + Sync + 'static,
 {
-    let strings = LockStrings::load(args.lang);
-
-    let Ok(window) = LockWindow::new() else {
-        return ExitCode::FAILURE;
-    };
-
-    let current_bounds = Arc::new(Mutex::new(args.bounds.unwrap_or(WindowBounds {
-        left: 100,
-        top: 100,
-        width: LOCK_DIALOG_WIDTH,
-        height: LOCK_DIALOG_HEIGHT,
-    })));
-
-    let unlocked = Arc::new(AtomicBool::new(false));
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let failed_attempts = Arc::new(AtomicU8::new(0));
-    let hello_gate = Arc::new(HelloPromptGate::new());
-
-    if let Some(pipe_name) = args.overlay_pipe.clone() {
-        spawn_overlay_listener(
-            &window,
-            pipe_name,
-            Arc::clone(&current_bounds),
-            Arc::clone(&hello_gate),
-        );
-    }
-
-    let hello_shared = enable_hello.then(|| {
-        Arc::new(HelloUiShared {
-            unlocked: Arc::clone(&unlocked),
-            cancelled: Arc::clone(&cancelled),
-            gate: Arc::clone(&hello_gate),
-            auth: Arc::new(ServiceHelloAuthenticator),
-            strings: strings.clone(),
-            target_pid: args.pid,
-        })
-    });
-
-    configure_initial_window(&window, args, &strings, hello_shared.clone());
-
     let verifier = Arc::new(verifier);
     let weak = window.as_weak();
-    let unlocked_cb = Arc::clone(&unlocked);
-    let cancelled_unlock = Arc::clone(&cancelled);
-    let cancelled_cb = Arc::clone(&cancelled);
-    let failed_attempts_cb = Arc::clone(&failed_attempts);
-    let strings_cb = strings;
+    let unlocked_cb = Arc::clone(unlocked);
+    let cancelled_unlock = Arc::clone(cancelled);
+    let failed_attempts = Arc::new(AtomicU8::new(0));
 
     window.on_unlock_submitted(move |secret| {
         let Some(w) = weak.upgrade() else {
@@ -826,7 +795,7 @@ where
         if secret.is_empty() {
             w.set_status_is_error(true);
             w.set_shake_toggle(!w.get_shake_toggle());
-            w.set_error_text(strings_cb.wrong_credential.clone().into());
+            w.set_error_text(strings.wrong_credential.clone().into());
             return;
         }
 
@@ -839,8 +808,8 @@ where
         let weak_ui = weak.clone();
         let unlocked_bg = Arc::clone(&unlocked_cb);
         let cancelled_bg = Arc::clone(&cancelled_unlock);
-        let attempts_bg = Arc::clone(&failed_attempts_cb);
-        let strings_bg = strings_cb.clone();
+        let attempts_bg = Arc::clone(&failed_attempts);
+        let strings_bg = strings.clone();
         let verifier_bg = Arc::clone(&verifier);
 
         thread::spawn(move || {
@@ -870,6 +839,48 @@ where
             launch_hello_prompt(weak_manual.clone(), Arc::clone(&shared_manual), &w);
         });
     }
+}
+
+fn run_lockui_with_verifier<F>(args: &CliArgs, enable_hello: bool, verifier: F) -> ExitCode
+where
+    F: Fn(&str) -> VerifyOutcome + Send + Sync + 'static,
+{
+    let strings = LockStrings::load(args.lang);
+    let Ok(window) = LockWindow::new() else {
+        return ExitCode::FAILURE;
+    };
+    let current_bounds = Arc::new(Mutex::new(args.bounds.unwrap_or(WindowBounds {
+        left: 100,
+        top: 100,
+        width: LOCK_DIALOG_WIDTH,
+        height: LOCK_DIALOG_HEIGHT,
+    })));
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let hello_gate = Arc::new(HelloPromptGate::new());
+
+    if let Some(pipe_name) = args.overlay_pipe.clone() {
+        spawn_overlay_listener(
+            &window,
+            pipe_name,
+            Arc::clone(&current_bounds),
+            Arc::clone(&hello_gate),
+        );
+    }
+
+    let hello_shared = enable_hello.then(|| {
+        Arc::new(HelloUiShared {
+            unlocked: Arc::clone(&unlocked),
+            cancelled: Arc::clone(&cancelled),
+            gate: Arc::clone(&hello_gate),
+            auth: Arc::new(ServiceHelloAuthenticator),
+            strings: strings.clone(),
+            target_pid: args.pid,
+        })
+    });
+
+    configure_initial_window(&window, args, &strings, hello_shared.clone());
+    wire_unlock_callbacks(&window, strings, &unlocked, &cancelled, hello_shared, verifier);
 
     let cancelled_close = Arc::clone(&cancelled);
     window.window().on_close_requested(move || {
@@ -878,6 +889,7 @@ where
         slint::CloseRequestResponse::HideWindow
     });
 
+    let cancelled_cb = Arc::clone(&cancelled);
     window.on_cancelled(move || {
         cancelled_cb.store(true, Ordering::Release);
         let _ = slint::quit_event_loop();

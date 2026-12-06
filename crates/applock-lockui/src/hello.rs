@@ -288,7 +288,7 @@ pub fn message_for_hello_state(state: HelloUiState, strings: &LockStrings) -> St
     }
 }
 
-/// Executes the full challenge-response roundtrip (`HelloBegin` -> WinRT sign -> `HelloComplete`).
+/// Executes the full challenge-response roundtrip (`HelloBegin` -> `WinRT` sign -> `HelloComplete`).
 pub fn perform_hello_unlock_roundtrip(
     auth: &dyn HelloAuthenticator,
     hwnd: isize,
@@ -787,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_covers_all_hardware_cancel_and_timeout_states() {
+    fn roundtrip_covers_ok_cancel_and_timeout_states() {
         let active_snap = HelloCapabilitySnapshot {
             service_status: HelloServiceStatus::Active {
                 auto_prompt: true,
@@ -839,6 +839,37 @@ mod tests {
                 .unwrap_or_default(),
             vec![HELLO_OUTCOME_CANCELLED_OR_ERROR]
         );
+
+        let timeout_begin = MockHelloAuth::new(
+            active_snap,
+            HelloBeginResult::TimeoutOrOffline { code: 0x5B4 },
+            HelloSignOutcome::Cancelled { hresult: 0 },
+            HelloCompleteResult::Allowed,
+        );
+        assert_eq!(
+            perform_hello_unlock_roundtrip(&timeout_begin, 100, 42),
+            HelloRoundtripResult::State {
+                ui_state: HelloUiState::ServiceTimeout,
+                hide_button: false,
+            }
+        );
+    }
+
+    #[test]
+    fn roundtrip_covers_hardware_policy_and_key_errors() {
+        let active_snap = HelloCapabilitySnapshot {
+            service_status: HelloServiceStatus::Active {
+                auto_prompt: true,
+                algorithm: 1,
+            },
+            key_credential_supported: Some(true),
+            consent_availability: Some(0),
+            diag_code: 0,
+        };
+        let challenge_ok = HelloBeginResult::Challenge {
+            challenge: [9_u8; 32],
+            algorithm: 1,
+        };
 
         let error_cases = [
             (
@@ -892,20 +923,6 @@ mod tests {
             );
             assert_eq!(mock.logs.lock().map(|g| g.len()).unwrap_or(0), 1);
         }
-
-        let timeout_begin = MockHelloAuth::new(
-            active_snap,
-            HelloBeginResult::TimeoutOrOffline { code: 0x5B4 },
-            HelloSignOutcome::Cancelled { hresult: 0 },
-            HelloCompleteResult::Allowed,
-        );
-        assert_eq!(
-            perform_hello_unlock_roundtrip(&timeout_begin, 100, 42),
-            HelloRoundtripResult::State {
-                ui_state: HelloUiState::ServiceTimeout,
-                hide_button: false,
-            }
-        );
     }
 
     #[test]
