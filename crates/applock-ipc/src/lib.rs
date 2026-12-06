@@ -1126,7 +1126,7 @@ impl Request {
             } => {
                 out.push(36);
                 out.extend_from_slice(nonce);
-                write_bytes(&mut out, secret)?;
+                write_bytes(out, secret)?;
                 out.push(u8::from(*enabled));
             }
             _ => return Err(IpcError::MalformedPayload),

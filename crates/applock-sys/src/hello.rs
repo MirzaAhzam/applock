@@ -1402,7 +1402,10 @@ mod tests {
         ));
         assert!(matches!(
             classify_hello_sign_failure(Some(2), 0, true),
-            HelloSignOutcome::KeyNotFoundOrInvalid { status: Some(2), .. }
+            HelloSignOutcome::KeyNotFoundOrInvalid {
+                status: Some(2),
+                ..
+            }
         ));
         assert!(matches!(
             classify_hello_sign_failure(Some(6), 0, false),

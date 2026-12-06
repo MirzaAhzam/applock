@@ -3,9 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use applock_i18n::LockStrings;
-use applock_ipc::{
-    Request, Response, HELLO_OUTCOME_CANCELLED_OR_ERROR, HELLO_OUTCOME_SIGNED,
-};
+use applock_ipc::{Request, Response, HELLO_OUTCOME_CANCELLED_OR_ERROR, HELLO_OUTCOME_SIGNED};
 use applock_sys::crypto::fill_random;
 use applock_sys::hello::{
     probe_hello_availability_fast, sign_hello_challenge_for_hwnd, HelloSignOutcome,
@@ -330,7 +328,9 @@ pub fn perform_hello_unlock_roundtrip(
             let alg = detected_algorithm.unwrap_or(registered_alg);
             finish_signed_hello(auth, target_pid, challenge, alg, &signature)
         }
-        other => retire_cancelled_or_error_hello(auth, target_pid, challenge, registered_alg, &other),
+        other => {
+            retire_cancelled_or_error_hello(auth, target_pid, challenge, registered_alg, &other)
+        }
     }
 }
 
@@ -426,12 +426,9 @@ fn retire_cancelled_or_error_hello(
             HelloUiState::RetriesExhausted,
             false,
         ),
-        HelloSignOutcome::Failed { hresult, .. } => (
-            "sign_failed",
-            *hresult,
-            HelloUiState::ServiceTimeout,
-            false,
-        ),
+        HelloSignOutcome::Failed { hresult, .. } => {
+            ("sign_failed", *hresult, HelloUiState::ServiceTimeout, false)
+        }
         HelloSignOutcome::Signed { .. } => ("unexpected", 0, HelloUiState::ServiceTimeout, false),
     };
     auth.log_hello_event("lockui_hello_sign", target_pid, step_result, diag_code);
@@ -616,10 +613,7 @@ impl HelloAuthenticator for ServiceHelloAuthenticator {
         let entry_json = format!(
             "{{\"source\":\"lockui\",\"step\":\"{safe_step}\",\"pid\":{target_pid},\"result\":\"{safe_res}\",\"code\":{code}}}"
         );
-        let _ = send_ipc_with_timeout(
-            &Request::LogDiagnostic { nonce, entry_json },
-            500,
-        );
+        let _ = send_ipc_with_timeout(&Request::LogDiagnostic { nonce, entry_json }, 500);
     }
 }
 
@@ -825,7 +819,9 @@ mod tests {
         let cancel_mock = MockHelloAuth::new(
             active_snap,
             challenge_ok,
-            HelloSignOutcome::Cancelled { hresult: -2_147_023_673 },
+            HelloSignOutcome::Cancelled {
+                hresult: -2_147_023_673,
+            },
             HelloCompleteResult::Rejected { code: 401 },
         );
         assert_eq!(
@@ -894,10 +890,7 @@ mod tests {
                     hide_button: expected_hide,
                 }
             );
-            assert_eq!(
-                mock.logs.lock().map(|g| g.len()).unwrap_or(0),
-                1
-            );
+            assert_eq!(mock.logs.lock().map(|g| g.len()).unwrap_or(0), 1);
         }
 
         let timeout_begin = MockHelloAuth::new(

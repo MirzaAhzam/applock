@@ -360,11 +360,9 @@ fn run_toggle_path(args: &CliArgs, raw_path: &str) -> ExitCode {
             let mut prompt_args = args.clone();
             prompt_args.app_name = path_display_name(&path);
             let path_for_open = path.clone();
-            let code = run_lockui_with_verifier(
-                &prompt_args,
-                false,
-                move |secret| unlock_path_with_service(&path, secret),
-            );
+            let code = run_lockui_with_verifier(&prompt_args, false, move |secret| {
+                unlock_path_with_service(&path, secret)
+            });
             if code == ExitCode::SUCCESS && args.open_after_unlock {
                 let _ = open_path_in_shell(std::path::Path::new(&path_for_open));
             }
