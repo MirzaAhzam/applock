@@ -25,8 +25,8 @@ use applock_sys::etw::EtwSession;
 use applock_sys::pipe::{PipeServer, EVENT_PIPE_NAME, PIPE_NAME};
 use applock_sys::process::{
     collect_process_tree, current_cpu_time_100ns, current_private_memory_bytes, is_process_alive,
-    launch_hidden_command, query_image_path, query_parent_pid, query_process_start_key,
-    resume_process, suspend_process, terminate_process, wait_process_exit,
+    launch_hidden_command, peak_commit_memory_bytes, query_image_path, query_parent_pid,
+    query_process_start_key, resume_process, suspend_process, terminate_process, wait_process_exit,
 };
 use applock_sys::scm::{
     register_power_or_session_lock_handler, run_as_windows_service, ScmOutcome,
@@ -441,12 +441,28 @@ fn load_or_init_config(path: &Path, apps_override: &[String]) -> (AppConfig, boo
     }
 }
 
+// Serialize Argon2id checks + lockout updates across the 4 IPC workers so concurrent requests
+// cannot bypass attempt limits or trigger a 4x32 MiB Argon2 RAM spike, while keeping `state`
+// unlocked during hashing so ETW/`QueryAppLocked` hot paths never stall.
+static AUTH_VERIFY_LOCK: Mutex<()> = Mutex::new(());
+
 fn verify_and_update(
     state: &Arc<Mutex<ServiceState>>,
     attempt: &[u8],
     app_id: Option<&str>,
 ) -> (bool, u64) {
-    let now = now_unix_secs();
+    verify_and_update_at(state, attempt, app_id, now_unix_secs())
+}
+
+fn verify_and_update_at(
+    state: &Arc<Mutex<ServiceState>>,
+    attempt: &[u8],
+    app_id: Option<&str>,
+    now: u64,
+) -> (bool, u64) {
+    let Ok(_verify_guard) = AUTH_VERIFY_LOCK.lock() else {
+        return (false, 30);
+    };
     let (pw_hash, pin_hash) = {
         let Ok(guard) = state.lock() else {
             return (false, 30);
@@ -2630,20 +2646,15 @@ fn run_bench_m0() -> ExitCode {
         }
     }
 
-    thread::sleep(Duration::from_millis(150));
+    session.stop();
+    thread::sleep(Duration::from_millis(300));
 
     let ram_bytes = current_private_memory_bytes().unwrap_or(0);
-    let cpu_before = current_cpu_time_100ns().unwrap_or(0);
-    let wall_before = Instant::now();
-    thread::sleep(Duration::from_secs(1));
-    let cpu_after = current_cpu_time_100ns().unwrap_or(cpu_before);
-    let wall_100ns = u64::try_from(wall_before.elapsed().as_nanos() / 100).unwrap_or(10_000_000);
-    let cpu_delta = cpu_after.saturating_sub(cpu_before);
-    let idle_cpu_pct = (f64::from(u32::try_from(cpu_delta).unwrap_or(u32::MAX))
-        / f64::from(u32::try_from(wall_100ns.max(1)).unwrap_or(u32::MAX)))
-        * 100.0;
-
-    session.stop();
+    let cpu_samples = measure_idle_cpu_samples_with_waitable_timer(3);
+    let mut sorted_cpu = cpu_samples.clone();
+    sorted_cpu.sort_by(f64::total_cmp);
+    let idle_cpu_pct = sorted_cpu.get(sorted_cpu.len() / 2).copied().unwrap_or(0.0);
+    let (peak_ram_bytes, after_verify_ram_bytes) = measure_serialized_argon2_ram_spike();
 
     let mut samples = match latencies_us.lock() {
         Ok(guard) => guard.clone(),
@@ -2660,16 +2671,102 @@ fn run_bench_m0() -> ExitCode {
     let tail_micros = percentile(&samples, 95);
     let p50_ms = f64::from(u32::try_from(median_micros).unwrap_or(u32::MAX)) / 1000.0;
     let p95_ms = f64::from(u32::try_from(tail_micros).unwrap_or(u32::MAX)) / 1000.0;
-    let ram_mb = f64::from(u32::try_from(ram_bytes).unwrap_or(u32::MAX)) / (1024.0 * 1024.0);
+    let ram_mb = bytes_to_mib(ram_bytes);
+    let peak_mb = bytes_to_mib(peak_ram_bytes);
+    let after_mb = bytes_to_mib(after_verify_ram_bytes);
 
     println!("M0 Service Benchmark Results:");
     println!("  captured_runs: {}/{total_runs}", samples.len());
     println!("  detect_to_frozen_p50_ms: {p50_ms:.2}");
     println!("  detect_to_frozen_p95_ms: {p95_ms:.2}");
     println!("  service_idle_ram_bytes: {ram_bytes} ({ram_mb:.2} MiB)");
+    println!("  service_peak_ram_bytes: {peak_ram_bytes} ({peak_mb:.2} MiB)");
+    println!("  service_after_verify_ram_bytes: {after_verify_ram_bytes} ({after_mb:.2} MiB)");
+    println!(
+        "  service_idle_cpu_samples_pct: [{:.3}%, {:.3}%, {:.3}%]",
+        cpu_samples.first().copied().unwrap_or(0.0),
+        cpu_samples.get(1).copied().unwrap_or(0.0),
+        cpu_samples.get(2).copied().unwrap_or(0.0),
+    );
     println!("  service_idle_cpu_pct: {idle_cpu_pct:.3}%");
 
     ExitCode::SUCCESS
+}
+
+fn bytes_to_mib(bytes: u64) -> f64 {
+    f64::from(u32::try_from(bytes).unwrap_or(u32::MAX)) / (1024.0 * 1024.0)
+}
+
+fn measure_idle_cpu_samples_with_waitable_timer(count: usize) -> Vec<f64> {
+    let wake = SyncEvent::new().ok().map(Arc::new);
+    let timer_thread = wake.as_ref().and_then(|ev| {
+        let ev_clone = Arc::clone(ev);
+        thread::Builder::new()
+            .name("m0-waitable-idle".to_string())
+            .spawn(move || {
+                if let Ok(t) = WaitableTimer::new() {
+                    let _ = t.set_once(Duration::from_secs(3600));
+                    let _ = wait_event_or_timer(&ev_clone, &t);
+                }
+            })
+            .ok()
+    });
+    thread::sleep(Duration::from_millis(100));
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let cpu_before = current_cpu_time_100ns().unwrap_or(0);
+        let wall_before = Instant::now();
+        thread::sleep(Duration::from_secs(1));
+        let cpu_after = current_cpu_time_100ns().unwrap_or(cpu_before);
+        let wall_100ns =
+            u64::try_from(wall_before.elapsed().as_nanos() / 100).unwrap_or(10_000_000);
+        let cpu_delta = cpu_after.saturating_sub(cpu_before);
+        let pct = (f64::from(u32::try_from(cpu_delta).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(wall_100ns.max(1)).unwrap_or(u32::MAX)))
+            * 100.0;
+        out.push(pct);
+    }
+    if let Some(ev) = wake {
+        ev.signal();
+    }
+    if let Some(h) = timer_thread {
+        let _ = h.join();
+    }
+    out
+}
+
+fn measure_serialized_argon2_ram_spike() -> (u64, u64) {
+    let Ok(phc) = hash_secret(b"482910") else {
+        return (
+            peak_commit_memory_bytes().unwrap_or(0),
+            current_private_memory_bytes().unwrap_or(0),
+        );
+    };
+    let shared_phc = Arc::new(phc);
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let h_clone = Arc::clone(&shared_phc);
+        let b_clone = Arc::clone(&barrier);
+        if let Ok(handle) = thread::Builder::new()
+            .name("m0-argon2-worker".to_string())
+            .spawn(move || {
+                b_clone.wait();
+                if let Ok(_guard) = AUTH_VERIFY_LOCK.lock() {
+                    let _ = verify_secret(&h_clone, b"000000");
+                }
+            })
+        {
+            handles.push(handle);
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    (
+        peak_commit_memory_bytes().unwrap_or(0),
+        current_private_memory_bytes().unwrap_or(0),
+    )
 }
 
 fn percentile(sorted: &[u64], pct: usize) -> u64 {
@@ -3618,6 +3715,71 @@ mod tests {
             assert!(!entries[0].locked);
             assert_eq!(entries[0].relock_error, "not_found");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_four_concurrent_wrong_guesses(
+        state: &Arc<Mutex<ServiceState>>,
+        now: u64,
+    ) -> Vec<(bool, u64)> {
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let st = Arc::clone(state);
+            let br = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                br.wait();
+                verify_and_update_at(&st, b"0000", Some("notepad.exe"), now)
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    }
+
+    #[test]
+    fn concurrent_pipe_workers_cannot_bypass_escalating_lockout() {
+        let Some((state, dir)) = test_service_state(b"9999") else {
+            return;
+        };
+        let batch1 = run_four_concurrent_wrong_guesses(&state, 10_000);
+        assert_eq!(batch1.len(), 4);
+        assert!(batch1.iter().all(|(allowed, _)| !allowed));
+        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 3);
+        assert_eq!(
+            state
+                .lock()
+                .map_or(0, |g| g.config.lockout.remaining_secs(10_000)),
+            30
+        );
+
+        let batch2 = run_four_concurrent_wrong_guesses(&state, 10_035);
+        assert!(batch2.iter().all(|(allowed, _)| !allowed));
+        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 4);
+        assert_eq!(
+            state
+                .lock()
+                .map_or(0, |g| g.config.lockout.remaining_secs(10_035)),
+            60
+        );
+
+        let batch3 = run_four_concurrent_wrong_guesses(&state, 10_100);
+        assert!(batch3.iter().all(|(allowed, _)| !allowed));
+        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 5);
+        assert_eq!(
+            state
+                .lock()
+                .map_or(0, |g| g.config.lockout.remaining_secs(10_100)),
+            300
+        );
+
+        let batch4 = run_four_concurrent_wrong_guesses(&state, 10_500);
+        assert!(batch4.iter().all(|(allowed, _)| !allowed));
+        assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 6);
+        assert_eq!(
+            state
+                .lock()
+                .map_or(0, |g| g.config.lockout.remaining_secs(10_500)),
+            1800
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -747,6 +747,7 @@ export component ManagerWindow inherits Window {
     in property <string> limits-admin: "";
     in property <string> limits-safemode: "";
     in property <string> limits-disk: "";
+    in property <string> limits-store: "";
 
     // Folders & Hidden shared relock dropdown labels
     in property <string> relock-caption: "Auto-relock";
@@ -1846,23 +1847,36 @@ export component ManagerWindow inherits Window {
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
 
-                for item in [root.limits-admin, root.limits-safemode, root.limits-disk]: Rectangle {
-                    height: 44px;
-                    background: Tokens.surface;
-                    border-color: Tokens.border;
-                    border-width: 1px;
-                    border-radius: Tokens.radius-control;
+                Flickable {
+                    vertical-stretch: 1;
+                    viewport-height: limits-col.preferred-height;
 
-                    Text {
-                        x: Tokens.space-md;
-                        width: parent.width - Tokens.space-md * 2;
-                        height: 100%;
-                        text: item;
-                        color: Tokens.text-muted;
-                        font-size: Tokens.font-body;
-                        wrap: word-wrap;
-                        vertical-alignment: center;
-                        horizontal-alignment: Tokens.rtl ? right : left;
+                    limits-col := VerticalLayout {
+                        width: parent.width;
+                        spacing: Tokens.space-sm;
+                        alignment: start;
+
+                        for item in [root.limits-admin, root.limits-safemode, root.limits-disk, root.limits-store]: Rectangle {
+                            background: Tokens.surface;
+                            border-color: Tokens.border;
+                            border-width: 1px;
+                            border-radius: Tokens.radius-control;
+
+                            VerticalLayout {
+                                padding-left: Tokens.space-md;
+                                padding-right: Tokens.space-md;
+                                padding-top: Tokens.space-sm;
+                                padding-bottom: Tokens.space-sm;
+
+                                Text {
+                                    text: item;
+                                    color: Tokens.text-muted;
+                                    font-size: Tokens.font-body;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: Tokens.rtl ? right : left;
+                                }
+                            }
+                        }
                     }
                 }
             }
