@@ -880,7 +880,14 @@ where
     });
 
     configure_initial_window(&window, args, &strings, hello_shared.clone());
-    wire_unlock_callbacks(&window, strings, &unlocked, &cancelled, hello_shared, verifier);
+    wire_unlock_callbacks(
+        &window,
+        strings,
+        &unlocked,
+        &cancelled,
+        hello_shared,
+        verifier,
+    );
 
     let cancelled_close = Arc::clone(&cancelled);
     window.window().on_close_requested(move || {
