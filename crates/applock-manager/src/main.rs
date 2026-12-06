@@ -1846,8 +1846,8 @@ fn ensure_agent_running() {
 
 fn run_hello_diag_cli(out_path: Option<&str>) -> ExitCode {
     let report = hello::build_hello_diagnostic_report(&hello::RealManagerHelloBackend);
-    match out_path {
-        Some(path) => match std::fs::write(path, &report) {
+    if let Some(path) = out_path {
+        match std::fs::write(path, &report) {
             Ok(()) => {
                 println!("Hello diagnostic saved: {path}");
                 ExitCode::SUCCESS
@@ -1856,11 +1856,10 @@ fn run_hello_diag_cli(out_path: Option<&str>) -> ExitCode {
                 eprintln!("Failed to save Hello diagnostic: {e}");
                 ExitCode::FAILURE
             }
-        },
-        None => {
-            println!("{report}");
-            ExitCode::SUCCESS
         }
+    } else {
+        println!("{report}");
+        ExitCode::SUCCESS
     }
 }
 

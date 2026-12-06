@@ -5515,17 +5515,17 @@ mod tests {
         );
         assert!(authorize_pipe_client(&id_ok, Some(&trusted), true, false, |_| true).is_ok());
 
-        let mut bad_pid = id_ok.clone();
-        bad_pid.pid = 0;
+        let mut zero_pid_id = id_ok.clone();
+        zero_pid_id.pid = 0;
         assert_eq!(
-            authorize_pipe_client(&bad_pid, Some(&trusted), false, false, |_| true),
+            authorize_pipe_client(&zero_pid_id, Some(&trusted), false, false, |_| true),
             Err("missing_pid")
         );
 
-        let mut bad_sid = id_ok.clone();
-        bad_sid.user_sid.clear();
+        let mut empty_sid_id = id_ok.clone();
+        empty_sid_id.user_sid.clear();
         assert_eq!(
-            authorize_pipe_client(&bad_sid, Some(&trusted), false, false, |_| true),
+            authorize_pipe_client(&empty_sid_id, Some(&trusted), false, false, |_| true),
             Err("missing_sid")
         );
 

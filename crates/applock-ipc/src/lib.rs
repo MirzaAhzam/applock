@@ -1382,7 +1382,7 @@ impl Request {
             14..=24 => decode_vault_request(kind, nonce, rest),
             25..=30 => decode_diag_and_instance_request(kind, nonce, rest),
             31..=36 => decode_hello_request(kind, nonce, rest),
-            37..=41 => decode_hello_policy_request(kind, nonce, rest),
+            37..=42 => decode_hello_policy_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -3015,7 +3015,7 @@ mod tests {
 
         let mut valid_req = Request::ListHelloDiagnostics { nonce }.encode()?;
         valid_req.push(0xAA);
-        assert_eq!(Request::decode(&valid_req), Err(IpcError::MalformedPayload));
+        assert_eq!(Request::decode(&valid_req), Err(IpcError::TrailingBytes));
 
         let mut valid_resp = Response::DiagnosticLines {
             nonce,

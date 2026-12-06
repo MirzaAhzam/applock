@@ -350,6 +350,7 @@ pub fn message_for_hello_state(state: HelloUiState, strings: &LockStrings) -> St
 }
 
 /// Executes the full challenge-response roundtrip (`HelloBegin` -> `WinRT` sign -> `HelloComplete`).
+#[cfg(test)]
 pub fn perform_hello_unlock_roundtrip(
     auth: &dyn HelloAuthenticator,
     hwnd: isize,
@@ -856,7 +857,9 @@ mod tests {
             cancel: &Arc<AtomicBool>,
         ) -> HelloSignOutcome {
             if cancel.load(Ordering::Acquire) {
-                return HelloSignOutcome::Cancelled { hresult: -2_147_023_673 };
+                return HelloSignOutcome::Cancelled {
+                    hresult: -2_147_023_673,
+                };
             }
             self.sign.clone()
         }
@@ -1177,7 +1180,9 @@ mod tests {
         let mock_rate_limited = MockHelloAuth::new(
             active_snap,
             HelloBeginResult::RateLimited,
-            HelloSignOutcome::Cancelled { hresult: -2_147_023_673 },
+            HelloSignOutcome::Cancelled {
+                hresult: -2_147_023_673,
+            },
             HelloCompleteResult::Allowed,
         );
         assert_eq!(
