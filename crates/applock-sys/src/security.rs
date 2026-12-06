@@ -182,8 +182,7 @@ pub fn query_process_user_sid(pid: u32) -> Result<String, WinError> {
         }
         let token_user = ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
         let mut wide_sid: *mut u16 = ptr::null_mut();
-        if ConvertSidToStringSidW(token_user.User.Sid, &raw mut wide_sid) == 0
-            || wide_sid.is_null()
+        if ConvertSidToStringSidW(token_user.User.Sid, &raw mut wide_sid) == 0 || wide_sid.is_null()
         {
             return Err(WinError {
                 code: GetLastError(),

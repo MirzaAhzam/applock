@@ -1859,7 +1859,16 @@ fn log_hello_diag(
     code: u32,
 ) {
     if let Ok(guard) = state.lock() {
-        guard.log_diag(step, pid, "hello", None, "windows_hello", None, result, code);
+        guard.log_diag(
+            step,
+            pid,
+            "hello",
+            None,
+            "windows_hello",
+            None,
+            result,
+            code,
+        );
     }
 }
 
@@ -4308,8 +4317,8 @@ mod tests {
     }
 
     #[test]
-    fn hello_register_auth_sid_isolation_and_cancel_rules(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn hello_register_auth_sid_isolation_and_cancel_rules() -> Result<(), Box<dyn std::error::Error>>
+    {
         use applock_sys::crypto::{HelloSigAlg, TestRsaKeyPair};
 
         let Some((state, dir)) = test_service_state(b"4321") else {
@@ -4334,7 +4343,10 @@ mod tests {
             sid_a,
             1_000,
         );
-        assert!(matches!(bad_reg, Response::CredentialResult { allowed: false, .. }));
+        assert!(matches!(
+            bad_reg,
+            Response::CredentialResult { allowed: false, .. }
+        ));
         assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 1);
 
         let ok_reg = handle_hello_register_at(
@@ -4346,16 +4358,25 @@ mod tests {
             sid_a,
             1_001,
         );
-        assert!(matches!(ok_reg, Response::CredentialResult { allowed: true, .. }));
+        assert!(matches!(
+            ok_reg,
+            Response::CredentialResult { allowed: true, .. }
+        ));
         assert_eq!(state.lock().map_or(0, |g| g.config.lockout.failed_count), 0);
 
         assert!(matches!(
             handle_hello_status_at(&state, nonce, sid_a),
-            Response::HelloStatusInfo { registered: true, .. }
+            Response::HelloStatusInfo {
+                registered: true,
+                ..
+            }
         ));
         assert!(matches!(
             handle_hello_status_at(&state, nonce, sid_b),
-            Response::HelloStatusInfo { registered: false, .. }
+            Response::HelloStatusInfo {
+                registered: false,
+                ..
+            }
         ));
         assert!(matches!(
             handle_hello_begin_at(&state, nonce, 0, sid_b, 1_002),
@@ -4388,7 +4409,10 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(state.lock().map_or(99, |g| g.config.lockout.failed_count), 0);
+        assert_eq!(
+            state.lock().map_or(99, |g| g.config.lockout.failed_count),
+            0
+        );
 
         let Response::HelloChallenge { challenge: c2, .. } =
             handle_hello_begin_at(&state, nonce, 0, sid_a, 1_005)
@@ -4409,7 +4433,10 @@ mod tests {
                 now: 1_006,
             },
         );
-        assert!(matches!(unlock_resp, Response::CredentialResult { allowed: true, .. }));
+        assert!(matches!(
+            unlock_resp,
+            Response::CredentialResult { allowed: true, .. }
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -4480,8 +4507,9 @@ mod tests {
             Response::CredentialResult { allowed: false, .. }
         ));
 
-        let Response::HelloChallenge { challenge: c_exp, .. } =
-            handle_hello_begin_at(&state, nonce, 0, sid_a, 2_004)
+        let Response::HelloChallenge {
+            challenge: c_exp, ..
+        } = handle_hello_begin_at(&state, nonce, 0, sid_a, 2_004)
         else {
             return Err("expected challenge".into());
         };
@@ -4541,8 +4569,9 @@ mod tests {
             ),
             Response::CredentialResult { allowed: false, .. }
         ));
-        let Response::HelloChallenge { challenge: c_wk, .. } =
-            handle_hello_begin_at(state, nonce, 0, sid_a, 2_170)
+        let Response::HelloChallenge {
+            challenge: c_wk, ..
+        } = handle_hello_begin_at(state, nonce, 0, sid_a, 2_170)
         else {
             return Err("expected challenge".into());
         };

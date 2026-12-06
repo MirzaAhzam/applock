@@ -371,7 +371,7 @@ pub enum Request {
     HelloBegin {
         /// Per-request random nonce.
         nonce: [u8; 16],
-        /// Frozen process ID (`0` when unlocking AppLock Manager or vault session).
+        /// Frozen process ID (`0` when unlocking `AppLock` Manager or vault session).
         target_pid: u32,
     },
     /// Submit signed Hello challenge or explicit cancel/device-error outcome (`kind = 32`).
@@ -648,10 +648,9 @@ fn fmt_extra_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             .field("nonce", nonce)
             .field("secret", &"[REDACTED]")
             .finish(),
-        Request::HelloStatus { nonce } => f
-            .debug_struct("HelloStatus")
-            .field("nonce", nonce)
-            .finish(),
+        Request::HelloStatus { nonce } => {
+            f.debug_struct("HelloStatus").field("nonce", nonce).finish()
+        }
         _ => Ok(()),
     }
 }
@@ -2434,19 +2433,19 @@ mod tests {
     fn hello_ipc_frames_roundtrip_reject_malformed_and_redact_secrets() -> Result<(), IpcError> {
         let nonce = [15_u8; 16];
         let challenge = [7_u8; 32];
-        let reg = Request::HelloRegister {
+        let reg_req = Request::HelloRegister {
             nonce,
             secret: b"super-secret-pin".to_vec(),
             algorithm: 1,
             public_key_blob: vec![0x52_u8; 32],
         };
-        assert!(!format!("{reg:?}").contains("super-secret-pin"));
+        assert!(!format!("{reg_req:?}").contains("super-secret-pin"));
 
-        let rev = Request::HelloRevoke {
+        let revoke_req = Request::HelloRevoke {
             nonce,
             secret: b"super-secret-pin".to_vec(),
         };
-        assert!(!format!("{rev:?}").contains("super-secret-pin"));
+        assert!(!format!("{revoke_req:?}").contains("super-secret-pin"));
 
         for req in [
             Request::HelloBegin {
@@ -2469,8 +2468,8 @@ mod tests {
                 outcome_tag: HELLO_OUTCOME_CANCELLED_OR_ERROR,
                 signature: Vec::new(),
             },
-            reg,
-            rev,
+            reg_req,
+            revoke_req,
             Request::HelloStatus { nonce },
         ] {
             let enc = req.encode()?;

@@ -231,8 +231,7 @@ impl Drop for ComRuntimeGuard {
         // SAFETY: Balances `RoInitialize` when this guard initialized COM/WinRT.
         unsafe {
             if self.should_uninit {
-                if let Some(addr) =
-                    GetProcAddress(self.combase, c"RoUninitialize".as_ptr().cast())
+                if let Some(addr) = GetProcAddress(self.combase, c"RoUninitialize".as_ptr().cast())
                 {
                     let uninit = std::mem::transmute::<FarProc, RoUninitFn>(addr);
                     uninit();
@@ -266,7 +265,10 @@ unsafe fn activate_winrt_factory(class_name: &str, iid: &GUID) -> Result<*mut c_
     let create_ref = std::mem::transmute::<FarProc, WinCreateStrRefFn>(str_addr);
     let get_factory = std::mem::transmute::<FarProc, RoGetFactoryFn>(fac_addr);
 
-    let wide: Vec<u16> = class_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = class_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let len = u32::try_from(wide.len().saturating_sub(1)).unwrap_or(0);
     let mut header: HStringHeader = zeroed();
     let mut hstr: *mut c_void = ptr::null_mut();
@@ -331,7 +333,11 @@ unsafe fn wait_async_op_completed(op: *mut c_void) -> i32 {
     } else {
         let mut code = -1_i32;
         let _ = get_err(async_info, &raw mut code);
-        if code < 0 { code } else { -1 }
+        if code < 0 {
+            code
+        } else {
+            -1
+        }
     };
     com_release(async_info);
     final_hr
@@ -458,15 +464,8 @@ unsafe fn current_winbio_sid_identity() -> Option<HelloWinBioIdentity> {
 fn probe_winbio_fingerprints() -> (i32, u32, u32) {
     type EnumUnitsFn =
         unsafe extern "system" fn(u32, *mut *mut WinBioUnitSchema, *mut usize) -> i32;
-    type OpenSessionFn = unsafe extern "system" fn(
-        u32,
-        u32,
-        u32,
-        *const u32,
-        usize,
-        *const GUID,
-        *mut u32,
-    ) -> i32;
+    type OpenSessionFn =
+        unsafe extern "system" fn(u32, u32, u32, *const u32, usize, *const GUID, *mut u32) -> i32;
     type EnumEnrollFn = unsafe extern "system" fn(
         u32,
         u32,
@@ -503,7 +502,11 @@ fn probe_winbio_fingerprints() -> (i32, u32, u32) {
 
         let mut schema_ptr: *mut WinBioUnitSchema = ptr::null_mut();
         let mut unit_count: usize = 0;
-        let hr_enum = enum_units(WINBIO_TYPE_FINGERPRINT, &raw mut schema_ptr, &raw mut unit_count);
+        let hr_enum = enum_units(
+            WINBIO_TYPE_FINGERPRINT,
+            &raw mut schema_ptr,
+            &raw mut unit_count,
+        );
         if hr_enum < 0 {
             let _ = FreeLibrary(hmod);
             return (hr_enum, 0, 0);
@@ -548,7 +551,11 @@ fn probe_winbio_fingerprints() -> (i32, u32, u32) {
             let _ = bio_free(schema_ptr.cast());
         }
         let _ = FreeLibrary(hmod);
-        (if hr_sess < 0 { hr_sess } else { S_OK }, units_u32, enrolled_total)
+        (
+            if hr_sess < 0 { hr_sess } else { S_OK },
+            units_u32,
+            enrolled_total,
+        )
     }
 }
 

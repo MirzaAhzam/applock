@@ -1081,7 +1081,10 @@ mod tests {
         assert_eq!(migrated.version, CONFIG_VERSION);
         assert_eq!(migrated.password_hash.as_deref(), Some("pw_phc_stub"));
         assert_eq!(migrated.locked_apps.len(), 1);
-        assert_eq!(migrated.locked_paths[0].relock_policy, RelockPolicy::OnWindowClose);
+        assert_eq!(
+            migrated.locked_paths[0].relock_policy,
+            RelockPolicy::OnWindowClose
+        );
         assert!(migrated.hello_registrations.is_empty());
         assert!(dir.join("config.bin.v6.bak").exists());
 
