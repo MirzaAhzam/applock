@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0](https://github.com/MirzaAhzam/applock/compare/v0.5.1...v0.6.0) (2026-12-06)
+
+
+### Features
+
+* **vault:** add auto-relock timer and relock on window close ([#63](https://github.com/MirzaAhzam/applock/issues/63)) ([1a193fc](https://github.com/MirzaAhzam/applock/commit/1a193fcdd31fde9df05adb9bcc3841e465990163))
+
+
+### Bug Fixes
+
+* **manager:** remove transparent or glitchy window ([#62](https://github.com/MirzaAhzam/applock/issues/62)) ([22fd414](https://github.com/MirzaAhzam/applock/commit/22fd414babc4a0350f65837f0a493ea8a9b5c7f7))
+* **manager:** stop transparent or glitchy window ([#64](https://github.com/MirzaAhzam/applock/issues/64)) ([8faa3d6](https://github.com/MirzaAhzam/applock/commit/8faa3d631dd703e5e9edf14e16867b187a3d0d3a))
+* **service:** make app locking stable (crash, missing popup, relock) ([#60](https://github.com/MirzaAhzam/applock/issues/60)) ([3f25b6b](https://github.com/MirzaAhzam/applock/commit/3f25b6b25908a1227027d217c56720bd9848c12c))
+* **service:** serialize lockout, sample idle CPU, add Store limits ([#65](https://github.com/MirzaAhzam/applock/issues/65)) ([74908c4](https://github.com/MirzaAhzam/applock/commit/74908c419134638574f3366336973af1a627e364))
+
 ## [0.5.1](https://github.com/MirzaAhzam/applock/compare/v0.5.0...v0.5.1) (2026-12-03)
 
 
