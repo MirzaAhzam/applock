@@ -295,12 +295,16 @@ impl AppConfig {
             Vec::new()
         };
         let hello_auto_prompt = if version >= CONFIG_VERSION {
-            let b = read_u8(&mut cur)?;
-            match b {
+            if cur.is_empty() {
+                return Err(CoreError::CorruptConfig);
+            }
+            let flag = match cur[0] {
                 0 => false,
                 1 => true,
                 _ => return Err(CoreError::CorruptConfig),
-            }
+            };
+            cur = &cur[1..];
+            flag
         } else {
             true
         };
@@ -318,6 +322,7 @@ impl AppConfig {
             locked_apps,
             locked_paths,
             hello_registrations,
+            hello_auto_prompt,
         })
     }
 }

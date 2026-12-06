@@ -505,7 +505,7 @@ fn configure_initial_window(
     window: &LockWindow,
     args: &CliArgs,
     strings: &LockStrings,
-    hello_ctrl: Option<Arc<HelloUiController>>,
+    hello_shared: Option<Arc<HelloUiShared>>,
 ) {
     let tokens = window.global::<Tokens>();
     tokens.set_dark_mode(args.dark);
@@ -520,8 +520,8 @@ fn configure_initial_window(
         if let Some(hwnd) = find_own_window_hwnd() {
             activate_centered_dialog(hwnd, target_pt, LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT, dpi);
         }
-        if let Some(ctrl) = hello_ctrl {
-            spawn_hello_startup_probe(ctrl);
+        if let Some(shared) = hello_shared {
+            spawn_hello_startup_probe(weak.clone(), shared);
         }
     });
 
@@ -631,8 +631,7 @@ fn handle_verify_outcome(
     }
 }
 
-struct HelloUiController {
-    weak_ui: slint::Weak<LockWindow>,
+struct HelloUiShared {
     unlocked: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     gate: Arc<HelloPromptGate>,
@@ -641,13 +640,19 @@ struct HelloUiController {
     target_pid: u32,
 }
 
-fn spawn_hello_startup_probe(ctrl: Arc<HelloUiController>) {
+impl HelloUiShared {
+    fn is_terminal(&self) -> bool {
+        self.unlocked.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+fn spawn_hello_startup_probe(weak_ui: slint::Weak<LockWindow>, shared: Arc<HelloUiShared>) {
     thread::spawn(move || {
-        let snap = ctrl.auth.query_capability();
+        let snap = shared.auth.query_capability();
         let plan = evaluate_initial_hello_state(snap);
-        ctrl.auth.log_hello_event(
+        shared.auth.log_hello_event(
             "lockui_hello_startup",
-            ctrl.target_pid,
+            shared.target_pid,
             if plan.button_visible {
                 "available"
             } else {
@@ -656,10 +661,10 @@ fn spawn_hello_startup_probe(ctrl: Arc<HelloUiController>) {
             snap.diag_code,
         );
         let _ = slint::invoke_from_event_loop(move || {
-            let Some(w) = ctrl.weak_ui.upgrade() else {
+            let Some(w) = weak_ui.upgrade() else {
                 return;
             };
-            if ctrl.unlocked.load(Ordering::Acquire) || ctrl.cancelled.load(Ordering::Acquire) {
+            if shared.is_terminal() {
                 return;
             }
             w.set_hello_visible(plan.button_visible);
@@ -669,58 +674,63 @@ fn spawn_hello_startup_probe(ctrl: Arc<HelloUiController>) {
                 && w.get_error_text().is_empty()
             {
                 w.set_status_is_error(plan.ui_state != HelloUiState::Available);
-                w.set_error_text(message_for_hello_state(plan.ui_state, &ctrl.strings).into());
+                w.set_error_text(message_for_hello_state(plan.ui_state, &shared.strings).into());
             }
             if plan.button_visible
                 && !w.get_busy()
                 && !w.get_is_locked_out()
-                && ctrl.gate.claim_auto_prompt(plan.auto_prompt)
+                && shared.gate.claim_auto_prompt(plan.auto_prompt)
             {
-                launch_hello_prompt(ctrl, &w);
+                launch_hello_prompt(weak_ui, shared, &w);
             }
         });
     });
 }
 
-fn launch_hello_prompt(ctrl: Arc<HelloUiController>, w: &LockWindow) {
+fn launch_hello_prompt(
+    weak_ui: slint::Weak<LockWindow>,
+    shared: Arc<HelloUiShared>,
+    w: &LockWindow,
+) {
     w.set_hello_busy(true);
     w.set_status_is_error(false);
-    w.set_error_text(message_for_hello_state(HelloUiState::Prompting, &ctrl.strings).into());
+    w.set_error_text(message_for_hello_state(HelloUiState::Prompting, &shared.strings).into());
     let hwnd = find_own_window_hwnd().unwrap_or(0);
     prepare_hwnd_for_hello_prompt(hwnd);
 
     thread::spawn(move || {
-        let result = perform_hello_unlock_roundtrip(ctrl.auth.as_ref(), hwnd, ctrl.target_pid);
+        let result = perform_hello_unlock_roundtrip(shared.auth.as_ref(), hwnd, shared.target_pid);
         let _ = slint::invoke_from_event_loop(move || {
-            ctrl.gate.finish_prompt();
-            let Some(w) = ctrl.weak_ui.upgrade() else {
+            shared.gate.finish_prompt();
+            let Some(w) = weak_ui.upgrade() else {
                 return;
             };
             restore_lock_hwnd_topmost(hwnd);
             w.set_hello_busy(false);
             w.invoke_focus_pin_field();
-            if ctrl.unlocked.load(Ordering::Acquire) || ctrl.cancelled.load(Ordering::Acquire) {
+            if shared.is_terminal() {
                 return;
             }
-            apply_hello_roundtrip_result(&ctrl, &w, result);
+            apply_hello_roundtrip_result(&weak_ui, &shared, &w, result);
         });
     });
 }
 
 fn apply_hello_roundtrip_result(
-    ctrl: &Arc<HelloUiController>,
+    weak_ui: &slint::Weak<LockWindow>,
+    shared: &Arc<HelloUiShared>,
     w: &LockWindow,
     result: HelloRoundtripResult,
 ) {
     match result {
         HelloRoundtripResult::Unlocked => {
-            ctrl.unlocked.store(true, Ordering::Release);
+            shared.unlocked.store(true, Ordering::Release);
             w.set_error_text(String::new().into());
             w.set_unlocking_fade(true);
             let _ = slint::quit_event_loop();
         }
         HelloRoundtripResult::LockedOut { remaining_secs } => {
-            start_lockout_countdown(w, ctrl.weak_ui.clone(), remaining_secs, &ctrl.strings);
+            start_lockout_countdown(w, weak_ui.clone(), remaining_secs, &shared.strings);
         }
         HelloRoundtripResult::State {
             ui_state,
@@ -734,7 +744,7 @@ fn apply_hello_roundtrip_result(
                     ui_state,
                     HelloUiState::Available | HelloUiState::Cancelled | HelloUiState::Prompting
                 ));
-                w.set_error_text(message_for_hello_state(ui_state, &ctrl.strings).into());
+                w.set_error_text(message_for_hello_state(ui_state, &shared.strings).into());
             }
         }
     }
@@ -788,9 +798,8 @@ where
         );
     }
 
-    let hello_ctrl = enable_hello.then(|| {
-        Arc::new(HelloUiController {
-            weak_ui: window.as_weak(),
+    let hello_shared = enable_hello.then(|| {
+        Arc::new(HelloUiShared {
             unlocked: Arc::clone(&unlocked),
             cancelled: Arc::clone(&cancelled),
             gate: Arc::clone(&hello_gate),
@@ -800,7 +809,7 @@ where
         })
     });
 
-    configure_initial_window(&window, args, &strings, hello_ctrl.clone());
+    configure_initial_window(&window, args, &strings, hello_shared.clone());
 
     let verifier = Arc::new(verifier);
     let weak = window.as_weak();
@@ -849,15 +858,16 @@ where
         });
     });
 
-    if let Some(ctrl_manual) = hello_ctrl {
+    if let Some(shared_manual) = hello_shared {
+        let weak_manual = window.as_weak();
         window.on_hello_requested(move || {
-            let Some(w) = ctrl_manual.weak_ui.upgrade() else {
+            let Some(w) = weak_manual.upgrade() else {
                 return;
             };
-            if w.get_busy() || w.get_is_locked_out() || !ctrl_manual.gate.try_enter_prompt() {
+            if w.get_busy() || w.get_is_locked_out() || !shared_manual.gate.try_enter_prompt() {
                 return;
             }
-            launch_hello_prompt(Arc::clone(&ctrl_manual), &w);
+            launch_hello_prompt(weak_manual.clone(), Arc::clone(&shared_manual), &w);
         });
     }
 
