@@ -188,7 +188,10 @@ pub enum AuthEvidence<'a> {
 }
 
 /// Verifies `secret` against configured password/PIN hashes (`Argon2id`).
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`VerifyReject::WrongCredential`] when neither stored hash matches `secret`.
 pub fn verify_secret_against_hashes(
     password_hash: Option<&str>,
     pin_hash: Option<&str>,
@@ -204,7 +207,10 @@ pub fn verify_secret_against_hashes(
 }
 
 /// Verifies a Windows Hello challenge signature for `caller_sid` using Windows CNG (`BCryptVerifySignature`).
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`VerifyReject::WrongCredential`] when the caller has no active registration, the algorithm mismatches, or the CNG signature check fails.
 pub fn verify_hello_against_config(
     config: &AppConfig,
     caller_sid: &str,
@@ -304,7 +310,7 @@ mod tests {
             created_unix_secs: 100,
             status: HelloKeyStatus::Active,
         });
-        let mut rules = RuleEngine::new(&[LockedApp {
+        let mut rules = RuleEngine::from_apps(&[LockedApp {
             app_id: "notepad.exe".to_string(),
             mode: LockMode::Grace { seconds: 300 },
         }]);

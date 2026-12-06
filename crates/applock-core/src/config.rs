@@ -790,6 +790,7 @@ mod tests {
                 original_owner: Some("O:BA".to_string()),
                 original_attrs: Some(0x10),
             }],
+            hello_registrations: Vec::new(),
         };
 
         save_atomic(&cfg_path, &cfg)?;
