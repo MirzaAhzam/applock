@@ -1815,7 +1815,7 @@ fn handle_hello_request(
         } => handle_hello_complete_at(
             state,
             nonce,
-            HelloAttemptCtx {
+            &HelloAttemptCtx {
                 caller_sid,
                 target_pid,
                 challenge,
@@ -1984,7 +1984,7 @@ struct HelloAttemptCtx<'a> {
 fn handle_hello_complete_at(
     state: &Arc<Mutex<ServiceState>>,
     nonce: [u8; 16],
-    attempt: HelloAttemptCtx<'_>,
+    attempt: &HelloAttemptCtx<'_>,
 ) -> Response {
     let Ok(_verify_guard) = AUTH_VERIFY_LOCK.lock() else {
         return Response::CredentialResult {
@@ -2011,7 +2011,7 @@ fn handle_hello_complete_at(
     let outcome: Result<AuthMethod, VerifyReject> = match attempt.outcome_tag {
         HELLO_OUTCOME_CANCELLED_OR_ERROR => Err(VerifyReject::CancelledOrDeviceError),
         HELLO_OUTCOME_SIGNED => {
-            verify_pending_hello_challenge(&guard.config, pending.as_ref(), &attempt)
+            verify_pending_hello_challenge(&guard.config, pending.as_ref(), attempt)
         }
         _ => Err(VerifyReject::WrongCredential),
     };
@@ -4319,7 +4319,7 @@ mod tests {
     #[test]
     fn hello_register_auth_sid_isolation_and_cancel_rules() -> Result<(), Box<dyn std::error::Error>>
     {
-        use applock_sys::crypto::{HelloSigAlg, TestRsaKeyPair};
+        use applock_sys::crypto::TestRsaKeyPair;
 
         let Some((state, dir)) = test_service_state(b"4321") else {
             return Ok(());
@@ -4383,15 +4383,26 @@ mod tests {
             Response::Error { code: 404, .. }
         ));
 
+        verify_hello_cancel_and_unlock(&state, nonce, sid_a, &kp)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn verify_hello_cancel_and_unlock(
+        state: &Arc<Mutex<ServiceState>>,
+        nonce: [u8; 16],
+        sid_a: &str,
+        kp: &applock_sys::crypto::TestRsaKeyPair,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let Response::HelloChallenge { challenge, .. } =
-            handle_hello_begin_at(&state, nonce, 0, sid_a, 1_003)
+            handle_hello_begin_at(state, nonce, 0, sid_a, 1_003)
         else {
             return Err("expected HelloChallenge".into());
         };
         let cancel_resp = handle_hello_complete_at(
-            &state,
+            state,
             nonce,
-            HelloAttemptCtx {
+            &HelloAttemptCtx {
                 caller_sid: sid_a,
                 target_pid: 0,
                 challenge,
@@ -4415,15 +4426,15 @@ mod tests {
         );
 
         let Response::HelloChallenge { challenge: c2, .. } =
-            handle_hello_begin_at(&state, nonce, 0, sid_a, 1_005)
+            handle_hello_begin_at(state, nonce, 0, sid_a, 1_005)
         else {
             return Err("expected HelloChallenge".into());
         };
-        let sig2 = kp.sign(&c2, HelloSigAlg::RsaPkcs1Sha256)?;
+        let sig2 = kp.sign(&c2, applock_sys::crypto::HelloSigAlg::RsaPkcs1Sha256)?;
         let unlock_resp = handle_hello_complete_at(
-            &state,
+            state,
             nonce,
-            HelloAttemptCtx {
+            &HelloAttemptCtx {
                 caller_sid: sid_a,
                 target_pid: 0,
                 challenge: c2,
@@ -4437,7 +4448,6 @@ mod tests {
             unlock_resp,
             Response::CredentialResult { allowed: true, .. }
         ));
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -4478,7 +4488,7 @@ mod tests {
             handle_hello_complete_at(
                 &state,
                 nonce,
-                HelloAttemptCtx {
+                &HelloAttemptCtx {
                     caller_sid: sid_b,
                     target_pid: 0,
                     challenge: c1,
@@ -4494,7 +4504,7 @@ mod tests {
             handle_hello_complete_at(
                 &state,
                 nonce,
-                HelloAttemptCtx {
+                &HelloAttemptCtx {
                     caller_sid: sid_a,
                     target_pid: 0,
                     challenge: c1,
@@ -4518,7 +4528,7 @@ mod tests {
             handle_hello_complete_at(
                 &state,
                 nonce,
-                HelloAttemptCtx {
+                &HelloAttemptCtx {
                     caller_sid: sid_a,
                     target_pid: 0,
                     challenge: c_exp,
@@ -4557,7 +4567,7 @@ mod tests {
             handle_hello_complete_at(
                 state,
                 nonce,
-                HelloAttemptCtx {
+                &HelloAttemptCtx {
                     caller_sid: sid_a,
                     target_pid: 0,
                     challenge: [88_u8; 32],
@@ -4580,7 +4590,7 @@ mod tests {
             handle_hello_complete_at(
                 state,
                 nonce,
-                HelloAttemptCtx {
+                &HelloAttemptCtx {
                     caller_sid: sid_a,
                     target_pid: 0,
                     challenge: c_wk,
@@ -4597,7 +4607,7 @@ mod tests {
             Response::CredentialResult { allowed: false, .. }
         ));
         assert!(matches!(
-            handle_hello_revoke_at(state, nonce, b"4321", sid_a, 3_000),
+            handle_hello_revoke_at(state, nonce, b"4321", sid_a, 4_350),
             Response::CredentialResult { allowed: true, .. }
         ));
         Ok(())
