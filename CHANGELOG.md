@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.0](https://github.com/MirzaAhzam/applock/compare/v0.6.0...v0.7.0) (2026-12-06)
+
+
+### Features
+
+* **core:** add Windows Hello challenge-response foundation ([#66](https://github.com/MirzaAhzam/applock/issues/66)) ([848ac54](https://github.com/MirzaAhzam/applock/commit/848ac5486373bfdb76329a6e11fdddfe63e60341))
+* **lockui:** add Windows Hello unlock to the lock popup ([#69](https://github.com/MirzaAhzam/applock/issues/69)) ([258c47f](https://github.com/MirzaAhzam/applock/commit/258c47f02563dfdee0ec3a190a82488249b8c912))
+* **manager:** add Windows Hello setup and per-item password-only policy ([#70](https://github.com/MirzaAhzam/applock/issues/70)) ([7fd75bb](https://github.com/MirzaAhzam/applock/commit/7fd75bb14bae91460f86be4d6274d46009c50345))
+
+
+### Bug Fixes
+
+* **core:** harden Windows Hello edge cases and add diagnostics ([849e97e](https://github.com/MirzaAhzam/applock/commit/849e97e06c455920ae757f05ddb7c0a0f352aaee))
+
 ## [0.6.0](https://github.com/MirzaAhzam/applock/compare/v0.5.1...v0.6.0) (2026-12-06)
 
 
