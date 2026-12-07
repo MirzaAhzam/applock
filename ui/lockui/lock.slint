@@ -25,14 +25,23 @@ component UnlockButton inherits FocusScope {
     Rectangle {
         width: parent.width;
         height: parent.height;
-        border-radius: Tokens.lock-radius-control;
-        background: (root.busy || root.is-locked-out)
-            ? Tokens.lock-border-subtle
-            : (btn-touch.pressed
-                ? Tokens.lock-accent-to
-                : @linear-gradient(90deg, Tokens.lock-accent-from 0%, Tokens.lock-accent-to 100%));
-        border-width: root.has-focus ? Tokens.focus-ring : 0px;
-        border-color: Tokens.lock-text;
+        y: (btn-touch.pressed && root.enabled) ? 1px : 0px;
+        border-top-left-radius: Tokens.lock-radius-control;
+        border-top-right-radius: Tokens.lock-radius-control;
+        border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.lock-radius-control;
+        border-bottom-left-radius: Tokens.rtl ? Tokens.lock-radius-control : Tokens.radius-cut;
+        background: (root.busy || root.is-locked-out) ? Tokens.lock-pressed : Tokens.accent;
+        border-width: root.has-focus ? Tokens.focus-ring : 1px;
+        border-color: root.has-focus ? Tokens.text : ((root.busy || root.is-locked-out) ? Tokens.border : Tokens.clay-highlight);
+        drop-shadow-offset-x: (btn-touch.pressed || !root.enabled) ? 0px : 0px;
+        drop-shadow-offset-y: (btn-touch.pressed || !root.enabled) ? 0px : 4px;
+        drop-shadow-blur: (btn-touch.pressed || !root.enabled) ? 0px : 14px;
+        drop-shadow-color: (btn-touch.pressed || !root.enabled) ? Tokens.transparent : Tokens.accent-glow;
+
+        animate y {
+            duration: Tokens.anim-duration;
+            easing: ease-out;
+        }
 
         HorizontalLayout {
             alignment: center;
@@ -60,7 +69,8 @@ component UnlockButton inherits FocusScope {
                 text: root.busy ? root.checking-label : root.label;
                 color: (root.busy || root.is-locked-out) ? Tokens.lock-text-muted : Tokens.lock-on-accent;
                 font-size: Tokens.font-body;
-                font-weight: 600;
+                font-weight: 700;
+                letter-spacing: Tokens.rtl ? 0px : 0.8px;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -101,16 +111,23 @@ component HelloButton inherits FocusScope {
     Rectangle {
         width: parent.width;
         height: parent.height;
-        border-radius: Tokens.lock-radius-control;
-        background: !root.enabled
-            ? Tokens.lock-surface
-            : (hello-touch.pressed
-                ? Tokens.lock-bg
-                : (hello-touch.has-hover ? Tokens.lock-border-subtle : Tokens.lock-surface));
+        y: (hello-touch.pressed && root.enabled) ? 1px : 0px;
+        border-top-left-radius: Tokens.lock-radius-control;
+        border-top-right-radius: Tokens.lock-radius-control;
+        border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.lock-radius-control;
+        border-bottom-left-radius: Tokens.rtl ? Tokens.lock-radius-control : Tokens.radius-cut;
+        background: !root.enabled ? Tokens.lock-pressed : (hello-touch.pressed ? Tokens.lock-pressed : Tokens.lock-surface);
         border-width: root.has-focus ? Tokens.focus-ring : 1px;
-        border-color: root.has-focus
-            ? Tokens.lock-accent-from
-            : (root.enabled ? Tokens.lock-border : Tokens.lock-border-subtle);
+        border-color: root.has-focus ? Tokens.accent : (hello-touch.has-hover && root.enabled ? Tokens.accent : Tokens.clay-highlight);
+        drop-shadow-offset-x: (hello-touch.pressed || !root.enabled) ? 0px : 6px;
+        drop-shadow-offset-y: (hello-touch.pressed || !root.enabled) ? 0px : 6px;
+        drop-shadow-blur: (hello-touch.pressed || !root.enabled) ? 0px : 14px;
+        drop-shadow-color: (hello-touch.pressed || !root.enabled) ? Tokens.transparent : Tokens.lock-shadow;
+
+        animate y {
+            duration: Tokens.anim-duration;
+            easing: ease-out;
+        }
 
         HorizontalLayout {
             alignment: center;
@@ -129,7 +146,7 @@ component HelloButton inherits FocusScope {
                     height: 18px;
                     viewbox-width: 24;
                     viewbox-height: 24;
-                    fill: root.enabled ? Tokens.lock-accent-from : Tokens.lock-text-muted;
+                    fill: root.enabled ? Tokens.accent : Tokens.lock-text-muted;
                     commands: "M 12 3 C 7.6 3 4 6.6 4 11 V 13 H 6 V 11 C 6 7.7 8.7 5 12 5 C 15.3 5 18 7.7 18 11 V 14 H 20 V 11 C 20 6.6 16.4 3 12 3 Z M 12 7 C 9.8 7 8 8.8 8 11 V 16 H 10 V 11 C 10 9.9 10.9 9 12 9 C 13.1 9 14 9.9 14 11 V 18 H 16 V 11 C 16 8.8 14.2 7 12 7 Z M 11 12 V 19 H 13 V 12 H 11 Z";
                 }
             }
@@ -138,7 +155,8 @@ component HelloButton inherits FocusScope {
                 text: root.hello-busy ? root.checking-label : root.label;
                 color: root.enabled ? Tokens.lock-text : Tokens.lock-text-muted;
                 font-size: Tokens.font-body;
-                font-weight: 600;
+                font-weight: 700;
+                letter-spacing: Tokens.rtl ? 0px : 0.4px;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -217,281 +235,209 @@ export component LockWindow inherits Window {
             reject
         }
 
-        // Main card with thin orange border and static corner gradient streaks (no runtime blur).
+        // Fixed 420x372 outer backdrop matching active theme with subtle margin for clay depth.
         Rectangle {
             width: parent.width;
             height: parent.height;
             background: Tokens.lock-bg;
-            border-width: 1px;
-            border-color: Tokens.lock-border;
-            border-radius: Tokens.lock-radius-dialog;
-            clip: true;
 
-            // Top-left subtle orange/amber gradient streak (owner-approved lock popup exception).
+            // Main clay modal card (44/44/44/12 radius, mirrored in RTL).
             Rectangle {
-                x: -40px;
-                y: -40px;
-                width: 180px;
-                height: 150px;
-                border-radius: 75px;
-                background: @linear-gradient(135deg, Tokens.lock-streak 0%, Tokens.lock-transparent 75%);
-            }
+                x: 8px;
+                y: 8px;
+                width: parent.width - 16px;
+                height: parent.height - 16px;
+                background: Tokens.lock-surface;
+                border-width: 1px;
+                border-color: Tokens.clay-highlight;
+                border-top-left-radius: Tokens.lock-radius-dialog;
+                border-top-right-radius: Tokens.lock-radius-dialog;
+                border-bottom-right-radius: Tokens.rtl ? Tokens.lock-radius-cut : Tokens.lock-radius-dialog;
+                border-bottom-left-radius: Tokens.rtl ? Tokens.lock-radius-dialog : Tokens.lock-radius-cut;
+                drop-shadow-offset-x: 6px;
+                drop-shadow-offset-y: 6px;
+                drop-shadow-blur: 14px;
+                drop-shadow-color: Tokens.lock-shadow;
+                clip: true;
 
-            // Bottom-right subtle orange/amber gradient streak.
-            Rectangle {
-                x: parent.width - 130px;
-                y: parent.height - 100px;
-                width: 180px;
-                height: 140px;
-                border-radius: 70px;
-                background: @linear-gradient(315deg, Tokens.lock-streak 0%, Tokens.lock-transparent 75%);
-            }
-
-            VerticalLayout {
-                padding: Tokens.lock-padding;
-                spacing: Tokens.space-sm;
-                alignment: center;
-
-                // Top-center Shield + Lock emblem with static concentric glow rings.
+                // 4px glowing accent top border strip.
                 Rectangle {
-                    height: Tokens.lock-shield-size + 12px;
-
-                    // Outer soft static glow ring (no runtime blur).
-                    Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: Tokens.lock-shield-size + 16px;
-                        height: Tokens.lock-shield-size + 16px;
-                        border-radius: (Tokens.lock-shield-size + 16px) / 2;
-                        background: Tokens.lock-glow;
-                    }
-
-                    // Inner soft static glow ring.
-                    Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: Tokens.lock-shield-size + 4px;
-                        height: Tokens.lock-shield-size + 4px;
-                        border-radius: (Tokens.lock-shield-size + 4px) / 2;
-                        background: Tokens.lock-glow;
-                    }
-
-                    // Shield shape (orange gradient).
-                    Path {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: Tokens.lock-shield-size;
-                        height: Tokens.lock-shield-size;
-                        viewbox-width: 24;
-                        viewbox-height: 24;
-                        fill: @linear-gradient(180deg, Tokens.lock-accent-from 0%, Tokens.lock-accent-to 100%);
-                        commands: "M 12 2 L 4 5.5 V 11.5 C 4 16.8 7.4 21.4 12 23 C 16.6 21.4 20 16.8 20 11.5 V 5.5 L 12 2 Z";
-                    }
-
-                    // Crisp lock glyph inside the shield.
-                    Path {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2 + 1px;
-                        width: 26px;
-                        height: 26px;
-                        viewbox-width: 24;
-                        viewbox-height: 24;
-                        fill: Tokens.lock-text;
-                        commands: "M 17 10 H 16 V 8 C 16 5.8 14.2 4 12 4 C 9.8 4 8 5.8 8 8 V 10 H 7 C 5.9 10 5 10.9 5 12 V 19 C 5 20.1 5.9 21 7 21 H 17 C 18.1 21 19 20.1 19 19 V 12 C 19 10.9 18.1 10 17 10 Z M 10 8 C 10 6.9 10.9 6 12 6 C 13.1 6 14 6.9 14 8 V 10 H 10 V 8 Z";
-                    }
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 4px;
+                    background: Tokens.accent;
+                    drop-shadow-offset-x: 0px;
+                    drop-shadow-offset-y: 2px;
+                    drop-shadow-blur: 10px;
+                    drop-shadow-color: Tokens.accent-glow;
                 }
 
-                // Title "AppLock": white + orange, mirrored naturally in RTL.
-                HorizontalLayout {
+                VerticalLayout {
+                    padding: Tokens.lock-padding;
+                    padding-top: 20px;
+                    spacing: 8px;
                     alignment: center;
-                    spacing: Tokens.rtl ? 4px : 0px;
 
-                    if (!Tokens.rtl): Text {
-                        text: root.title-prefix;
-                        color: Tokens.lock-text;
-                        font-size: Tokens.font-app-name;
-                        font-weight: 600;
-                    }
-                    if (!Tokens.rtl): Text {
-                        text: root.title-suffix;
-                        color: Tokens.lock-accent-from;
-                        font-size: Tokens.font-app-name;
-                        font-weight: 600;
-                    }
-                    if (Tokens.rtl): Text {
-                        text: root.title-suffix;
-                        color: Tokens.lock-accent-from;
-                        font-size: Tokens.font-app-name;
-                        font-weight: 600;
-                    }
-                    if (Tokens.rtl): Text {
-                        text: root.title-prefix;
-                        color: Tokens.lock-text;
-                        font-size: Tokens.font-app-name;
-                        font-weight: 600;
-                    }
-                }
+                    // Centered Shield + Lock emblem inside raised clay medallion.
+                    Rectangle {
+                        height: Tokens.lock-shield-size + 8px;
 
-                // Target app 32px icon placeholder + subtitle ("Enter your password to unlock <APP>").
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: Tokens.space-sm;
-
-                    // Fixed 32px app icon placeholder (kept fixed so layout never shifts).
-                    if (!Tokens.rtl): Rectangle {
-                        width: Tokens.lock-app-icon-size;
-                        height: Tokens.lock-app-icon-size;
-                        border-radius: Tokens.radius-control;
-                        background: Tokens.lock-surface;
-                        border-width: 1px;
-                        border-color: Tokens.lock-border-subtle;
+                        Rectangle {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: Tokens.lock-shield-size + 6px;
+                            height: Tokens.lock-shield-size + 6px;
+                            border-radius: (Tokens.lock-shield-size + 6px) / 2;
+                            background: Tokens.lock-pressed;
+                            border-width: 1.5px;
+                            border-color: Tokens.accent;
+                            drop-shadow-offset-x: 0px;
+                            drop-shadow-offset-y: 2px;
+                            drop-shadow-blur: 10px;
+                            drop-shadow-color: Tokens.accent-glow;
+                        }
 
                         Path {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
-                            width: 16px;
-                            height: 16px;
+                            width: 30px;
+                            height: 30px;
                             viewbox-width: 24;
                             viewbox-height: 24;
-                            fill: Tokens.lock-text-muted;
-                            commands: "M 4 5 C 4 3.9 4.9 3 6 3 H 18 C 19.1 3 20 3.9 20 5 V 19 C 20 20.1 19.1 21 18 21 H 6 C 4.9 21 4 20.1 4 19 V 5 Z M 6 7 V 19 H 18 V 7 H 6 Z";
+                            fill: Tokens.accent;
+                            commands: "M 12 2 L 4 5.5 V 11.5 C 4 16.8 7.4 21.4 12 23 C 16.6 21.4 20 16.8 20 11.5 V 5.5 L 12 2 Z";
                         }
-                    }
-
-                    Text {
-                        text: root.subtitle-text;
-                        color: Tokens.lock-text-muted;
-                        font-size: Tokens.font-body;
-                        font-weight: 400;
-                        vertical-alignment: center;
-                        horizontal-alignment: Tokens.rtl ? right : left;
-                        overflow: elide;
-                        min-width: 0px;
-                        max-width: Tokens.lock-dialog-width - (Tokens.lock-padding * 2) - Tokens.lock-app-icon-size - Tokens.space-sm;
-                    }
-
-                    if (Tokens.rtl): Rectangle {
-                        width: Tokens.lock-app-icon-size;
-                        height: Tokens.lock-app-icon-size;
-                        border-radius: Tokens.radius-control;
-                        background: Tokens.lock-surface;
-                        border-width: 1px;
-                        border-color: Tokens.lock-border-subtle;
 
                         Path {
                             x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            width: 16px;
-                            height: 16px;
+                            y: (parent.height - self.height) / 2 + 1px;
+                            width: 14px;
+                            height: 14px;
                             viewbox-width: 24;
                             viewbox-height: 24;
-                            fill: Tokens.lock-text-muted;
-                            commands: "M 4 5 C 4 3.9 4.9 3 6 3 H 18 C 19.1 3 20 3.9 20 5 V 19 C 20 20.1 19.1 21 18 21 H 6 C 4.9 21 4 20.1 4 19 V 5 Z M 6 7 V 19 H 18 V 7 H 6 Z";
+                            fill: Tokens.lock-on-accent;
+                            commands: "M 17 10 H 16 V 8 C 16 5.8 14.2 4 12 4 C 9.8 4 8 5.8 8 8 V 10 H 7 C 5.9 10 5 10.9 5 12 V 19 C 5 20.1 5.9 21 7 21 H 17 C 18.1 21 19 20.1 19 19 V 12 C 19 10.9 18.1 10 17 10 Z M 10 8 C 10 6.9 10.9 6 12 6 C 13.1 6 14 6.9 14 8 V 10 H 10 V 8 Z";
                         }
                     }
-                }
 
-                // Spacer before input.
-                Rectangle {
-                    height: Tokens.space-xs;
-                }
-
-                // Password / PIN field with leading lock icon and trailing eye toggle (mirrored in RTL).
-                Rectangle {
-                    height: Tokens.lock-input-height;
-                    x: root.shake-toggle && !Tokens.reduced-motion ? 6px : 0px;
-                    border-radius: Tokens.lock-radius-control;
-                    background: Tokens.lock-surface;
-                    border-width: pin-field.has-focus ? 2px : 1.5px;
-                    border-color: root.error-text != "" ? Tokens.lock-danger : (pin-field.has-focus ? Tokens.lock-accent-from : Tokens.lock-border);
-
-                    animate x {
-                        duration: Tokens.anim-duration;
-                        easing: ease-out;
-                    }
-
+                    // Title "AppLock" (localized prefix + suffix).
                     HorizontalLayout {
-                        padding-left: Tokens.space-sm;
-                        padding-right: Tokens.space-sm;
+                        alignment: center;
+                        spacing: Tokens.rtl ? 4px : 0px;
+
+                        if (!Tokens.rtl): Text {
+                            text: root.title-prefix;
+                            color: Tokens.lock-text;
+                            font-size: Tokens.font-app-name;
+                            font-weight: 700;
+                            letter-spacing: 0.6px;
+                        }
+                        if (!Tokens.rtl): Text {
+                            text: root.title-suffix;
+                            color: Tokens.accent;
+                            font-size: Tokens.font-app-name;
+                            font-weight: 700;
+                            letter-spacing: 0.6px;
+                        }
+                        if (Tokens.rtl): Text {
+                            text: root.title-suffix;
+                            color: Tokens.accent;
+                            font-size: Tokens.font-app-name;
+                            font-weight: 700;
+                        }
+                        if (Tokens.rtl): Text {
+                            text: root.title-prefix;
+                            color: Tokens.lock-text;
+                            font-size: Tokens.font-app-name;
+                            font-weight: 700;
+                        }
+                    }
+
+                    // Target app icon slot + subtitle.
+                    HorizontalLayout {
+                        alignment: center;
                         spacing: Tokens.space-sm;
 
-                        // Leading icon: lock in LTR, eye button in RTL.
                         if (!Tokens.rtl): Rectangle {
-                            width: 24px;
-                            height: parent.height;
+                            width: Tokens.lock-app-icon-size;
+                            height: Tokens.lock-app-icon-size;
+                            border-radius: 10px;
+                            background: Tokens.lock-pressed;
+                            border-width: 1px;
+                            border-color: Tokens.border;
 
                             Path {
                                 x: (parent.width - self.width) / 2;
                                 y: (parent.height - self.height) / 2;
-                                width: 18px;
-                                height: 18px;
+                                width: 16px;
+                                height: 16px;
                                 viewbox-width: 24;
                                 viewbox-height: 24;
                                 fill: Tokens.lock-text-muted;
-                                commands: "M 17 10 H 16 V 8 C 16 5.8 14.2 4 12 4 C 9.8 4 8 5.8 8 8 V 10 H 7 C 5.9 10 5 10.9 5 12 V 19 C 5 20.1 5.9 21 7 21 H 17 C 18.1 21 19 20.1 19 19 V 12 C 19 10.9 18.1 10 17 10 Z M 10 8 C 10 6.9 10.9 6 12 6 C 13.1 6 14 6.9 14 8 V 10 H 10 V 8 Z";
+                                commands: "M 4 5 C 4 3.9 4.9 3 6 3 H 18 C 19.1 3 20 3.9 20 5 V 19 C 20 20.1 19.1 21 18 21 H 6 C 4.9 21 4 20.1 4 19 V 5 Z M 6 7 V 19 H 18 V 7 H 6 Z";
                             }
                         }
 
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            clip: true;
-
-                            if (root.secret-input == ""): Text {
-                                width: parent.width;
-                                height: parent.height;
-                                text: root.pin-placeholder;
-                                color: Tokens.lock-text-muted;
-                                font-size: Tokens.font-body;
-                                vertical-alignment: center;
-                                horizontal-alignment: Tokens.rtl ? right : left;
-                                overflow: elide;
-                            }
-
-                            pin-field := TextInput {
-                                width: parent.width;
-                                height: parent.height;
-                                text <=> root.secret-input;
-                                enabled: !root.busy && !root.is-locked-out;
-                                input-type: root.show-password ? InputType.text : InputType.password;
-                                color: Tokens.lock-text;
-                                font-size: Tokens.font-body;
-                                vertical-alignment: center;
-                                horizontal-alignment: Tokens.rtl ? right : left;
-                                single-line: true;
-                                accessible-role: text-input;
-                                accessible-label: root.pin-placeholder;
-
-                                accepted => {
-                                    if (!root.busy && !root.is-locked-out) {
-                                        root.unlock-submitted(root.secret-input);
-                                    }
-                                }
-                            }
+                        Text {
+                            text: root.subtitle-text;
+                            color: Tokens.lock-text-muted;
+                            font-family: Tokens.font-mono;
+                            font-size: Tokens.font-caption;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            horizontal-alignment: Tokens.rtl ? right : left;
+                            overflow: elide;
+                            min-width: 0px;
+                            max-width: Tokens.lock-dialog-width - (Tokens.lock-padding * 2) - Tokens.lock-app-icon-size - 32px;
                         }
 
-                        // Eye show/hide button (tab stop #2).
-                        eye-btn := FocusScope {
-                            width: Tokens.min-target;
-                            height: Tokens.min-target;
-                            y: (parent.height - self.height) / 2;
-                            accessible-role: button;
-                            accessible-label: root.show-password ? root.hide-password-label : root.show-password-label;
+                        if (Tokens.rtl): Rectangle {
+                            width: Tokens.lock-app-icon-size;
+                            height: Tokens.lock-app-icon-size;
+                            border-radius: 10px;
+                            background: Tokens.lock-pressed;
+                            border-width: 1px;
+                            border-color: Tokens.border;
 
-                            key-pressed(event) => {
-                                if (event.text == Key.Return || event.text == Key.Space) {
-                                    root.show-password = !root.show-password;
-                                    return accept;
-                                }
-                                reject
+                            Path {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 16px;
+                                height: 16px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                fill: Tokens.lock-text-muted;
+                                commands: "M 4 5 C 4 3.9 4.9 3 6 3 H 18 C 19.1 3 20 3.9 20 5 V 19 C 20 20.1 19.1 21 18 21 H 6 C 4.9 21 4 20.1 4 19 V 5 Z M 6 7 V 19 H 18 V 7 H 6 Z";
                             }
+                        }
+                    }
 
-                            Rectangle {
-                                width: parent.width;
+                    // Pressed clay Password / PIN input field with error shake (<= 120ms).
+                    Rectangle {
+                        height: Tokens.lock-input-height;
+                        x: root.shake-toggle && !Tokens.reduced-motion ? 6px : 0px;
+                        border-top-left-radius: Tokens.lock-radius-control;
+                        border-top-right-radius: Tokens.lock-radius-control;
+                        border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.lock-radius-control;
+                        border-bottom-left-radius: Tokens.rtl ? Tokens.lock-radius-control : Tokens.radius-cut;
+                        background: Tokens.lock-pressed;
+                        border-width: (pin-field.has-focus || root.error-text != "") ? 2px : 1px;
+                        border-color: root.error-text != "" ? Tokens.danger : (pin-field.has-focus ? Tokens.accent : Tokens.border);
+
+                        animate x {
+                            duration: Tokens.anim-duration;
+                            easing: ease-out;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: Tokens.space-md;
+                            padding-right: Tokens.space-sm;
+                            spacing: Tokens.space-sm;
+
+                            if (!Tokens.rtl): Rectangle {
+                                width: 20px;
                                 height: parent.height;
-                                border-radius: Tokens.radius-control;
-                                border-width: eye-btn.has-focus ? Tokens.focus-ring : 0px;
-                                border-color: Tokens.lock-accent-from;
-                                background: eye-touch.has-hover ? Tokens.lock-border-subtle : Tokens.lock-transparent;
 
                                 Path {
                                     x: (parent.width - self.width) / 2;
@@ -500,168 +446,244 @@ export component LockWindow inherits Window {
                                     height: 18px;
                                     viewbox-width: 24;
                                     viewbox-height: 24;
-                                    fill: root.show-password ? Tokens.lock-accent-from : Tokens.lock-text-muted;
-                                    commands: root.show-password
-                                        ? "M 12 5 C 7 5 2.7 8.1 1 12.5 C 2.7 16.9 7 20 12 20 C 17 20 21.3 16.9 23 12.5 C 21.3 8.1 17 5 12 5 Z M 12 17 C 9.5 17 7.5 15 7.5 12.5 C 7.5 10 9.5 8 12 8 C 14.5 8 16.5 10 16.5 12.5 C 16.5 15 14.5 17 12 17 Z M 12 10 C 10.6 10 9.5 11.1 9.5 12.5 C 9.5 13.9 10.6 15 12 15 C 13.4 15 14.5 13.9 14.5 12.5 C 14.5 11.1 13.4 10 12 10 Z"
-                                        : "M 2 4.3 L 3.3 3 L 21 20.7 L 19.7 22 L 16.4 18.7 C 15 19.5 13.5 20 12 20 C 7 20 2.7 16.9 1 12.5 C 2.1 9.8 4.1 7.6 6.6 6.2 L 2 4.3 Z M 12 8 C 14.5 8 16.5 10 16.5 12.5 C 16.5 13.2 16.3 13.8 16.1 14.4 L 10.1 8.4 C 10.7 8.1 11.3 8 12 8 Z M 12 5 C 17 5 21.3 8.1 23 12.5 C 22.3 14.3 21.1 15.9 19.6 17.1 L 17.5 15 C 18.7 14.2 19.7 13.4 20.4 12.5 C 19 9.2 15.8 7 12 7 C 10.8 7 9.7 7.2 8.7 7.6 L 7.1 6 C 8.6 5.3 10.3 5 12 5 Z";
+                                    fill: root.error-text != "" ? Tokens.danger : Tokens.lock-text-muted;
+                                    commands: "M 17 10 H 16 V 8 C 16 5.8 14.2 4 12 4 C 9.8 4 8 5.8 8 8 V 10 H 7 C 5.9 10 5 10.9 5 12 V 19 C 5 20.1 5.9 21 7 21 H 17 C 18.1 21 19 20.1 19 19 V 12 C 19 10.9 18.1 10 17 10 Z M 10 8 C 10 6.9 10.9 6 12 6 C 13.1 6 14 6.9 14 8 V 10 H 10 V 8 Z";
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                clip: true;
+
+                                if (root.secret-input == ""): Text {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text: root.pin-placeholder;
+                                    color: Tokens.lock-text-muted;
+                                    font-size: Tokens.font-body;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: Tokens.rtl ? right : left;
+                                    overflow: elide;
                                 }
 
-                                eye-touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.show-password = !root.show-password;
+                                pin-field := TextInput {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text <=> root.secret-input;
+                                    enabled: !root.busy && !root.is-locked-out;
+                                    input-type: root.show-password ? InputType.text : InputType.password;
+                                    color: Tokens.lock-text;
+                                    font-size: Tokens.font-body;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: Tokens.rtl ? right : left;
+                                    single-line: true;
+                                    accessible-role: text-input;
+                                    accessible-label: root.pin-placeholder;
+
+                                    accepted => {
+                                        if (!root.busy && !root.is-locked-out) {
+                                            root.unlock-submitted(root.secret-input);
+                                        }
                                     }
                                 }
                             }
+
+                            eye-btn := FocusScope {
+                                width: Tokens.min-target;
+                                height: Tokens.min-target;
+                                y: (parent.height - self.height) / 2;
+                                accessible-role: button;
+                                accessible-label: root.show-password ? root.hide-password-label : root.show-password-label;
+
+                                key-pressed(event) => {
+                                    if (event.text == Key.Return || event.text == Key.Space) {
+                                        root.show-password = !root.show-password;
+                                        return accept;
+                                    }
+                                    reject
+                                }
+
+                                Rectangle {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    border-radius: 10px;
+                                    border-width: eye-btn.has-focus ? Tokens.focus-ring : 0px;
+                                    border-color: Tokens.accent;
+                                    background: eye-touch.has-hover ? Tokens.lock-surface : Tokens.transparent;
+
+                                    Path {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 18px;
+                                        height: 18px;
+                                        viewbox-width: 24;
+                                        viewbox-height: 24;
+                                        fill: root.show-password ? Tokens.accent : Tokens.lock-text-muted;
+                                        commands: root.show-password
+                                            ? "M 12 5 C 7 5 2.7 8.1 1 12.5 C 2.7 16.9 7 20 12 20 C 17 20 21.3 16.9 23 12.5 C 21.3 8.1 17 5 12 5 Z M 12 17 C 9.5 17 7.5 15 7.5 12.5 C 7.5 10 9.5 8 12 8 C 14.5 8 16.5 10 16.5 12.5 C 16.5 15 14.5 17 12 17 Z M 12 10 C 10.6 10 9.5 11.1 9.5 12.5 C 9.5 13.9 10.6 15 12 15 C 13.4 15 14.5 13.9 14.5 12.5 C 14.5 11.1 13.4 10 12 10 Z"
+                                            : "M 2 4.3 L 3.3 3 L 21 20.7 L 19.7 22 L 16.4 18.7 C 15 19.5 13.5 20 12 20 C 7 20 2.7 16.9 1 12.5 C 2.1 9.8 4.1 7.6 6.6 6.2 L 2 4.3 Z M 12 8 C 14.5 8 16.5 10 16.5 12.5 C 16.5 13.2 16.3 13.8 16.1 14.4 L 10.1 8.4 C 10.7 8.1 11.3 8 12 8 Z M 12 5 C 17 5 21.3 8.1 23 12.5 C 22.3 14.3 21.1 15.9 19.6 17.1 L 17.5 15 C 18.7 14.2 19.7 13.4 20.4 12.5 C 19 9.2 15.8 7 12 7 C 10.8 7 9.7 7.2 8.7 7.6 L 7.1 6 C 8.6 5.3 10.3 5 12 5 Z";
+                                    }
+
+                                    eye-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.show-password = !root.show-password;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (Tokens.rtl): Rectangle {
+                                width: 20px;
+                                height: parent.height;
+
+                                Path {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 18px;
+                                    height: 18px;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    fill: root.error-text != "" ? Tokens.danger : Tokens.lock-text-muted;
+                                    commands: "M 17 10 H 16 V 8 C 16 5.8 14.2 4 12 4 C 9.8 4 8 5.8 8 8 V 10 H 7 C 5.9 10 5 10.9 5 12 V 19 C 5 20.1 5.9 21 7 21 H 17 C 18.1 21 19 20.1 19 19 V 12 C 19 10.9 18.1 10 17 10 Z M 10 8 C 10 6.9 10.9 6 12 6 C 13.1 6 14 6.9 14 8 V 10 H 10 V 8 Z";
+                                }
+                            }
+                        }
+                    }
+
+                    // Action row: primary Unlock button, plus secondary clay Hello button when active.
+                    HorizontalLayout {
+                        height: Tokens.lock-button-height;
+                        spacing: Tokens.space-sm;
+
+                        if (!Tokens.rtl): UnlockButton {
+                            horizontal-stretch: root.hello-visible ? 0.85 : 1.0;
+                            busy: root.busy;
+                            is-locked-out: root.is-locked-out;
+                            label: root.unlock-label;
+                            checking-label: root.checking-label;
+                            activated => {
+                                root.unlock-submitted(root.secret-input);
+                            }
                         }
 
-                        // Trailing lock icon in RTL.
-                        if (Tokens.rtl): Rectangle {
-                            width: 24px;
-                            height: parent.height;
+                        if (!Tokens.rtl && root.hello-visible): HelloButton {
+                            horizontal-stretch: 1.15;
+                            busy: root.busy;
+                            hello-busy: root.hello-busy;
+                            is-locked-out: root.is-locked-out;
+                            label: root.hello-label;
+                            checking-label: root.hello-checking-label;
+                            activated => {
+                                root.hello-requested();
+                            }
+                        }
 
-                            Path {
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                                width: 18px;
-                                height: 18px;
-                                viewbox-width: 24;
-                                viewbox-height: 24;
-                                fill: Tokens.lock-text-muted;
-                                commands: "M 17 10 H 16 V 8 C 16 5.8 14.2 4 12 4 C 9.8 4 8 5.8 8 8 V 10 H 7 C 5.9 10 5 10.9 5 12 V 19 C 5 20.1 5.9 21 7 21 H 17 C 18.1 21 19 20.1 19 19 V 12 C 19 10.9 18.1 10 17 10 Z M 10 8 C 10 6.9 10.9 6 12 6 C 13.1 6 14 6.9 14 8 V 10 H 10 V 8 Z";
+                        if (Tokens.rtl && root.hello-visible): HelloButton {
+                            horizontal-stretch: 1.15;
+                            busy: root.busy;
+                            hello-busy: root.hello-busy;
+                            is-locked-out: root.is-locked-out;
+                            label: root.hello-label;
+                            checking-label: root.hello-checking-label;
+                            activated => {
+                                root.hello-requested();
+                            }
+                        }
+
+                        if (Tokens.rtl): UnlockButton {
+                            horizontal-stretch: root.hello-visible ? 0.85 : 1.0;
+                            busy: root.busy;
+                            is-locked-out: root.is-locked-out;
+                            label: root.unlock-label;
+                            checking-label: root.checking-label;
+                            activated => {
+                                root.unlock-submitted(root.secret-input);
+                            }
+                        }
+                    }
+
+                    // Fixed two-line status slot (zero height shift when Hello/error messages update).
+                    Text {
+                        height: 34px;
+                        text: root.error-text;
+                        color: root.status-is-error ? Tokens.danger : Tokens.lock-text;
+                        font-size: Tokens.font-caption;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        overflow: elide;
+                    }
+                }
+
+                // Circular clay X button (Cancel and close app).
+                close-btn := FocusScope {
+                    x: Tokens.rtl ? Tokens.space-md : parent.width - self.width - Tokens.space-md;
+                    y: Tokens.space-md;
+                    width: Tokens.lock-close-size;
+                    height: Tokens.lock-close-size;
+                    accessible-role: button;
+                    accessible-label: root.cancel-label;
+                    accessible-description: root.cancel-label;
+
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space) {
+                            root.cancelled();
+                            return accept;
+                        }
+                        reject
+                    }
+
+                    Rectangle {
+                        width: parent.width;
+                        height: parent.height;
+                        border-radius: Tokens.lock-close-size / 2;
+                        background: close-touch.pressed ? Tokens.lock-pressed : Tokens.lock-surface;
+                        border-width: close-btn.has-focus ? Tokens.focus-ring : 1px;
+                        border-color: close-btn.has-focus ? Tokens.accent : (close-touch.has-hover ? Tokens.accent : Tokens.clay-highlight);
+                        drop-shadow-offset-x: close-touch.pressed ? 0px : 4px;
+                        drop-shadow-offset-y: close-touch.pressed ? 0px : 4px;
+                        drop-shadow-blur: close-touch.pressed ? 0px : 10px;
+                        drop-shadow-color: close-touch.pressed ? Tokens.transparent : Tokens.lock-shadow;
+
+                        Path {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 14px;
+                            height: 14px;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            fill: Tokens.lock-text;
+                            commands: "M 19 6.4 L 17.6 5 L 12 10.6 L 6.4 5 L 5 6.4 L 10.6 12 L 5 17.6 L 6.4 19 L 12 13.4 L 17.6 19 L 19 17.6 L 13.4 12 Z";
+                        }
+
+                        close-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.cancelled();
                             }
                         }
                     }
                 }
 
-                // Action row: primary Unlock button, plus secondary Use Windows Hello button when active.
-                HorizontalLayout {
-                    height: Tokens.lock-button-height;
-                    spacing: Tokens.space-sm;
+                // Hover tooltip for X button ("Cancel and close app").
+                if (close-touch.has-hover): Rectangle {
+                    x: Tokens.rtl ? Tokens.space-md : parent.width - self.width - Tokens.space-md;
+                    y: Tokens.space-md + Tokens.lock-close-size + Tokens.space-xs;
+                    width: tooltip-label.preferred-width + Tokens.space-md;
+                    height: 24px;
+                    border-radius: 8px;
+                    background: Tokens.lock-surface;
+                    border-width: 1px;
+                    border-color: Tokens.border;
 
-                    if (!Tokens.rtl): UnlockButton {
-                        horizontal-stretch: root.hello-visible ? 0.85 : 1.0;
-                        busy: root.busy;
-                        is-locked-out: root.is-locked-out;
-                        label: root.unlock-label;
-                        checking-label: root.checking-label;
-                        activated => {
-                            root.unlock-submitted(root.secret-input);
-                        }
+                    tooltip-label := Text {
+                        text: root.cancel-label;
+                        color: Tokens.lock-text;
+                        font-size: Tokens.font-caption;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
-
-                    if (!Tokens.rtl && root.hello-visible): HelloButton {
-                        horizontal-stretch: 1.15;
-                        busy: root.busy;
-                        hello-busy: root.hello-busy;
-                        is-locked-out: root.is-locked-out;
-                        label: root.hello-label;
-                        checking-label: root.hello-checking-label;
-                        activated => {
-                            root.hello-requested();
-                        }
-                    }
-
-                    if (Tokens.rtl && root.hello-visible): HelloButton {
-                        horizontal-stretch: 1.15;
-                        busy: root.busy;
-                        hello-busy: root.hello-busy;
-                        is-locked-out: root.is-locked-out;
-                        label: root.hello-label;
-                        checking-label: root.hello-checking-label;
-                        activated => {
-                            root.hello-requested();
-                        }
-                    }
-
-                    if (Tokens.rtl): UnlockButton {
-                        horizontal-stretch: root.hello-visible ? 0.85 : 1.0;
-                        busy: root.busy;
-                        is-locked-out: root.is-locked-out;
-                        label: root.unlock-label;
-                        checking-label: root.checking-label;
-                        activated => {
-                            root.unlock-submitted(root.secret-input);
-                        }
-                    }
-                }
-
-                // Fixed two-line status slot (zero height change when Hello or error text appears).
-                Text {
-                    height: 36px;
-                    text: root.error-text;
-                    color: root.status-is-error ? Tokens.lock-danger : Tokens.lock-text;
-                    font-size: Tokens.font-caption;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    wrap: word-wrap;
-                    overflow: elide;
-                }
-            }
-
-            // Top-right (top-left in RTL) circular X button (tab stop #4): "Cancel and close app".
-            close-btn := FocusScope {
-                x: Tokens.rtl ? Tokens.space-md : parent.width - self.width - Tokens.space-md;
-                y: Tokens.space-md;
-                width: Tokens.lock-close-size;
-                height: Tokens.lock-close-size;
-                accessible-role: button;
-                accessible-label: root.cancel-label;
-                accessible-description: root.cancel-label;
-
-                key-pressed(event) => {
-                    if (event.text == Key.Return || event.text == Key.Space) {
-                        root.cancelled();
-                        return accept;
-                    }
-                    reject
-                }
-
-                Rectangle {
-                    width: parent.width;
-                    height: parent.height;
-                    border-radius: Tokens.lock-close-size / 2;
-                    background: close-touch.has-hover ? Tokens.lock-border-subtle : Tokens.lock-surface;
-                    border-width: close-btn.has-focus ? Tokens.focus-ring : 1px;
-                    border-color: close-btn.has-focus ? Tokens.lock-accent-from : Tokens.lock-border-subtle;
-
-                    Path {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: 14px;
-                        height: 14px;
-                        viewbox-width: 24;
-                        viewbox-height: 24;
-                        fill: Tokens.lock-text;
-                        commands: "M 19 6.4 L 17.6 5 L 12 10.6 L 6.4 5 L 5 6.4 L 10.6 12 L 5 17.6 L 6.4 19 L 12 13.4 L 17.6 19 L 19 17.6 L 13.4 12 Z";
-                    }
-
-                    close-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.cancelled();
-                        }
-                    }
-                }
-            }
-
-            // Hover tooltip for X button ("Cancel and close app").
-            if (close-touch.has-hover): Rectangle {
-                x: Tokens.rtl ? Tokens.space-md : parent.width - self.width - Tokens.space-md;
-                y: Tokens.space-md + Tokens.lock-close-size + Tokens.space-xs;
-                width: tooltip-label.preferred-width + Tokens.space-md;
-                height: 24px;
-                border-radius: Tokens.radius-control;
-                background: Tokens.lock-surface;
-                border-width: 1px;
-                border-color: Tokens.lock-border-subtle;
-
-                tooltip-label := Text {
-                    text: root.cancel-label;
-                    color: Tokens.lock-text;
-                    font-size: Tokens.font-caption;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
                 }
             }
         }

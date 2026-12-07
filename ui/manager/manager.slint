@@ -77,10 +77,10 @@ component PolicyCheckbox inherits Rectangle {
             width: 16px;
             height: 16px;
             y: (parent.height - self.height) / 2;
-            border-radius: 3px;
-            background: root.checked ? Tokens.accent : Tokens.surface;
+            border-radius: 5px;
+            background: root.checked ? Tokens.accent : Tokens.clay-pressed;
             border-width: 1.5px;
-            border-color: root.checked ? Tokens.accent : Tokens.text-muted;
+            border-color: root.checked ? Tokens.accent : Tokens.border;
 
             if root.checked: Path {
                 x: 2px;
@@ -109,6 +109,136 @@ component PolicyCheckbox inherits Rectangle {
 export struct RelockOption {
     code: int,
     label: string,
+}
+
+component CyberButton inherits FocusScope {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> compact: false;
+    callback activated();
+
+    height: root.compact ? 32px : 36px;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    key-pressed(event) => {
+        if ((event.text == Key.Return || event.text == " ") && root.enabled) {
+            root.activated();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        y: (btn-touch.pressed && root.enabled) ? 1px : 0px;
+        border-top-left-radius: Tokens.radius-control;
+        border-top-right-radius: Tokens.radius-control;
+        border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+        border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
+        background: !root.enabled
+            ? Tokens.clay-pressed
+            : (btn-touch.pressed
+                ? Tokens.clay-pressed
+                : (root.primary ? Tokens.accent : Tokens.surface));
+        border-width: root.has-focus ? Tokens.focus-ring : 1px;
+        border-color: root.has-focus
+            ? (root.primary ? Tokens.text : Tokens.accent)
+            : (btn-touch.has-hover && root.enabled ? Tokens.accent : Tokens.clay-highlight);
+        drop-shadow-offset-x: (btn-touch.pressed || !root.enabled) ? 0px : 5px;
+        drop-shadow-offset-y: (btn-touch.pressed || !root.enabled) ? 0px : 5px;
+        drop-shadow-blur: (btn-touch.pressed || !root.enabled) ? 0px : (root.primary ? 16px : 12px);
+        drop-shadow-color: (btn-touch.pressed || !root.enabled)
+            ? Tokens.transparent
+            : (root.primary ? Tokens.accent-glow : Tokens.clay-shadow);
+        opacity: root.enabled ? 1.0 : 0.55;
+
+        animate y {
+            duration: Tokens.anim-duration;
+            easing: ease-out;
+        }
+
+        Text {
+            x: Tokens.space-sm;
+            width: parent.width - Tokens.space-sm * 2;
+            height: 100%;
+            text: root.label;
+            color: !root.enabled
+                ? Tokens.text-muted
+                : (root.primary ? Tokens.on-accent : (root.danger ? Tokens.danger : Tokens.text));
+            font-size: root.compact ? Tokens.font-caption : Tokens.font-body;
+            font-weight: 700;
+            letter-spacing: Tokens.rtl ? 0px : 0.6px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        btn-touch := TouchArea {
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => {
+                if (root.enabled) {
+                    root.activated();
+                }
+            }
+        }
+    }
+}
+
+component ClayToggle inherits FocusScope {
+    in property <bool> checked: false;
+    in property <string> label;
+    callback toggled();
+
+    width: 42px;
+    height: 22px;
+    accessible-role: switch;
+    accessible-checked: root.checked;
+    accessible-label: root.label;
+
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == " ") {
+            root.toggled();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        width: 42px;
+        height: 22px;
+        border-radius: 11px;
+        background: Tokens.clay-pressed;
+        border-width: root.has-focus ? Tokens.focus-ring : 1px;
+        border-color: root.has-focus ? Tokens.accent : (root.checked ? Tokens.accent : Tokens.border);
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: 3px;
+            x: Tokens.rtl ? (root.checked ? 3px : 23px) : (root.checked ? 23px : 3px);
+            border-radius: 8px;
+            background: root.checked ? Tokens.accent : Tokens.text-muted;
+            drop-shadow-offset-x: 0px;
+            drop-shadow-offset-y: 0px;
+            drop-shadow-blur: root.checked ? 10px : 0px;
+            drop-shadow-color: root.checked ? Tokens.accent-glow : Tokens.transparent;
+
+            animate x {
+                duration: Tokens.anim-duration;
+                easing: ease-out;
+            }
+        }
+
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.toggled();
+            }
+        }
+    }
 }
 
 component VaultPane inherits Rectangle {
@@ -160,13 +290,13 @@ component VaultPane inherits Rectangle {
         width: 100%;
         height: 100%;
         padding: Tokens.space-lg;
-        spacing: Tokens.space-md;
+        spacing: Tokens.space-gap;
 
     Text {
         text: root.heading;
         color: Tokens.text;
         font-size: Tokens.font-title;
-        font-weight: 600;
+        font-weight: 700;
         horizontal-alignment: Tokens.rtl ? right : left;
     }
 
@@ -184,14 +314,17 @@ component VaultPane inherits Rectangle {
         Rectangle {
             height: 36px;
             horizontal-stretch: 1;
-            background: Tokens.surface;
-            border-radius: Tokens.radius-control;
+            background: Tokens.clay-pressed;
+            border-top-left-radius: Tokens.radius-control;
+            border-top-right-radius: Tokens.radius-control;
+            border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+            border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
             border-width: pin-field.has-focus ? Tokens.focus-ring : 1px;
             border-color: pin-field.has-focus ? Tokens.accent : Tokens.border;
 
             pin-field := TextInput {
-                x: Tokens.space-sm;
-                width: parent.width - Tokens.space-sm * 2;
+                x: Tokens.space-md;
+                width: parent.width - Tokens.space-md * 2;
                 height: 100%;
                 text <=> root.pin-input;
                 input-type: password;
@@ -204,8 +337,8 @@ component VaultPane inherits Rectangle {
             }
 
             if root.pin-input == "": Text {
-                x: Tokens.space-sm;
-                width: parent.width - Tokens.space-sm * 2;
+                x: Tokens.space-md;
+                width: parent.width - Tokens.space-md * 2;
                 height: 100%;
                 text: root.pin-prompt;
                 color: Tokens.text-muted;
@@ -216,77 +349,24 @@ component VaultPane inherits Rectangle {
             }
         }
 
-        Rectangle {
-            width: 112px;
+        CyberButton {
+            width: 120px;
+            primary: true;
+            compact: true;
             height: 36px;
-            background: dir-touch.pressed ? Tokens.text : Tokens.accent;
-            border-radius: Tokens.radius-control;
-            border-width: dir-focus.has-focus ? Tokens.focus-ring : 0px;
-            border-color: Tokens.text;
-            accessible-role: button;
-            accessible-label: root.primary-dir-label;
-
-            dir-focus := FocusScope {
-                key-pressed(event) => {
-                    if (event.text == Key.Return || event.text == " ") {
-                        root.add-dir-clicked();
-                        accept
-                    }
-                    reject
-                }
-            }
-
-            dir-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.add-dir-clicked();
-                }
-            }
-
-            Text {
-                text: root.primary-dir-label;
-                color: Tokens.on-accent;
-                font-size: Tokens.font-caption;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            label: root.primary-dir-label;
+            activated => {
+                root.add-dir-clicked();
             }
         }
 
-        Rectangle {
-            width: 100px;
+        CyberButton {
+            width: 108px;
+            compact: true;
             height: 36px;
-            background: file-touch.pressed ? Tokens.border : Tokens.surface;
-            border-radius: Tokens.radius-control;
-            border-width: file-focus.has-focus ? Tokens.focus-ring : 1px;
-            border-color: file-focus.has-focus ? Tokens.accent : Tokens.border;
-            accessible-role: button;
-            accessible-label: root.secondary-file-label;
-
-            file-focus := FocusScope {
-                key-pressed(event) => {
-                    if (event.text == Key.Return || event.text == " ") {
-                        root.add-file-clicked();
-                        accept
-                    }
-                    reject
-                }
-            }
-
-            file-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.add-file-clicked();
-                }
-            }
-
-            Text {
-                text: root.secondary-file-label;
-                color: Tokens.text;
-                font-size: Tokens.font-caption;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            label: root.secondary-file-label;
+            activated => {
+                root.add-file-clicked();
             }
         }
     }
@@ -294,78 +374,23 @@ component VaultPane inherits Rectangle {
     HorizontalLayout {
         spacing: Tokens.space-sm;
 
-        Rectangle {
-            width: 170px;
+        CyberButton {
+            width: 176px;
+            compact: true;
             height: 34px;
-            background: repair-touch.pressed ? Tokens.border : Tokens.surface;
-            border-radius: Tokens.radius-control;
-            border-width: repair-focus.has-focus ? Tokens.focus-ring : 1px;
-            border-color: repair-focus.has-focus ? Tokens.accent : Tokens.border;
-            accessible-role: button;
-            accessible-label: root.repair-label;
-
-            repair-focus := FocusScope {
-                key-pressed(event) => {
-                    if (event.text == Key.Return || event.text == " ") {
-                        root.repair-clicked(root.pin-input);
-                        accept
-                    }
-                    reject
-                }
-            }
-
-            repair-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.repair-clicked(root.pin-input);
-                }
-            }
-
-            Text {
-                text: root.repair-label;
-                color: Tokens.text;
-                font-size: Tokens.font-caption;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                overflow: elide;
+            label: root.repair-label;
+            activated => {
+                root.repair-clicked(root.pin-input);
             }
         }
 
-        Rectangle {
-            width: 112px;
+        CyberButton {
+            width: 118px;
+            compact: true;
             height: 34px;
-            background: bulk-touch.pressed ? Tokens.border : Tokens.surface;
-            border-radius: Tokens.radius-control;
-            border-width: bulk-focus.has-focus ? Tokens.focus-ring : 1px;
-            border-color: bulk-focus.has-focus ? Tokens.accent : Tokens.border;
-            accessible-role: button;
-            accessible-label: root.bulk-unlock-label;
-
-            bulk-focus := FocusScope {
-                key-pressed(event) => {
-                    if (event.text == Key.Return || event.text == " ") {
-                        root.bulk-unlock-clicked(root.pin-input);
-                        accept
-                    }
-                    reject
-                }
-            }
-
-            bulk-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.bulk-unlock-clicked(root.pin-input);
-                }
-            }
-
-            Text {
-                text: root.bulk-unlock-label;
-                color: Tokens.text;
-                font-size: Tokens.font-caption;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            label: root.bulk-unlock-label;
+            activated => {
+                root.bulk-unlock-clicked(root.pin-input);
             }
         }
 
@@ -383,15 +408,19 @@ component VaultPane inherits Rectangle {
     }
 
     if root.rows.length == 0: Rectangle {
-        height: 64px;
+        height: 68px;
         background: Tokens.surface;
-        border-color: Tokens.border;
+        border-color: Tokens.clay-highlight;
         border-width: 1px;
-        border-radius: Tokens.radius-control;
+        border-radius: Tokens.radius-card;
+        drop-shadow-offset-x: 6px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: Tokens.clay-shadow;
 
         Text {
-            x: Tokens.space-md;
-            width: parent.width - Tokens.space-md * 2;
+            x: Tokens.space-lg;
+            width: parent.width - Tokens.space-lg * 2;
             height: 100%;
             text: root.empty-label;
             color: Tokens.text-muted;
@@ -406,21 +435,26 @@ component VaultPane inherits Rectangle {
         min-height: 120px;
 
         for f in root.rows: Rectangle {
-            height: f.error-text != "" ? 116px : 96px;
+            height: f.error-text != "" ? 128px : 108px;
             background: transparent;
 
             Rectangle {
-                width: parent.width;
-                height: f.error-text != "" ? 112px : 92px;
-                y: 2px;
+                x: 4px;
+                y: 4px;
+                width: parent.width - 12px;
+                height: f.error-text != "" ? 118px : 98px;
                 background: Tokens.surface;
-                border-color: Tokens.border;
+                border-color: Tokens.clay-highlight;
                 border-width: 1px;
-                border-radius: Tokens.radius-control;
+                border-radius: Tokens.radius-card;
+                drop-shadow-offset-x: 5px;
+                drop-shadow-offset-y: 5px;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: Tokens.clay-shadow;
 
                 VerticalLayout {
-                    padding-left: Tokens.space-md;
-                    padding-right: Tokens.space-md;
+                    padding-left: Tokens.space-lg;
+                    padding-right: Tokens.space-lg;
                     padding-top: Tokens.space-sm;
                     padding-bottom: Tokens.space-sm;
                     spacing: 6px;
@@ -430,17 +464,18 @@ component VaultPane inherits Rectangle {
                         spacing: Tokens.space-sm;
 
                         Rectangle {
-                            width: 56px;
-                            height: 24px;
+                            width: 60px;
+                            height: 26px;
                             y: (parent.height - self.height) / 2;
-                            background: Tokens.bg;
-                            border-radius: Tokens.radius-control;
+                            background: Tokens.clay-pressed;
+                            border-radius: 10px;
                             border-width: 1px;
                             border-color: Tokens.border;
 
                             Text {
                                 text: f.is-dir ? root.folder-badge-label : root.file-badge-label;
                                 color: Tokens.text-muted;
+                                font-family: Tokens.font-mono;
                                 font-size: Tokens.font-caption;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -456,7 +491,7 @@ component VaultPane inherits Rectangle {
                                 text: f.name;
                                 color: Tokens.text;
                                 font-size: Tokens.font-body;
-                                font-weight: 600;
+                                font-weight: 700;
                                 horizontal-alignment: Tokens.rtl ? right : left;
                                 overflow: elide;
                             }
@@ -464,85 +499,30 @@ component VaultPane inherits Rectangle {
                             Text {
                                 text: f.path;
                                 color: Tokens.text-muted;
+                                font-family: Tokens.font-mono;
                                 font-size: Tokens.font-caption;
                                 horizontal-alignment: Tokens.rtl ? right : left;
                                 overflow: elide;
                             }
                         }
 
-                        Rectangle {
-                            width: 84px;
-                            height: 32px;
-                            y: (parent.height - self.height) / 2;
-                            background: f.locked ? Tokens.accent : Tokens.bg;
-                            border-radius: Tokens.radius-control;
-                            border-width: row-toggle-focus.has-focus ? Tokens.focus-ring : 1px;
-                            border-color: row-toggle-focus.has-focus ? Tokens.text : (f.locked ? Tokens.accent : Tokens.border);
-                            accessible-role: button;
-                            accessible-label: f.locked ? root.action-active-label : root.action-inactive-label;
-
-                            row-toggle-focus := FocusScope {
-                                key-pressed(event) => {
-                                    if (event.text == Key.Return || event.text == " ") {
-                                        root.toggle-row(f.path, f.locked, root.pin-input);
-                                        accept
-                                    }
-                                    reject
-                                }
-                            }
-
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.toggle-row(f.path, f.locked, root.pin-input);
-                                }
-                            }
-
-                            Text {
-                                text: f.locked ? root.action-active-label : root.action-inactive-label;
-                                color: f.locked ? Tokens.on-accent : Tokens.text;
-                                font-size: Tokens.font-caption;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                        CyberButton {
+                            width: 88px;
+                            compact: true;
+                            primary: f.locked;
+                            label: f.locked ? root.action-active-label : root.action-inactive-label;
+                            activated => {
+                                root.toggle-row(f.path, f.locked, root.pin-input);
                             }
                         }
 
-                        Rectangle {
-                            width: 76px;
-                            height: 32px;
-                            y: (parent.height - self.height) / 2;
-                            background: Tokens.bg;
-                            border-radius: Tokens.radius-control;
-                            border-width: row-remove-focus.has-focus ? Tokens.focus-ring : 1px;
-                            border-color: row-remove-focus.has-focus ? Tokens.accent : Tokens.border;
-                            accessible-role: button;
-                            accessible-label: root.remove-label;
-
-                            row-remove-focus := FocusScope {
-                                key-pressed(event) => {
-                                    if (event.text == Key.Return || event.text == " ") {
-                                        root.remove-row(f.path, root.pin-input);
-                                        accept
-                                    }
-                                    reject
-                                }
-                            }
-
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.remove-row(f.path, root.pin-input);
-                                }
-                            }
-
-                            Text {
-                                text: root.remove-label;
-                                color: Tokens.danger;
-                                font-size: Tokens.font-caption;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                        CyberButton {
+                            width: 80px;
+                            compact: true;
+                            danger: true;
+                            label: root.remove-label;
+                            activated => {
+                                root.remove-row(f.path, root.pin-input);
                             }
                         }
                     }
@@ -551,10 +531,13 @@ component VaultPane inherits Rectangle {
                         spacing: Tokens.space-sm;
 
                         Rectangle {
-                            width: 148px;
+                            width: 154px;
                             height: 32px;
-                            background: Tokens.bg;
-                            border-radius: Tokens.radius-control;
+                            background: Tokens.clay-pressed;
+                            border-top-left-radius: 16px;
+                            border-top-right-radius: 16px;
+                            border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : 16px;
+                            border-bottom-left-radius: Tokens.rtl ? 16px : Tokens.radius-cut;
                             border-width: relock-focus.has-focus ? Tokens.focus-ring : 1px;
                             border-color: relock-focus.has-focus ? Tokens.accent : Tokens.border;
                             accessible-role: button;
@@ -650,14 +633,18 @@ component VaultPane inherits Rectangle {
         }
 
         Rectangle {
-            width: 248px;
+            width: 268px;
             height: picker-col.preferred-height + Tokens.space-md * 2;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Tokens.surface;
-            border-color: Tokens.border;
+            border-color: Tokens.clay-highlight;
             border-width: 1px;
-            border-radius: Tokens.radius-dialog;
+            border-radius: Tokens.radius-card;
+            drop-shadow-offset-x: 8px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-blur: 18px;
+            drop-shadow-color: Tokens.clay-shadow;
 
             TouchArea { }
 
@@ -770,6 +757,354 @@ component VaultPane inherits Rectangle {
                         vertical-alignment: center;
                         horizontal-alignment: Tokens.rtl ? right : left;
                     }
+                }
+            }
+        }
+    }
+}
+
+component ManagerSidebar inherits Rectangle {
+    in property <string> window-title;
+    in property <int> active-tab: 0;
+    in property <string> tab-apps-label;
+    in property <string> tab-folders-label;
+    in property <string> tab-hidden-label;
+    in property <string> tab-security-label;
+    in property <string> tab-activity-label;
+    in property <string> tab-limits-label;
+    in property <string> theme-label;
+    callback select-tab(int);
+    callback toggle-theme();
+
+    background: Tokens.surface;
+    border-top-left-radius: Tokens.radius-sidebar;
+    border-top-right-radius: Tokens.radius-sidebar;
+    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-sidebar-cut : Tokens.radius-sidebar;
+    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-sidebar : Tokens.radius-sidebar-cut;
+    border-width: 1px;
+    border-color: Tokens.clay-highlight;
+    drop-shadow-offset-x: 8px;
+    drop-shadow-offset-y: 8px;
+    drop-shadow-blur: 20px;
+    drop-shadow-color: Tokens.clay-shadow;
+
+    // Leading cyber accent strip
+    Rectangle {
+        x: Tokens.rtl ? (parent.width - 6px) : 2px;
+        y: 28px;
+        width: 4px;
+        height: 44px;
+        border-radius: 2px;
+        background: Tokens.accent;
+        drop-shadow-offset-x: 0px;
+        drop-shadow-offset-y: 0px;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: Tokens.accent-glow;
+    }
+
+    VerticalLayout {
+        padding: Tokens.space-md;
+        spacing: Tokens.space-sm;
+
+        // Brand emblem + localized window title
+        HorizontalLayout {
+            spacing: Tokens.space-sm;
+            padding-top: Tokens.space-xs;
+            padding-bottom: Tokens.space-xs;
+
+            if !Tokens.rtl: Rectangle {
+                width: 36px;
+                height: 36px;
+                y: (parent.height - self.height) / 2;
+                background: Tokens.accent;
+                border-top-left-radius: 12px;
+                border-top-right-radius: 12px;
+                border-bottom-right-radius: 12px;
+                border-bottom-left-radius: 4px;
+                drop-shadow-offset-x: 0px;
+                drop-shadow-offset-y: 0px;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: Tokens.accent-glow;
+
+                Path {
+                    x: 9px;
+                    y: 9px;
+                    width: 18px;
+                    height: 18px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    fill: Tokens.on-accent;
+                    commands: "M 12 2 L 4 5.5 L 4 11.5 C 4 16.8 7.4 21.3 12 22.8 C 16.6 21.3 20 16.8 20 11.5 L 20 5.5 Z M 12 8.2 C 13.4 8.2 14.5 9.3 14.5 10.7 L 14.5 11.8 L 15.2 11.8 C 15.7 11.8 16 12.1 16 12.6 L 16 16.8 C 16 17.3 15.7 17.6 15.2 17.6 L 8.8 17.6 C 8.3 17.6 8 17.3 8 16.8 L 8 12.6 C 8 12.1 8.3 11.8 8.8 11.8 L 9.5 11.8 L 9.5 10.7 C 9.5 9.3 10.6 8.2 12 8.2 Z";
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.window-title;
+                color: Tokens.text;
+                font-size: 15px;
+                font-weight: 700;
+                letter-spacing: Tokens.rtl ? 0px : 0.4px;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+
+            if Tokens.rtl: Rectangle {
+                width: 36px;
+                height: 36px;
+                y: (parent.height - self.height) / 2;
+                background: Tokens.accent;
+                border-top-left-radius: 12px;
+                border-top-right-radius: 12px;
+                border-bottom-right-radius: 4px;
+                border-bottom-left-radius: 12px;
+                drop-shadow-offset-x: 0px;
+                drop-shadow-offset-y: 0px;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: Tokens.accent-glow;
+
+                Path {
+                    x: 9px;
+                    y: 9px;
+                    width: 18px;
+                    height: 18px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    fill: Tokens.on-accent;
+                    commands: "M 12 2 L 4 5.5 L 4 11.5 C 4 16.8 7.4 21.3 12 22.8 C 16.6 21.3 20 16.8 20 11.5 L 20 5.5 Z M 12 8.2 C 13.4 8.2 14.5 9.3 14.5 10.7 L 14.5 11.8 L 15.2 11.8 C 15.7 11.8 16 12.1 16 12.6 L 16 16.8 C 16 17.3 15.7 17.6 15.2 17.6 L 8.8 17.6 C 8.3 17.6 8 17.3 8 16.8 L 8 12.6 C 8 12.1 8.3 11.8 8.8 11.8 L 9.5 11.8 L 9.5 10.7 C 9.5 9.3 10.6 8.2 12 8.2 Z";
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Tokens.border;
+        }
+
+        Rectangle {
+            height: 4px;
+            background: Tokens.transparent;
+        }
+
+        for nav in [
+            { idx: 0, code: "01", label: root.tab-apps-label },
+            { idx: 4, code: "02", label: root.tab-folders-label },
+            { idx: 5, code: "03", label: root.tab-hidden-label },
+            { idx: 1, code: "04", label: root.tab-security-label },
+            { idx: 2, code: "05", label: root.tab-activity-label },
+            { idx: 3, code: "06", label: root.tab-limits-label },
+        ]: Rectangle {
+            height: 40px;
+            border-top-left-radius: Tokens.radius-nav;
+            border-top-right-radius: Tokens.radius-nav;
+            border-bottom-right-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-nav;
+            border-bottom-left-radius: Tokens.rtl ? Tokens.radius-nav : Tokens.radius-nav-cut;
+            background: root.active-tab == nav.idx
+                ? Tokens.clay-pressed
+                : (nav-touch.has-hover ? Tokens.bg : Tokens.transparent);
+            border-width: nav-focus.has-focus ? Tokens.focus-ring : (root.active-tab == nav.idx ? 1px : 0px);
+            border-color: (nav-focus.has-focus || root.active-tab == nav.idx) ? Tokens.accent : Tokens.transparent;
+            accessible-role: tab;
+            accessible-label: nav.label;
+
+            animate background {
+                duration: Tokens.anim-duration;
+                easing: ease-out;
+            }
+
+            nav-focus := FocusScope {
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == " ") {
+                        root.select-tab(nav.idx);
+                        accept
+                    }
+                    reject
+                }
+            }
+
+            nav-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.select-tab(nav.idx);
+                }
+            }
+
+            if root.active-tab == nav.idx: Rectangle {
+                x: Tokens.rtl ? (parent.width - 7px) : 4px;
+                y: 10px;
+                width: 3px;
+                height: 20px;
+                border-radius: 2px;
+                background: Tokens.accent;
+                drop-shadow-offset-x: 0px;
+                drop-shadow-offset-y: 0px;
+                drop-shadow-blur: 8px;
+                drop-shadow-color: Tokens.accent-glow;
+            }
+
+            HorizontalLayout {
+                padding-left: Tokens.space-md;
+                padding-right: Tokens.space-md;
+                spacing: Tokens.space-sm;
+
+                if !Tokens.rtl: Text {
+                    width: 22px;
+                    text: nav.code;
+                    color: root.active-tab == nav.idx ? Tokens.accent : Tokens.text-muted;
+                    font-family: Tokens.font-mono;
+                    font-size: Tokens.font-caption;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: nav.label;
+                    color: Tokens.text;
+                    font-size: Tokens.font-body;
+                    font-weight: root.active-tab == nav.idx ? 700 : 500;
+                    vertical-alignment: center;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                    overflow: elide;
+                }
+
+                if Tokens.rtl: Text {
+                    width: 22px;
+                    text: nav.code;
+                    color: root.active-tab == nav.idx ? Tokens.accent : Tokens.text-muted;
+                    font-family: Tokens.font-mono;
+                    font-size: Tokens.font-caption;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            background: Tokens.transparent;
+        }
+
+        CyberButton {
+            compact: true;
+            label: root.theme-label;
+            activated => {
+                root.toggle-theme();
+            }
+        }
+    }
+}
+
+component ManagerTopBar inherits Rectangle {
+    in property <int> active-tab: 0;
+    in property <string> tab-apps-label;
+    in property <string> tab-folders-label;
+    in property <string> tab-hidden-label;
+    in property <string> tab-security-label;
+    in property <string> tab-activity-label;
+    in property <string> tab-limits-label;
+    in property <string> theme-label;
+    callback select-tab(int);
+    callback toggle-theme();
+
+    height: 68px;
+    background: Tokens.transparent;
+
+    Rectangle {
+        x: Tokens.space-md;
+        y: Tokens.space-sm;
+        width: parent.width - Tokens.space-md * 2;
+        height: 52px;
+        background: Tokens.surface;
+        border-top-left-radius: Tokens.radius-nav;
+        border-top-right-radius: Tokens.radius-nav;
+        border-bottom-right-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-nav;
+        border-bottom-left-radius: Tokens.rtl ? Tokens.radius-nav : Tokens.radius-nav-cut;
+        border-width: 1px;
+        border-color: Tokens.clay-highlight;
+        drop-shadow-offset-x: 4px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: Tokens.clay-shadow;
+
+        HorizontalLayout {
+            padding-left: Tokens.space-sm;
+            padding-right: Tokens.space-sm;
+            spacing: Tokens.space-sm;
+
+            Flickable {
+                horizontal-stretch: 1;
+                viewport-width: top-nav-row.preferred-width;
+
+                top-nav-row := HorizontalLayout {
+                    height: parent.height;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: Tokens.space-xs;
+
+                    for nav in [
+                        { idx: 0, label: root.tab-apps-label },
+                        { idx: 4, label: root.tab-folders-label },
+                        { idx: 5, label: root.tab-hidden-label },
+                        { idx: 1, label: root.tab-security-label },
+                        { idx: 2, label: root.tab-activity-label },
+                        { idx: 3, label: root.tab-limits-label },
+                    ]: Rectangle {
+                        width: max(84px, top-nav-lbl.preferred-width + 20px);
+                        height: 36px;
+                        border-top-left-radius: 16px;
+                        border-top-right-radius: 16px;
+                        border-bottom-right-radius: Tokens.rtl ? 5px : 16px;
+                        border-bottom-left-radius: Tokens.rtl ? 16px : 5px;
+                        background: root.active-tab == nav.idx ? Tokens.accent : Tokens.transparent;
+                        border-width: top-focus.has-focus ? Tokens.focus-ring : 1px;
+                        border-color: top-focus.has-focus
+                            ? Tokens.text
+                            : (root.active-tab == nav.idx ? Tokens.accent : Tokens.border);
+                        accessible-role: tab;
+                        accessible-label: nav.label;
+
+                        top-focus := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " ") {
+                                    root.select-tab(nav.idx);
+                                    accept
+                                }
+                                reject
+                            }
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.select-tab(nav.idx);
+                            }
+                        }
+
+                        top-nav-lbl := Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: 100%;
+                            text: nav.label;
+                            color: root.active-tab == nav.idx ? Tokens.on-accent : Tokens.text;
+                            font-size: Tokens.font-caption;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            CyberButton {
+                width: 112px;
+                y: (parent.height - self.height) / 2;
+                compact: true;
+                label: root.theme-label;
+                activated => {
+                    root.toggle-theme();
                 }
             }
         }
@@ -919,8 +1254,8 @@ export component ManagerWindow inherits Window {
 
     in-out property <bool> repaint-flip: false;
     private property <color> repaint-bg: Tokens.dark-mode
-        ? (root.repaint-flip ? #121413 : #131514)
-        : (root.repaint-flip ? #F6F5F2 : #F5F4F1);
+        ? (root.repaint-flip ? #0E0F0C : #0F100D)
+        : (root.repaint-flip ? #ECE8DF : #EBE7DE);
 
     callback gate-submitted(string);
     callback setup-submitted(string, string);
@@ -964,8 +1299,8 @@ export component ManagerWindow inherits Window {
     title: root.window-title;
     min-width: 680px;
     min-height: 460px;
-    preferred-width: 760px;
-    preferred-height: 520px;
+    preferred-width: 980px;
+    preferred-height: 660px;
     background: root.repaint-bg;
     default-font-family: Tokens.font-family;
 
@@ -983,13 +1318,29 @@ export component ManagerWindow inherits Window {
 
         Rectangle {
             width: 420px;
-            height: 310px;
+            height: 324px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Tokens.surface;
-            border-color: Tokens.border;
+            border-color: Tokens.clay-highlight;
             border-width: 1px;
-            border-radius: Tokens.radius-dialog;
+            border-top-left-radius: Tokens.lock-radius-dialog;
+            border-top-right-radius: Tokens.lock-radius-dialog;
+            border-bottom-right-radius: Tokens.rtl ? Tokens.lock-radius-cut : Tokens.lock-radius-dialog;
+            border-bottom-left-radius: Tokens.rtl ? Tokens.lock-radius-dialog : Tokens.lock-radius-cut;
+            drop-shadow-offset-x: 8px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-blur: 18px;
+            drop-shadow-color: Tokens.clay-shadow;
+            clip: true;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 4px;
+                background: Tokens.accent;
+            }
 
             VerticalLayout {
                 padding: Tokens.space-lg;
@@ -999,7 +1350,7 @@ export component ManagerWindow inherits Window {
                     text: root.setup-title;
                     color: Tokens.text;
                     font-size: Tokens.font-title;
-                    font-weight: 600;
+                    font-weight: 700;
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
 
@@ -1013,14 +1364,17 @@ export component ManagerWindow inherits Window {
 
                 Rectangle {
                     height: 38px;
-                    background: Tokens.surface;
-                    border-radius: Tokens.radius-control;
+                    background: Tokens.clay-pressed;
+                    border-top-left-radius: Tokens.radius-control;
+                    border-top-right-radius: Tokens.radius-control;
+                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
                     border-width: setup-pin-field.has-focus || root.gate-error != "" ? Tokens.focus-ring : 1px;
                     border-color: root.gate-error != "" ? Tokens.danger : (setup-pin-field.has-focus ? Tokens.accent : Tokens.border);
 
                     setup-pin-field := TextInput {
-                        x: Tokens.space-sm;
-                        width: parent.width - Tokens.space-sm * 2;
+                        x: Tokens.space-md;
+                        width: parent.width - Tokens.space-md * 2;
                         height: 100%;
                         text <=> root.setup-pin-input;
                         input-type: password;
@@ -1031,8 +1385,8 @@ export component ManagerWindow inherits Window {
                     }
 
                     if root.setup-pin-input == "": Text {
-                        x: Tokens.space-sm;
-                        width: parent.width - Tokens.space-sm * 2;
+                        x: Tokens.space-md;
+                        width: parent.width - Tokens.space-md * 2;
                         height: 100%;
                         text: root.pin-placeholder;
                         color: Tokens.text-muted;
@@ -1044,14 +1398,17 @@ export component ManagerWindow inherits Window {
 
                 Rectangle {
                     height: 38px;
-                    background: Tokens.surface;
-                    border-radius: Tokens.radius-control;
+                    background: Tokens.clay-pressed;
+                    border-top-left-radius: Tokens.radius-control;
+                    border-top-right-radius: Tokens.radius-control;
+                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
                     border-width: setup-confirm-field.has-focus ? Tokens.focus-ring : 1px;
                     border-color: setup-confirm-field.has-focus ? Tokens.accent : Tokens.border;
 
                     setup-confirm-field := TextInput {
-                        x: Tokens.space-sm;
-                        width: parent.width - Tokens.space-sm * 2;
+                        x: Tokens.space-md;
+                        width: parent.width - Tokens.space-md * 2;
                         height: 100%;
                         text <=> root.setup-confirm-input;
                         input-type: password;
@@ -1065,8 +1422,8 @@ export component ManagerWindow inherits Window {
                     }
 
                     if root.setup-confirm-input == "": Text {
-                        x: Tokens.space-sm;
-                        width: parent.width - Tokens.space-sm * 2;
+                        x: Tokens.space-md;
+                        width: parent.width - Tokens.space-md * 2;
                         height: 100%;
                         text: root.confirm-pin-label;
                         color: Tokens.text-muted;
@@ -1084,36 +1441,12 @@ export component ManagerWindow inherits Window {
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
 
-                Rectangle {
+                CyberButton {
                     height: 38px;
-                    border-radius: Tokens.radius-control;
-                    background: setup-btn-touch.pressed ? Tokens.text : Tokens.accent;
-                    border-width: setup-btn-focus.has-focus ? Tokens.focus-ring : 0px;
-                    border-color: Tokens.text;
-
-                    setup-btn-focus := FocusScope {
-                        key-pressed(event) => {
-                            if (event.text == Key.Return || event.text == " ") {
-                                root.setup-submitted(root.setup-pin-input, root.setup-confirm-input);
-                                accept
-                            }
-                            reject
-                        }
-                    }
-
-                    setup-btn-touch := TouchArea {
-                        clicked => {
-                            root.setup-submitted(root.setup-pin-input, root.setup-confirm-input);
-                        }
-                    }
-
-                    Text {
-                        text: root.setup-save-label;
-                        color: Tokens.on-accent;
-                        font-size: Tokens.font-body;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    primary: true;
+                    label: root.setup-save-label;
+                    activated => {
+                        root.setup-submitted(root.setup-pin-input, root.setup-confirm-input);
                     }
                 }
             }
@@ -1126,14 +1459,30 @@ export component ManagerWindow inherits Window {
         background: root.repaint-bg;
 
         Rectangle {
-            width: 400px;
-            height: 230px;
+            width: 380px;
+            height: 256px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Tokens.surface;
-            border-color: Tokens.border;
+            border-color: Tokens.clay-highlight;
             border-width: 1px;
-            border-radius: Tokens.radius-dialog;
+            border-top-left-radius: Tokens.lock-radius-dialog;
+            border-top-right-radius: Tokens.lock-radius-dialog;
+            border-bottom-right-radius: Tokens.rtl ? Tokens.lock-radius-cut : Tokens.lock-radius-dialog;
+            border-bottom-left-radius: Tokens.rtl ? Tokens.lock-radius-dialog : Tokens.lock-radius-cut;
+            drop-shadow-offset-x: 8px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-blur: 18px;
+            drop-shadow-color: Tokens.clay-shadow;
+            clip: true;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 4px;
+                background: Tokens.accent;
+            }
 
             VerticalLayout {
                 padding: Tokens.space-lg;
@@ -1143,7 +1492,7 @@ export component ManagerWindow inherits Window {
                     text: root.window-title;
                     color: Tokens.text;
                     font-size: Tokens.font-title;
-                    font-weight: 600;
+                    font-weight: 700;
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
 
@@ -1156,15 +1505,18 @@ export component ManagerWindow inherits Window {
                 }
 
                 Rectangle {
-                    height: 38px;
-                    background: Tokens.surface;
-                    border-radius: Tokens.radius-control;
+                    height: 40px;
+                    background: Tokens.clay-pressed;
+                    border-top-left-radius: Tokens.radius-control;
+                    border-top-right-radius: Tokens.radius-control;
+                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
                     border-width: gate-field.has-focus || root.gate-error != "" ? Tokens.focus-ring : 1px;
                     border-color: root.gate-error != "" ? Tokens.danger : (gate-field.has-focus ? Tokens.accent : Tokens.border);
 
                     gate-field := TextInput {
-                        x: Tokens.space-sm;
-                        width: parent.width - Tokens.space-sm * 2;
+                        x: Tokens.space-md;
+                        width: parent.width - Tokens.space-md * 2;
                         height: 100%;
                         text <=> root.gate-pin;
                         input-type: password;
@@ -1178,8 +1530,8 @@ export component ManagerWindow inherits Window {
                     }
 
                     if root.gate-pin == "": Text {
-                        x: Tokens.space-sm;
-                        width: parent.width - Tokens.space-sm * 2;
+                        x: Tokens.space-md;
+                        width: parent.width - Tokens.space-md * 2;
                         height: 100%;
                         text: root.pin-placeholder;
                         color: Tokens.text-muted;
@@ -1197,36 +1549,12 @@ export component ManagerWindow inherits Window {
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
 
-                Rectangle {
-                    height: 38px;
-                    border-radius: Tokens.radius-control;
-                    background: gate-btn-touch.pressed ? Tokens.text : Tokens.accent;
-                    border-width: gate-btn-focus.has-focus ? Tokens.focus-ring : 0px;
-                    border-color: Tokens.text;
-
-                    gate-btn-focus := FocusScope {
-                        key-pressed(event) => {
-                            if (event.text == Key.Return || event.text == " ") {
-                                root.gate-submitted(root.gate-pin);
-                                accept
-                            }
-                            reject
-                        }
-                    }
-
-                    gate-btn-touch := TouchArea {
-                        clicked => {
-                            root.gate-submitted(root.gate-pin);
-                        }
-                    }
-
-                    Text {
-                        text: root.gate-busy ? root.checking-label : root.unlock-label;
-                        color: Tokens.on-accent;
-                        font-size: Tokens.font-body;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                CyberButton {
+                    height: 40px;
+                    primary: true;
+                    label: root.gate-busy ? root.checking-label : root.unlock-label;
+                    activated => {
+                        root.gate-submitted(root.gate-pin);
                     }
                 }
             }
@@ -1239,129 +1567,156 @@ export component ManagerWindow inherits Window {
         background: root.repaint-bg;
     }
 
-    if root.unlocked: HorizontalLayout {
+    if root.unlocked: VerticalLayout {
         width: 100%;
         height: 100%;
 
-        // Sidebar
-        Rectangle {
-            width: 190px;
-            background: Tokens.surface;
-            border-color: Tokens.border;
-            border-width: 1px;
-
-            VerticalLayout {
-                padding: Tokens.space-md;
-                spacing: Tokens.space-sm;
-                alignment: start;
-
-                Text {
-                    text: root.window-title;
-                    color: Tokens.text;
-                    font-size: Tokens.font-title;
-                    font-weight: 600;
-                    horizontal-alignment: Tokens.rtl ? right : left;
+        if (root.width < 820px): ManagerTopBar {
+            active-tab: root.active-tab;
+            tab-apps-label: root.tab-apps-label;
+            tab-folders-label: root.tab-folders-label;
+            tab-hidden-label: root.tab-hidden-label;
+            tab-security-label: root.tab-security-label;
+            tab-activity-label: root.tab-activity-label;
+            tab-limits-label: root.tab-limits-label;
+            theme-label: root.theme-label;
+            select-tab(idx) => {
+                root.active-tab = idx;
+                root.tab-changed();
+                if (idx == 2) {
+                    root.refresh-activity();
+                } else if (idx == 4 || idx == 5) {
+                    root.refresh-folders();
                 }
-
-                Rectangle { height: Tokens.space-sm; }
-
-                for nav in [
-                    { idx: 0, label: root.tab-apps-label },
-                    { idx: 4, label: root.tab-folders-label },
-                    { idx: 5, label: root.tab-hidden-label },
-                    { idx: 1, label: root.tab-security-label },
-                    { idx: 2, label: root.tab-activity-label },
-                    { idx: 3, label: root.tab-limits-label },
-                ]: Rectangle {
-                    height: 36px;
-                    border-radius: Tokens.radius-control;
-                    background: root.active-tab == nav.idx ? Tokens.accent : (nav-touch.has-hover ? Tokens.bg : transparent);
-                    border-width: nav-focus.has-focus ? Tokens.focus-ring : 0px;
-                    border-color: Tokens.accent;
-
-                    nav-focus := FocusScope {
-                        key-pressed(event) => {
-                            if (event.text == Key.Return || event.text == " ") {
-                                root.active-tab = nav.idx;
-                                root.tab-changed();
-                                if (nav.idx == 2) {
-                                    root.refresh-activity();
-                                } else if (nav.idx == 4 || nav.idx == 5) {
-                                    root.refresh-folders();
-                                }
-                                accept
-                            }
-                            reject
-                        }
-                    }
-
-                    nav-touch := TouchArea {
-                        clicked => {
-                            root.active-tab = nav.idx;
-                            root.tab-changed();
-                            if (nav.idx == 2) {
-                                root.refresh-activity();
-                            } else if (nav.idx == 4 || nav.idx == 5) {
-                                root.refresh-folders();
-                            }
-                        }
-                    }
-
-                    Text {
-                        x: Tokens.space-sm;
-                        width: parent.width - Tokens.space-sm * 2;
-                        height: 100%;
-                        text: nav.label;
-                        color: root.active-tab == nav.idx ? Tokens.on-accent : Tokens.text;
-                        font-size: Tokens.font-body;
-                        font-weight: root.active-tab == nav.idx ? 600 : 400;
-                        vertical-alignment: center;
-                        horizontal-alignment: Tokens.rtl ? right : left;
-                    }
-                }
+            }
+            toggle-theme => {
+                root.toggle-theme();
             }
         }
 
-        // Main content area
-        Rectangle {
-            background: root.repaint-bg;
+        HorizontalLayout {
+            vertical-stretch: 1;
 
-            // Tab 0: Apps
-            VerticalLayout {
-                visible: root.active-tab == 0;
-                padding: Tokens.space-lg;
-                spacing: Tokens.space-md;
+            if (root.width >= 820px && !Tokens.rtl): Rectangle {
+                width: 246px;
+                background: root.repaint-bg;
 
-                // Search bar + Browse .exe fallback
-                HorizontalLayout {
-                    spacing: Tokens.space-sm;
+                ManagerSidebar {
+                    x: Tokens.space-md;
+                    y: Tokens.space-md;
+                    width: 230px;
+                    height: parent.height - Tokens.space-md * 2;
+                    window-title: root.window-title;
+                    active-tab: root.active-tab;
+                    tab-apps-label: root.tab-apps-label;
+                    tab-folders-label: root.tab-folders-label;
+                    tab-hidden-label: root.tab-hidden-label;
+                    tab-security-label: root.tab-security-label;
+                    tab-activity-label: root.tab-activity-label;
+                    tab-limits-label: root.tab-limits-label;
+                    theme-label: root.theme-label;
+                    select-tab(idx) => {
+                        root.active-tab = idx;
+                        root.tab-changed();
+                        if (idx == 2) {
+                            root.refresh-activity();
+                        } else if (idx == 4 || idx == 5) {
+                            root.refresh-folders();
+                        }
+                    }
+                    toggle-theme => {
+                        root.toggle-theme();
+                    }
+                }
+            }
 
-                    Rectangle {
-                        height: 36px;
-                        background: Tokens.surface;
-                        border-radius: Tokens.radius-control;
-                        border-width: search-input-box.has-focus ? Tokens.focus-ring : 1px;
-                        border-color: search-input-box.has-focus ? Tokens.accent : Tokens.border;
+            // Main content area
+            Rectangle {
+                horizontal-stretch: 1;
+                background: root.repaint-bg;
 
-                        search-input-box := TextInput {
-                            x: Tokens.space-sm;
-                            width: parent.width - Tokens.space-sm * 2;
-                            height: 100%;
-                            text <=> root.search-query;
-                            color: Tokens.text;
-                            font-size: Tokens.font-body;
-                            vertical-alignment: center;
-                            horizontal-alignment: Tokens.rtl ? right : left;
-                            edited => {
-                                root.search-changed(self.text);
+                // Tab 0: Apps
+                VerticalLayout {
+                    visible: root.active-tab == 0;
+                    padding: Tokens.space-lg;
+                    spacing: Tokens.space-md;
+
+                    // Search bar + Browse .exe fallback
+                    HorizontalLayout {
+                        spacing: Tokens.space-sm;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 38px;
+                            background: Tokens.clay-pressed;
+                            border-top-left-radius: Tokens.radius-control;
+                            border-top-right-radius: Tokens.radius-control;
+                            border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+                            border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
+                            border-width: search-input-box.has-focus ? Tokens.focus-ring : 1px;
+                            border-color: search-input-box.has-focus ? Tokens.accent : Tokens.border;
+
+                            search-input-box := TextInput {
+                                x: Tokens.space-md;
+                                width: parent.width - Tokens.space-md * 2;
+                                height: 100%;
+                                text <=> root.search-query;
+                                color: Tokens.text;
+                                font-size: Tokens.font-body;
+                                vertical-alignment: center;
+                                horizontal-alignment: Tokens.rtl ? right : left;
+                                edited => {
+                                    root.search-changed(self.text);
+                                }
+                            }
+
+                            if root.search-query == "": Text {
+                                x: Tokens.space-md;
+                                width: parent.width - Tokens.space-md * 2;
+                                height: 100%;
+                                text: root.search-placeholder;
+                                color: Tokens.text-muted;
+                                font-size: Tokens.font-body;
+                                vertical-alignment: center;
+                                horizontal-alignment: Tokens.rtl ? right : left;
                             }
                         }
 
-                        if root.search-query == "": Text {
-                            x: Tokens.space-sm;
-                            width: parent.width - Tokens.space-sm * 2;
+                        CyberButton {
+                            width: 132px;
+                            primary: root.filter-locked-only;
+                            label: root.filter-locked-label;
+                            activated => {
+                                root.filter-locked-only = !root.filter-locked-only;
+                                root.filter-locked-toggled(root.filter-locked-only);
+                            }
+                        }
+
+                        CyberButton {
+                            width: 128px;
+                            label: root.browse-button-label;
+                            activated => {
+                                root.browse-exe-clicked();
+                            }
+                        }
+                    }
+
+                    if root.loading-apps: Rectangle {
+                        height: 52px;
+                        background: Tokens.surface;
+                        border-color: Tokens.clay-highlight;
+                        border-width: 1px;
+                        border-radius: Tokens.radius-tile;
+                        drop-shadow-offset-x: 4px;
+                        drop-shadow-offset-y: 4px;
+                        drop-shadow-blur: 10px;
+                        drop-shadow-color: Tokens.clay-shadow;
+
+                        Text {
+                            x: Tokens.space-md;
+                            width: parent.width - Tokens.space-md * 2;
                             height: 100%;
-                            text: root.search-placeholder;
+                            text: root.loading-apps-label;
                             color: Tokens.text-muted;
                             font-size: Tokens.font-body;
                             vertical-alignment: center;
@@ -1369,304 +1724,226 @@ export component ManagerWindow inherits Window {
                         }
                     }
 
-                    Rectangle {
-                        width: 110px;
-                        height: 36px;
-                        border-radius: Tokens.radius-control;
-                        background: root.filter-locked-only ? Tokens.accent : (filter-btn-touch.has-hover ? Tokens.bg : Tokens.surface);
-                        border-color: filter-btn-focus.has-focus ? Tokens.accent : (root.filter-locked-only ? Tokens.accent : Tokens.border);
-                        border-width: filter-btn-focus.has-focus ? Tokens.focus-ring : 1px;
-                        accessible-role: button;
-                        accessible-label: root.filter-locked-label;
-
-                        filter-btn-focus := FocusScope {
-                            key-pressed(event) => {
-                                if (event.text == Key.Return || event.text == " ") {
-                                    root.filter-locked-only = !root.filter-locked-only;
-                                    root.filter-locked-toggled(root.filter-locked-only);
-                                    accept
-                                }
-                                reject
-                            }
-                        }
-
-                        filter-btn-touch := TouchArea {
-                            clicked => {
-                                root.filter-locked-only = !root.filter-locked-only;
-                                root.filter-locked-toggled(root.filter-locked-only);
-                            }
-                        }
+                    // Empty state
+                    if !root.loading-apps && root.apps.length == 0: Rectangle {
+                        height: 72px;
+                        background: Tokens.surface;
+                        border-color: Tokens.clay-highlight;
+                        border-width: 1px;
+                        border-radius: Tokens.radius-tile;
+                        drop-shadow-offset-x: 4px;
+                        drop-shadow-offset-y: 4px;
+                        drop-shadow-blur: 10px;
+                        drop-shadow-color: Tokens.clay-shadow;
 
                         Text {
-                            text: root.filter-locked-label;
-                            color: root.filter-locked-only ? Tokens.on-accent : Tokens.text;
+                            x: Tokens.space-md;
+                            width: parent.width - Tokens.space-md * 2;
+                            height: 100%;
+                            text: root.empty-apps-label;
+                            color: Tokens.text-muted;
                             font-size: Tokens.font-body;
-                            font-weight: root.filter-locked-only ? 600 : 400;
-                            horizontal-alignment: center;
                             vertical-alignment: center;
+                            horizontal-alignment: Tokens.rtl ? right : left;
                         }
                     }
 
-                    Rectangle {
-                        width: 120px;
-                        height: 36px;
-                        border-radius: Tokens.radius-control;
-                        background: browse-btn-touch.pressed ? Tokens.border : (browse-btn-touch.has-hover ? Tokens.bg : Tokens.surface);
-                        border-color: browse-btn-focus.has-focus ? Tokens.accent : Tokens.border;
-                        border-width: browse-btn-focus.has-focus ? Tokens.focus-ring : 1px;
-                        accessible-role: button;
-                        accessible-label: root.browse-button-label;
+                    // Virtualized scrollable installed-apps list (renders visible rows only)
+                    ListView {
+                        vertical-stretch: 1;
+                        min-height: 120px;
 
-                        browse-btn-focus := FocusScope {
-                            key-pressed(event) => {
-                                if (event.text == Key.Return || event.text == " ") {
-                                    root.browse-exe-clicked();
-                                    accept
-                                }
-                                reject
-                            }
-                        }
+                        for entry in root.apps: Rectangle {
+                            height: (entry.locked && !entry.unsafe-to-lock) ? 114px : 80px;
+                            background: Tokens.transparent;
 
-                        browse-btn-touch := TouchArea {
-                            clicked => {
-                                root.browse-exe-clicked();
-                            }
-                        }
+                            Rectangle {
+                                x: 4px;
+                                y: 4px;
+                                width: parent.width - 8px;
+                                height: (entry.locked && !entry.unsafe-to-lock) ? 104px : 70px;
+                                background: Tokens.surface;
+                                border-top-left-radius: Tokens.radius-tile;
+                                border-top-right-radius: Tokens.radius-tile;
+                                border-bottom-right-radius: Tokens.rtl ? Tokens.radius-tile-cut : Tokens.radius-tile;
+                                border-bottom-left-radius: Tokens.rtl ? Tokens.radius-tile : Tokens.radius-tile-cut;
+                                border-width: 1px;
+                                border-color: entry.locked ? Tokens.accent : Tokens.clay-highlight;
+                                drop-shadow-offset-x: 4px;
+                                drop-shadow-offset-y: 4px;
+                                drop-shadow-blur: 10px;
+                                drop-shadow-color: Tokens.clay-shadow;
 
-                        Text {
-                            text: root.browse-button-label;
-                            color: Tokens.text;
-                            font-size: Tokens.font-caption;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
+                                VerticalLayout {
+                                    padding-left: Tokens.space-md;
+                                    padding-right: Tokens.space-md;
+                                    padding-top: Tokens.space-sm;
+                                    padding-bottom: Tokens.space-sm;
+                                    spacing: 4px;
+                                    alignment: center;
 
-                if root.loading-apps: Rectangle {
-                    height: 44px;
-                    background: Tokens.surface;
-                    border-color: Tokens.border;
-                    border-width: 1px;
-                    border-radius: Tokens.radius-control;
+                                    HorizontalLayout {
+                                        spacing: Tokens.space-sm;
 
-                    Text {
-                        x: Tokens.space-md;
-                        width: parent.width - Tokens.space-md * 2;
-                        height: 100%;
-                        text: root.loading-apps-label;
-                        color: Tokens.text-muted;
-                        font-size: Tokens.font-body;
-                        vertical-alignment: center;
-                        horizontal-alignment: Tokens.rtl ? right : left;
-                    }
-                }
+                                        // Real app icon or fallback badge (pressed clay frame)
+                                        Rectangle {
+                                            width: 46px;
+                                            height: 46px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-top-left-radius: 14px;
+                                            border-top-right-radius: 14px;
+                                            border-bottom-right-radius: Tokens.rtl ? 5px : 14px;
+                                            border-bottom-left-radius: Tokens.rtl ? 14px : 5px;
+                                            background: Tokens.clay-pressed;
+                                            border-color: Tokens.border;
+                                            border-width: 1px;
 
-                // Empty state
-                if !root.loading-apps && root.apps.length == 0: Rectangle {
-                    height: 64px;
-                    background: Tokens.surface;
-                    border-color: Tokens.border;
-                    border-width: 1px;
-                    border-radius: Tokens.radius-control;
+                                            if entry.has-icon: Image {
+                                                x: 7px;
+                                                y: 7px;
+                                                width: 32px;
+                                                height: 32px;
+                                                source: entry.icon;
+                                                image-fit: contain;
+                                            }
 
-                    Text {
-                        x: Tokens.space-md;
-                        width: parent.width - Tokens.space-md * 2;
-                        height: 100%;
-                        text: root.empty-apps-label;
-                        color: Tokens.text-muted;
-                        font-size: Tokens.font-body;
-                        vertical-alignment: center;
-                        horizontal-alignment: Tokens.rtl ? right : left;
-                    }
-                }
-
-                // Virtualized scrollable installed-apps list (renders visible rows only)
-                ListView {
-                    vertical-stretch: 1;
-                    min-height: 120px;
-
-                    for entry in root.apps: Rectangle {
-                        height: (entry.locked && !entry.unsafe-to-lock) ? 94px : 60px;
-                        background: transparent;
-
-                        Rectangle {
-                            width: parent.width;
-                            height: (entry.locked && !entry.unsafe-to-lock) ? 90px : 56px;
-                            y: 2px;
-                            background: Tokens.surface;
-                            border-color: Tokens.border;
-                            border-width: 1px;
-                            border-radius: Tokens.radius-control;
-
-                            VerticalLayout {
-                                padding-left: Tokens.space-md;
-                                padding-right: Tokens.space-md;
-                                padding-top: Tokens.space-sm;
-                                padding-bottom: Tokens.space-sm;
-                                spacing: 4px;
-                                alignment: center;
-
-                                HorizontalLayout {
-                                    spacing: Tokens.space-sm;
-
-                                    // Real app icon or fallback badge
-                                    Rectangle {
-                                        width: 32px;
-                                        height: 32px;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: Tokens.radius-control;
-                                        background: Tokens.bg;
-                                        border-color: Tokens.border;
-                                        border-width: entry.has-icon ? 0px : 1px;
-
-                                        if entry.has-icon: Image {
-                                            width: 32px;
-                                            height: 32px;
-                                            source: entry.icon;
-                                            image-fit: contain;
-                                        }
-
-                                        if !entry.has-icon: Text {
-                                            text: "A";
-                                            color: Tokens.text-muted;
-                                            font-size: Tokens.font-body;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-
-                                    // Display name + exe path / AUMID
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-                                        spacing: 2px;
-
-                                        Text {
-                                            text: entry.name;
-                                            color: Tokens.text;
-                                            font-size: Tokens.font-body;
-                                            font-weight: 600;
-                                            overflow: elide;
-                                            horizontal-alignment: Tokens.rtl ? right : left;
-                                        }
-
-                                        Text {
-                                            text: entry.path;
-                                            color: Tokens.text-muted;
-                                            font-size: Tokens.font-caption;
-                                            overflow: elide;
-                                            horizontal-alignment: Tokens.rtl ? right : left;
-                                        }
-                                    }
-
-                                    // Grace / mode pill (visible when locked)
-                                    if entry.locked && !entry.unsafe-to-lock: Rectangle {
-                                        width: 64px;
-                                        height: 30px;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: Tokens.radius-control;
-                                        background: Tokens.bg;
-                                        border-color: Tokens.border;
-                                        border-width: 1px;
-                                        accessible-role: button;
-                                        accessible-label: entry.mode-label;
-
-                                        TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                root.cycle-app-mode(entry.id, entry.grace-seconds);
+                                            if !entry.has-icon: Text {
+                                                text: "A";
+                                                color: Tokens.text-muted;
+                                                font-family: Tokens.font-mono;
+                                                font-size: Tokens.font-body;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
                                             }
                                         }
 
-                                        Text {
-                                            text: entry.mode-label;
-                                            color: Tokens.text-muted;
-                                            font-size: Tokens.font-caption;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                        // Display name + exe path / AUMID
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 2px;
+
+                                            Text {
+                                                text: entry.name;
+                                                color: Tokens.text;
+                                                font-size: Tokens.font-body;
+                                                font-weight: 700;
+                                                overflow: elide;
+                                                horizontal-alignment: Tokens.rtl ? right : left;
+                                            }
+
+                                            Text {
+                                                text: entry.path;
+                                                color: Tokens.text-muted;
+                                                font-family: Tokens.font-mono;
+                                                font-size: Tokens.font-caption;
+                                                overflow: elide;
+                                                horizontal-alignment: Tokens.rtl ? right : left;
+                                            }
                                         }
-                                    }
 
-                                    // Critical system process notice (greyed out, non-interactive)
-                                    if entry.unsafe-to-lock: Rectangle {
-                                        width: 150px;
-                                        height: 30px;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: Tokens.radius-control;
-                                        background: Tokens.bg;
-                                        border-color: Tokens.border;
-                                        border-width: 1px;
-                                        accessible-role: text;
-                                        accessible-label: entry.name + " " + root.unsafe-app-label;
+                                        // Grace / mode pill (visible when locked)
+                                        if entry.locked && !entry.unsafe-to-lock: Rectangle {
+                                            width: 74px;
+                                            height: 30px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-top-left-radius: Tokens.radius-nav;
+                                            border-top-right-radius: Tokens.radius-nav;
+                                            border-bottom-right-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-nav;
+                                            border-bottom-left-radius: Tokens.rtl ? Tokens.radius-nav : Tokens.radius-nav-cut;
+                                            background: Tokens.clay-pressed;
+                                            border-color: Tokens.border;
+                                            border-width: 1px;
+                                            accessible-role: button;
+                                            accessible-label: entry.mode-label;
 
-                                        Text {
-                                            text: root.unsafe-app-label;
-                                            color: Tokens.text-muted;
-                                            font-size: Tokens.font-caption;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                        }
-                                    }
-
-                                    // Instant Lock / Unlock toggle
-                                    if !entry.unsafe-to-lock: Rectangle {
-                                        width: 96px;
-                                        height: 30px;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: Tokens.radius-control;
-                                        background: entry.locked ? Tokens.accent : Tokens.bg;
-                                        border-color: toggle-focus.has-focus ? Tokens.text : Tokens.border;
-                                        border-width: toggle-focus.has-focus ? Tokens.focus-ring : (entry.locked ? 0px : 1px);
-                                        accessible-role: button;
-                                        accessible-label: entry.name;
-
-                                        toggle-focus := FocusScope {
-                                            key-pressed(event) => {
-                                                if (event.text == Key.Return || event.text == " ") {
-                                                    root.toggle-app(entry.id, !entry.locked);
-                                                    accept
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.cycle-app-mode(entry.id, entry.grace-seconds);
                                                 }
-                                                reject
+                                            }
+
+                                            Text {
+                                                text: entry.mode-label;
+                                                color: Tokens.text-muted;
+                                                font-family: Tokens.font-mono;
+                                                font-size: Tokens.font-caption;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
                                             }
                                         }
 
-                                        TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                root.toggle-app(entry.id, !entry.locked);
+                                        // Critical system process notice (greyed out, non-interactive)
+                                        if entry.unsafe-to-lock: Rectangle {
+                                            width: 152px;
+                                            height: 30px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-top-left-radius: Tokens.radius-nav;
+                                            border-top-right-radius: Tokens.radius-nav;
+                                            border-bottom-right-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-nav;
+                                            border-bottom-left-radius: Tokens.rtl ? Tokens.radius-nav : Tokens.radius-nav-cut;
+                                            background: Tokens.clay-pressed;
+                                            border-color: Tokens.border;
+                                            border-width: 1px;
+                                            accessible-role: text;
+                                            accessible-label: entry.name + " " + root.unsafe-app-label;
+
+                                            Text {
+                                                x: 8px;
+                                                width: parent.width - 16px;
+                                                height: 100%;
+                                                text: root.unsafe-app-label;
+                                                color: Tokens.text-muted;
+                                                font-size: Tokens.font-caption;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                overflow: elide;
                                             }
                                         }
 
-                                        Text {
-                                            text: entry.locked ? root.locked-label : root.unlocked-label;
-                                            color: entry.locked ? Tokens.on-accent : Tokens.text;
-                                            font-size: Tokens.font-caption;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                        // Instant Lock / Unlock tactile clay switch
+                                        if !entry.unsafe-to-lock: HorizontalLayout {
+                                            spacing: Tokens.space-sm;
+
+                                            Text {
+                                                width: 68px;
+                                                text: entry.locked ? root.locked-label : root.unlocked-label;
+                                                color: entry.locked ? Tokens.accent : Tokens.text-muted;
+                                                font-family: Tokens.font-mono;
+                                                font-size: Tokens.font-caption;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: Tokens.rtl ? left : right;
+                                                overflow: elide;
+                                            }
+
+                                            ClayToggle {
+                                                y: (parent.height - self.height) / 2;
+                                                checked: entry.locked;
+                                                label: entry.name;
+                                                toggled => {
+                                                    root.toggle-app(entry.id, !entry.locked);
+                                                }
+                                            }
                                         }
                                     }
-                                }
 
-                                if entry.locked && !entry.unsafe-to-lock: PolicyCheckbox {
-                                    checked: entry.require-password-only;
-                                    label: root.password-only-label;
-                                    toggled => {
-                                        root.toggle-app-password-only(entry.id, !entry.require-password-only);
+                                    if entry.locked && !entry.unsafe-to-lock: PolicyCheckbox {
+                                        checked: entry.require-password-only;
+                                        label: root.password-only-label;
+                                        toggled => {
+                                            root.toggle-app-password-only(entry.id, !entry.require-password-only);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
             // Tab 1: Security
             VerticalLayout {
@@ -1678,7 +1955,8 @@ export component ManagerWindow inherits Window {
                     text: root.tab-security-label;
                     color: Tokens.text;
                     font-size: Tokens.font-title;
-                    font-weight: 600;
+                    font-weight: 700;
+                    letter-spacing: Tokens.rtl ? 0px : 0.4px;
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
 
@@ -1688,227 +1966,167 @@ export component ManagerWindow inherits Window {
 
                     sec-col := VerticalLayout {
                         width: parent.width;
-                        spacing: Tokens.space-md;
+                        padding: 6px;
+                        spacing: Tokens.space-gap;
                         alignment: start;
 
+                        // Master password & app preferences clay card
                         Rectangle {
-                            height: 36px;
                             background: Tokens.surface;
-                            border-radius: Tokens.radius-control;
-                            border-width: curr-pin.has-focus ? Tokens.focus-ring : 1px;
-                            border-color: curr-pin.has-focus ? Tokens.accent : Tokens.border;
+                            border-radius: Tokens.radius-card;
+                            border-color: Tokens.clay-highlight;
+                            border-width: 1px;
+                            drop-shadow-offset-x: 8px;
+                            drop-shadow-offset-y: 8px;
+                            drop-shadow-blur: 20px;
+                            drop-shadow-color: Tokens.clay-shadow;
 
-                            curr-pin := TextInput {
-                                x: Tokens.space-sm;
-                                width: parent.width - Tokens.space-sm * 2;
-                                height: 100%;
-                                text <=> root.current-pin-input;
-                                input-type: password;
-                                color: Tokens.text;
-                                font-size: Tokens.font-body;
-                                vertical-alignment: center;
-                                horizontal-alignment: Tokens.rtl ? right : left;
-                            }
+                            VerticalLayout {
+                                padding: Tokens.space-md;
+                                spacing: Tokens.space-sm;
 
-                            if root.current-pin-input == "": Text {
-                                x: Tokens.space-sm;
-                                width: parent.width - Tokens.space-sm * 2;
-                                height: 100%;
-                                text: root.current-pin-label;
-                                color: Tokens.text-muted;
-                                font-size: Tokens.font-body;
-                                vertical-alignment: center;
-                                horizontal-alignment: Tokens.rtl ? right : left;
-                            }
-                        }
+                                Rectangle {
+                                    height: 40px;
+                                    background: Tokens.clay-pressed;
+                                    border-top-left-radius: Tokens.radius-control;
+                                    border-top-right-radius: Tokens.radius-control;
+                                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+                                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
+                                    border-width: curr-pin.has-focus ? Tokens.focus-ring : 1px;
+                                    border-color: curr-pin.has-focus ? Tokens.accent : Tokens.border;
 
-                        Rectangle {
-                            height: 36px;
-                            background: Tokens.surface;
-                            border-radius: Tokens.radius-control;
-                            border-width: new-pin.has-focus ? Tokens.focus-ring : 1px;
-                            border-color: new-pin.has-focus ? Tokens.accent : Tokens.border;
+                                    curr-pin := TextInput {
+                                        x: Tokens.space-md;
+                                        width: parent.width - Tokens.space-md * 2;
+                                        height: 100%;
+                                        text <=> root.current-pin-input;
+                                        input-type: password;
+                                        color: Tokens.text;
+                                        font-size: Tokens.font-body;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: Tokens.rtl ? right : left;
+                                    }
 
-                            new-pin := TextInput {
-                                x: Tokens.space-sm;
-                                width: parent.width - Tokens.space-sm * 2;
-                                height: 100%;
-                                text <=> root.new-pin-input;
-                                input-type: password;
-                                color: Tokens.text;
-                                font-size: Tokens.font-body;
-                                vertical-alignment: center;
-                                horizontal-alignment: Tokens.rtl ? right : left;
-                            }
+                                    if root.current-pin-input == "": Text {
+                                        x: Tokens.space-md;
+                                        width: parent.width - Tokens.space-md * 2;
+                                        height: 100%;
+                                        text: root.current-pin-label;
+                                        color: Tokens.text-muted;
+                                        font-size: Tokens.font-body;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: Tokens.rtl ? right : left;
+                                    }
+                                }
 
-                            if root.new-pin-input == "": Text {
-                                x: Tokens.space-sm;
-                                width: parent.width - Tokens.space-sm * 2;
-                                height: 100%;
-                                text: root.new-pin-label;
-                                color: Tokens.text-muted;
-                                font-size: Tokens.font-body;
-                                vertical-alignment: center;
-                                horizontal-alignment: Tokens.rtl ? right : left;
-                            }
-                        }
+                                Rectangle {
+                                    height: 40px;
+                                    background: Tokens.clay-pressed;
+                                    border-top-left-radius: Tokens.radius-control;
+                                    border-top-right-radius: Tokens.radius-control;
+                                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+                                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
+                                    border-width: new-pin.has-focus ? Tokens.focus-ring : 1px;
+                                    border-color: new-pin.has-focus ? Tokens.accent : Tokens.border;
 
-                        Rectangle {
-                            height: 36px;
-                            background: Tokens.surface;
-                            border-radius: Tokens.radius-control;
-                            border-width: conf-pin.has-focus ? Tokens.focus-ring : 1px;
-                            border-color: conf-pin.has-focus ? Tokens.accent : Tokens.border;
+                                    new-pin := TextInput {
+                                        x: Tokens.space-md;
+                                        width: parent.width - Tokens.space-md * 2;
+                                        height: 100%;
+                                        text <=> root.new-pin-input;
+                                        input-type: password;
+                                        color: Tokens.text;
+                                        font-size: Tokens.font-body;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: Tokens.rtl ? right : left;
+                                    }
 
-                            conf-pin := TextInput {
-                                x: Tokens.space-sm;
-                                width: parent.width - Tokens.space-sm * 2;
-                                height: 100%;
-                                text <=> root.confirm-pin-input;
-                                input-type: password;
-                                color: Tokens.text;
-                                font-size: Tokens.font-body;
-                                vertical-alignment: center;
-                                horizontal-alignment: Tokens.rtl ? right : left;
-                            }
+                                    if root.new-pin-input == "": Text {
+                                        x: Tokens.space-md;
+                                        width: parent.width - Tokens.space-md * 2;
+                                        height: 100%;
+                                        text: root.new-pin-label;
+                                        color: Tokens.text-muted;
+                                        font-size: Tokens.font-body;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: Tokens.rtl ? right : left;
+                                    }
+                                }
 
-                            if root.confirm-pin-input == "": Text {
-                                x: Tokens.space-sm;
-                                width: parent.width - Tokens.space-sm * 2;
-                                height: 100%;
-                                text: root.confirm-pin-label;
-                                color: Tokens.text-muted;
-                                font-size: Tokens.font-body;
-                                vertical-alignment: center;
-                                horizontal-alignment: Tokens.rtl ? right : left;
-                            }
-                        }
+                                Rectangle {
+                                    height: 40px;
+                                    background: Tokens.clay-pressed;
+                                    border-top-left-radius: Tokens.radius-control;
+                                    border-top-right-radius: Tokens.radius-control;
+                                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+                                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
+                                    border-width: conf-pin.has-focus ? Tokens.focus-ring : 1px;
+                                    border-color: conf-pin.has-focus ? Tokens.accent : Tokens.border;
 
-                        if root.security-status != "": Text {
-                            text: root.security-status;
-                            color: root.security-is-error ? Tokens.danger : Tokens.accent;
-                            font-size: Tokens.font-caption;
-                            wrap: word-wrap;
-                            horizontal-alignment: Tokens.rtl ? right : left;
-                        }
+                                    conf-pin := TextInput {
+                                        x: Tokens.space-md;
+                                        width: parent.width - Tokens.space-md * 2;
+                                        height: 100%;
+                                        text <=> root.confirm-pin-input;
+                                        input-type: password;
+                                        color: Tokens.text;
+                                        font-size: Tokens.font-body;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: Tokens.rtl ? right : left;
+                                    }
 
-                        HorizontalLayout {
-                            spacing: Tokens.space-sm;
+                                    if root.confirm-pin-input == "": Text {
+                                        x: Tokens.space-md;
+                                        width: parent.width - Tokens.space-md * 2;
+                                        height: 100%;
+                                        text: root.confirm-pin-label;
+                                        color: Tokens.text-muted;
+                                        font-size: Tokens.font-body;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: Tokens.rtl ? right : left;
+                                    }
+                                }
 
-                            Rectangle {
-                                width: 150px;
-                                height: 36px;
-                                border-radius: Tokens.radius-control;
-                                background: Tokens.accent;
-                                border-width: save-pin-focus.has-focus ? Tokens.focus-ring : 0px;
-                                border-color: Tokens.text;
-                                accessible-role: button;
-                                accessible-label: root.save-pin-label;
+                                if root.security-status != "": Text {
+                                    text: root.security-status;
+                                    color: root.security-is-error ? Tokens.danger : Tokens.accent;
+                                    font-size: Tokens.font-caption;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: Tokens.rtl ? right : left;
+                                }
 
-                                save-pin-focus := FocusScope {
-                                    key-pressed(event) => {
-                                        if (event.text == Key.Return || event.text == " ") {
+                                HorizontalLayout {
+                                    spacing: Tokens.space-sm;
+
+                                    CyberButton {
+                                        width: 158px;
+                                        primary: true;
+                                        label: root.save-pin-label;
+                                        activated => {
                                             root.change-pin-submitted(
                                                 root.current-pin-input,
                                                 root.new-pin-input,
                                                 root.confirm-pin-input,
                                             );
-                                            accept
                                         }
-                                        reject
                                     }
-                                }
 
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.change-pin-submitted(
-                                            root.current-pin-input,
-                                            root.new-pin-input,
-                                            root.confirm-pin-input,
-                                        );
-                                    }
-                                }
-
-                                Text {
-                                    text: root.save-pin-label;
-                                    color: Tokens.on-accent;
-                                    font-size: Tokens.font-body;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-
-                            Rectangle {
-                                width: 130px;
-                                height: 36px;
-                                border-radius: Tokens.radius-control;
-                                background: Tokens.surface;
-                                border-color: lang-focus.has-focus ? Tokens.accent : Tokens.border;
-                                border-width: lang-focus.has-focus ? Tokens.focus-ring : 1px;
-                                accessible-role: button;
-                                accessible-label: root.lang-label;
-
-                                lang-focus := FocusScope {
-                                    key-pressed(event) => {
-                                        if (event.text == Key.Return || event.text == " ") {
+                                    CyberButton {
+                                        width: 138px;
+                                        label: root.lang-label + ": " + (Tokens.rtl ? "اردو" : "EN");
+                                        activated => {
                                             root.toggle-language();
-                                            accept
                                         }
-                                        reject
                                     }
-                                }
 
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.toggle-language();
-                                    }
-                                }
-
-                                Text {
-                                    text: root.lang-label + ": " + (Tokens.rtl ? "اردو" : "EN");
-                                    color: Tokens.text;
-                                    font-size: Tokens.font-body;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-
-                            Rectangle {
-                                width: 130px;
-                                height: 36px;
-                                border-radius: Tokens.radius-control;
-                                background: Tokens.surface;
-                                border-color: theme-focus.has-focus ? Tokens.accent : Tokens.border;
-                                border-width: theme-focus.has-focus ? Tokens.focus-ring : 1px;
-                                accessible-role: button;
-                                accessible-label: root.theme-label;
-
-                                theme-focus := FocusScope {
-                                    key-pressed(event) => {
-                                        if (event.text == Key.Return || event.text == " ") {
+                                    CyberButton {
+                                        width: 138px;
+                                        label: root.theme-label;
+                                        activated => {
                                             root.toggle-theme();
-                                            accept
                                         }
-                                        reject
                                     }
-                                }
-
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.toggle-theme();
-                                    }
-                                }
-
-                                Text {
-                                    text: root.theme-label;
-                                    color: Tokens.text;
-                                    font-size: Tokens.font-body;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
                                 }
                             }
                         }
@@ -1916,9 +2134,13 @@ export component ManagerWindow inherits Window {
                         // Windows Hello setup & verified Windows Settings shortcuts
                         Rectangle {
                             background: Tokens.surface;
-                            border-color: Tokens.border;
+                            border-color: Tokens.clay-highlight;
                             border-width: 1px;
-                            border-radius: Tokens.radius-dialog;
+                            border-radius: Tokens.radius-card;
+                            drop-shadow-offset-x: 8px;
+                            drop-shadow-offset-y: 8px;
+                            drop-shadow-blur: 20px;
+                            drop-shadow-color: Tokens.clay-shadow;
 
                             VerticalLayout {
                                 padding: Tokens.space-md;
@@ -1928,7 +2150,8 @@ export component ManagerWindow inherits Window {
                                     text: root.hello-title;
                                     color: Tokens.text;
                                     font-size: Tokens.font-body;
-                                    font-weight: 600;
+                                    font-weight: 700;
+                                    letter-spacing: Tokens.rtl ? 0px : 0.4px;
                                     horizontal-alignment: Tokens.rtl ? right : left;
                                 }
 
@@ -1965,15 +2188,18 @@ export component ManagerWindow inherits Window {
                                 }
 
                                 Rectangle {
-                                    height: 36px;
-                                    background: Tokens.bg;
-                                    border-radius: Tokens.radius-control;
+                                    height: 40px;
+                                    background: Tokens.clay-pressed;
+                                    border-top-left-radius: Tokens.radius-control;
+                                    border-top-right-radius: Tokens.radius-control;
+                                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-control;
+                                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-control : Tokens.radius-cut;
                                     border-width: hello-pin.has-focus ? Tokens.focus-ring : 1px;
                                     border-color: hello-pin.has-focus ? Tokens.accent : Tokens.border;
 
                                     hello-pin := TextInput {
-                                        x: Tokens.space-sm;
-                                        width: parent.width - Tokens.space-sm * 2;
+                                        x: Tokens.space-md;
+                                        width: parent.width - Tokens.space-md * 2;
                                         height: 100%;
                                         text <=> root.hello-pin-input;
                                         input-type: password;
@@ -1986,8 +2212,8 @@ export component ManagerWindow inherits Window {
                                     }
 
                                     if root.hello-pin-input == "": Text {
-                                        x: Tokens.space-sm;
-                                        width: parent.width - Tokens.space-sm * 2;
+                                        x: Tokens.space-md;
+                                        width: parent.width - Tokens.space-md * 2;
                                         height: 100%;
                                         text: root.pin-placeholder;
                                         color: Tokens.text-muted;
@@ -2002,6 +2228,7 @@ export component ManagerWindow inherits Window {
                                     text: root.hello-action-status;
                                     color: root.hello-action-is-error ? Tokens.danger : Tokens.accent;
                                     font-size: Tokens.font-caption;
+                                    font-weight: 700;
                                     wrap: word-wrap;
                                     horizontal-alignment: Tokens.rtl ? right : left;
                                 }
@@ -2009,126 +2236,34 @@ export component ManagerWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: Tokens.space-sm;
 
-                                    if !root.hello-registered: Rectangle {
-                                        height: 36px;
+                                    if !root.hello-registered: CyberButton {
                                         horizontal-stretch: 1;
-                                        border-radius: Tokens.radius-control;
-                                        background: root.hello-can-enable ? Tokens.accent : Tokens.bg;
-                                        border-width: hello-en-focus.has-focus ? Tokens.focus-ring : (root.hello-can-enable ? 0px : 1px);
-                                        border-color: hello-en-focus.has-focus ? Tokens.text : Tokens.border;
-                                        opacity: (root.hello-can-enable && !root.hello-busy) ? 1.0 : 0.6;
-                                        accessible-role: button;
-                                        accessible-label: root.hello-enable-label;
-
-                                        hello-en-focus := FocusScope {
-                                            enabled: root.hello-can-enable && !root.hello-busy;
-                                            key-pressed(event) => {
-                                                if (event.text == Key.Return || event.text == " ") {
-                                                    root.enable-hello-clicked(root.hello-pin-input);
-                                                    accept
-                                                }
-                                                reject
-                                            }
-                                        }
-
-                                        TouchArea {
-                                            enabled: root.hello-can-enable && !root.hello-busy;
-                                            mouse-cursor: (root.hello-can-enable && !root.hello-busy) ? pointer : default;
-                                            clicked => {
-                                                root.enable-hello-clicked(root.hello-pin-input);
-                                            }
-                                        }
-
-                                        Text {
-                                            text: root.hello-enable-label;
-                                            color: root.hello-can-enable ? Tokens.on-accent : Tokens.text-muted;
-                                            font-size: Tokens.font-caption;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                            overflow: elide;
+                                        primary: root.hello-can-enable;
+                                        enabled: root.hello-can-enable && !root.hello-busy;
+                                        label: root.hello-enable-label;
+                                        activated => {
+                                            root.enable-hello-clicked(root.hello-pin-input);
                                         }
                                     }
 
-                                    if root.hello-registered || root.hello-reset-needed: Rectangle {
-                                        height: 36px;
+                                    if root.hello-registered || root.hello-reset-needed: CyberButton {
                                         horizontal-stretch: 1;
-                                        border-radius: Tokens.radius-control;
-                                        background: Tokens.bg;
-                                        border-width: hello-re-focus.has-focus ? Tokens.focus-ring : 1px;
-                                        border-color: hello-re-focus.has-focus ? Tokens.accent : Tokens.border;
-                                        opacity: !root.hello-busy ? 1.0 : 0.6;
-                                        accessible-role: button;
-                                        accessible-label: root.hello-reregister-label;
-
-                                        hello-re-focus := FocusScope {
-                                            enabled: !root.hello-busy;
-                                            key-pressed(event) => {
-                                                if (event.text == Key.Return || event.text == " ") {
-                                                    root.reregister-hello-clicked(root.hello-pin-input);
-                                                    accept
-                                                }
-                                                reject
-                                            }
-                                        }
-
-                                        TouchArea {
-                                            enabled: !root.hello-busy;
-                                            mouse-cursor: !root.hello-busy ? pointer : default;
-                                            clicked => {
-                                                root.reregister-hello-clicked(root.hello-pin-input);
-                                            }
-                                        }
-
-                                        Text {
-                                            text: root.hello-reregister-label;
-                                            color: Tokens.text;
-                                            font-size: Tokens.font-caption;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                            overflow: elide;
+                                        compact: true;
+                                        enabled: !root.hello-busy;
+                                        label: root.hello-reregister-label;
+                                        activated => {
+                                            root.reregister-hello-clicked(root.hello-pin-input);
                                         }
                                     }
 
-                                    if root.hello-registered || root.hello-reset-needed: Rectangle {
-                                        height: 36px;
+                                    if root.hello-registered || root.hello-reset-needed: CyberButton {
                                         horizontal-stretch: 1;
-                                        border-radius: Tokens.radius-control;
-                                        background: Tokens.bg;
-                                        border-width: hello-dis-focus.has-focus ? Tokens.focus-ring : 1px;
-                                        border-color: hello-dis-focus.has-focus ? Tokens.accent : Tokens.border;
-                                        opacity: !root.hello-busy ? 1.0 : 0.6;
-                                        accessible-role: button;
-                                        accessible-label: root.hello-disable-label;
-
-                                        hello-dis-focus := FocusScope {
-                                            enabled: !root.hello-busy;
-                                            key-pressed(event) => {
-                                                if (event.text == Key.Return || event.text == " ") {
-                                                    root.disable-hello-clicked(root.hello-pin-input);
-                                                    accept
-                                                }
-                                                reject
-                                            }
-                                        }
-
-                                        TouchArea {
-                                            enabled: !root.hello-busy;
-                                            mouse-cursor: !root.hello-busy ? pointer : default;
-                                            clicked => {
-                                                root.disable-hello-clicked(root.hello-pin-input);
-                                            }
-                                        }
-
-                                        Text {
-                                            text: root.hello-disable-label;
-                                            color: Tokens.danger;
-                                            font-size: Tokens.font-caption;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                            overflow: elide;
+                                        compact: true;
+                                        danger: true;
+                                        enabled: !root.hello-busy;
+                                        label: root.hello-disable-label;
+                                        activated => {
+                                            root.disable-hello-clicked(root.hello-pin-input);
                                         }
                                     }
                                 }
@@ -2157,44 +2292,12 @@ export component ManagerWindow inherits Window {
                                 ]: HorizontalLayout {
                                     spacing: Tokens.space-sm;
 
-                                    Rectangle {
-                                        width: 146px;
-                                        height: 32px;
-                                        background: Tokens.bg;
-                                        border-color: s-focus.has-focus ? Tokens.accent : Tokens.border;
-                                        border-width: s-focus.has-focus ? Tokens.focus-ring : 1px;
-                                        border-radius: Tokens.radius-control;
-                                        accessible-role: button;
-                                        accessible-label: link.btn;
-
-                                        s-focus := FocusScope {
-                                            key-pressed(event) => {
-                                                if (event.text == Key.Return || event.text == " ") {
-                                                    root.open-hello-settings(link.idx);
-                                                    accept
-                                                }
-                                                reject
-                                            }
-                                        }
-
-                                        TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                root.open-hello-settings(link.idx);
-                                            }
-                                        }
-
-                                        Text {
-                                            x: Tokens.space-xs;
-                                            width: parent.width - Tokens.space-xs * 2;
-                                            height: 100%;
-                                            text: link.btn;
-                                            color: Tokens.text;
-                                            font-size: Tokens.font-caption;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                            overflow: elide;
+                                    CyberButton {
+                                        width: 156px;
+                                        compact: true;
+                                        label: link.btn;
+                                        activated => {
+                                            root.open-hello-settings(link.idx);
                                         }
                                     }
 
@@ -2210,10 +2313,13 @@ export component ManagerWindow inherits Window {
                                 }
 
                                 Rectangle {
-                                    background: Tokens.bg;
+                                    background: Tokens.clay-pressed;
                                     border-color: Tokens.border;
                                     border-width: 1px;
-                                    border-radius: Tokens.radius-control;
+                                    border-top-left-radius: Tokens.radius-nav;
+                                    border-top-right-radius: Tokens.radius-nav;
+                                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-nav;
+                                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-nav : Tokens.radius-nav-cut;
 
                                     VerticalLayout {
                                         padding: Tokens.space-sm;
@@ -2231,47 +2337,13 @@ export component ManagerWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: Tokens.rtl ? end : start;
 
-                                    Rectangle {
-                                        width: 190px;
-                                        height: 32px;
-                                        background: Tokens.bg;
-                                        border-color: diag-focus.has-focus ? Tokens.accent : Tokens.border;
-                                        border-width: diag-focus.has-focus ? Tokens.focus-ring : 1px;
-                                        border-radius: Tokens.radius-control;
-                                        opacity: !root.hello-busy ? 1.0 : 0.6;
-                                        accessible-role: button;
-                                        accessible-label: root.hello-diag-btn-label;
-
-                                        diag-focus := FocusScope {
-                                            enabled: !root.hello-busy;
-                                            key-pressed(event) => {
-                                                if (event.text == Key.Return || event.text == " ") {
-                                                    root.save-hello-diag-clicked();
-                                                    accept
-                                                }
-                                                reject
-                                            }
-                                        }
-
-                                        TouchArea {
-                                            enabled: !root.hello-busy;
-                                            mouse-cursor: !root.hello-busy ? pointer : default;
-                                            clicked => {
-                                                root.save-hello-diag-clicked();
-                                            }
-                                        }
-
-                                        Text {
-                                            x: Tokens.space-xs;
-                                            width: parent.width - Tokens.space-xs * 2;
-                                            height: 100%;
-                                            text: root.hello-diag-btn-label;
-                                            color: Tokens.text;
-                                            font-size: Tokens.font-caption;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                            overflow: elide;
+                                    CyberButton {
+                                        width: 204px;
+                                        compact: true;
+                                        enabled: !root.hello-busy;
+                                        label: root.hello-diag-btn-label;
+                                        activated => {
+                                            root.save-hello-diag-clicked();
                                         }
                                     }
                                 }
@@ -2281,12 +2353,11 @@ export component ManagerWindow inherits Window {
                 }
             }
 
-            // Tab 2: Activity
+            // Tab 2: Activity (Always-dark cyberpunk terminal)
             VerticalLayout {
                 visible: root.active-tab == 2;
                 padding: Tokens.space-lg;
                 spacing: Tokens.space-md;
-                alignment: start;
 
                 HorizontalLayout {
                     spacing: Tokens.space-sm;
@@ -2295,100 +2366,192 @@ export component ManagerWindow inherits Window {
                         text: root.tab-activity-label;
                         color: Tokens.text;
                         font-size: Tokens.font-title;
-                        font-weight: 600;
+                        font-weight: 700;
+                        letter-spacing: Tokens.rtl ? 0px : 0.4px;
                         horizontal-stretch: 1;
-                        horizontal-alignment: Tokens.rtl ? right : left;
-                    }
-
-                    Rectangle {
-                        width: 110px;
-                        height: 32px;
-                        border-radius: Tokens.radius-control;
-                        background: clear-log-touch.pressed ? Tokens.border : Tokens.surface;
-                        border-color: Tokens.border;
-                        border-width: 1px;
-                        accessible-role: button;
-                        accessible-label: root.clear-log-label;
-
-                        clear-log-touch := TouchArea {
-                            clicked => {
-                                root.clear-activity();
-                            }
-                        }
-
-                        Text {
-                            text: root.clear-log-label;
-                            color: Tokens.danger;
-                            font-size: Tokens.font-caption;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-
-                if root.activity-rows.length == 0: Rectangle {
-                    height: 56px;
-                    background: Tokens.surface;
-                    border-color: Tokens.border;
-                    border-width: 1px;
-                    border-radius: Tokens.radius-control;
-
-                    Text {
-                        x: Tokens.space-md;
-                        width: parent.width - Tokens.space-md * 2;
-                        height: 100%;
-                        text: root.empty-log-label;
-                        color: Tokens.text-muted;
-                        font-size: Tokens.font-body;
                         vertical-alignment: center;
                         horizontal-alignment: Tokens.rtl ? right : left;
                     }
+
+                    CyberButton {
+                        width: 124px;
+                        compact: true;
+                        danger: true;
+                        label: root.clear-log-label;
+                        activated => {
+                            root.clear-activity();
+                        }
+                    }
                 }
 
-                Flickable {
+                // Terminal shell (always dark #0B0F0A with subtle green glow)
+                Rectangle {
                     vertical-stretch: 1;
-                    viewport-height: act-col.preferred-height;
+                    background: Tokens.term-bg;
+                    border-top-left-radius: Tokens.rtl ? Tokens.radius-card : Tokens.radius-nav-cut;
+                    border-top-right-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-card;
+                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-card : Tokens.radius-nav-cut;
+                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-card;
+                    border-color: Tokens.term-border;
+                    border-width: 1px;
+                    drop-shadow-offset-x: 0px;
+                    drop-shadow-offset-y: 8px;
+                    drop-shadow-blur: 18px;
+                    drop-shadow-color: Tokens.term-glow;
 
-                    act-col := VerticalLayout {
-                        width: parent.width;
-                        spacing: Tokens.space-xs;
-                        alignment: start;
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: Tokens.term-bg;
+                        border-top-left-radius: Tokens.rtl ? Tokens.radius-card : Tokens.radius-nav-cut;
+                        border-top-right-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-card;
+                        border-bottom-right-radius: Tokens.rtl ? Tokens.radius-card : Tokens.radius-nav-cut;
+                        border-bottom-left-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-card;
+                        clip: true;
 
-                        for row in root.activity-rows: Rectangle {
-                            height: 40px;
-                            background: Tokens.surface;
-                            border-color: Tokens.border;
-                            border-width: 1px;
-                            border-radius: Tokens.radius-control;
+                        VerticalLayout {
+                            // Terminal header bar (#122014)
+                            Rectangle {
+                                height: 36px;
+                                background: Tokens.term-header;
 
-                            HorizontalLayout {
-                                padding-left: Tokens.space-md;
-                                padding-right: Tokens.space-md;
-                                spacing: Tokens.space-sm;
+                                HorizontalLayout {
+                                    padding-left: Tokens.space-md;
+                                    padding-right: Tokens.space-md;
+                                    spacing: Tokens.space-sm;
 
-                                Text {
-                                    text: row.time;
-                                    color: Tokens.text-muted;
-                                    font-size: Tokens.font-caption;
-                                    vertical-alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+
+                                        Rectangle {
+                                            y: (parent.height - self.height) / 2;
+                                            width: 10px;
+                                            height: 10px;
+                                            border-radius: 5px;
+                                            background: Tokens.term-error;
+                                        }
+
+                                        Rectangle {
+                                            y: (parent.height - self.height) / 2;
+                                            width: 10px;
+                                            height: 10px;
+                                            border-radius: 5px;
+                                            background: Tokens.term-warn;
+                                        }
+
+                                        Rectangle {
+                                            y: (parent.height - self.height) / 2;
+                                            width: 10px;
+                                            height: 10px;
+                                            border-radius: 5px;
+                                            background: Tokens.term-text;
+                                        }
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.tab-activity-label;
+                                        color: Tokens.term-text;
+                                        font-family: Tokens.font-mono;
+                                        font-size: Tokens.font-term;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: Tokens.rtl ? right : left;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Tokens.term-border;
+                            }
+
+                            // Terminal body with static CRT scanlines
+                            Rectangle {
+                                vertical-stretch: 1;
+                                background: Tokens.term-bg;
+
+                                for line-idx in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]: Rectangle {
+                                    y: line-idx * 18px;
+                                    width: 100%;
+                                    height: 1px;
+                                    background: Tokens.term-scanline;
                                 }
 
-                                Text {
-                                    text: row.kind + ": " + row.target;
-                                    color: Tokens.text;
-                                    font-size: Tokens.font-body;
-                                    horizontal-stretch: 1;
-                                    overflow: elide;
-                                    vertical-alignment: center;
+                                if root.activity-rows.length == 0: Text {
+                                    x: Tokens.space-md;
+                                    y: Tokens.space-md;
+                                    width: parent.width - Tokens.space-md * 2;
+                                    text: root.empty-log-label;
+                                    color: Tokens.term-timestamp;
+                                    font-family: Tokens.font-mono;
+                                    font-size: Tokens.font-term;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: Tokens.rtl ? right : left;
                                 }
 
-                                Text {
-                                    text: row.result;
-                                    color: row.result == "denied" ? Tokens.danger : Tokens.accent;
-                                    font-size: Tokens.font-caption;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
+                                if root.activity-rows.length > 0: Flickable {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    viewport-height: act-col.preferred-height;
+
+                                    act-col := VerticalLayout {
+                                        width: parent.width;
+                                        padding-top: Tokens.space-xs;
+                                        padding-bottom: Tokens.space-xs;
+                                        alignment: start;
+
+                                        for row in root.activity-rows: Rectangle {
+                                            height: 34px;
+                                            background: Tokens.transparent;
+
+                                            HorizontalLayout {
+                                                padding-left: Tokens.space-md;
+                                                padding-right: Tokens.space-md;
+                                                spacing: Tokens.space-sm;
+
+                                                Text {
+                                                    text: row.time;
+                                                    color: Tokens.term-timestamp;
+                                                    font-family: Tokens.font-mono;
+                                                    font-size: Tokens.font-term;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                Text {
+                                                    text: row.kind + ": " + row.target;
+                                                    color: Tokens.term-text;
+                                                    font-family: Tokens.font-mono;
+                                                    font-size: Tokens.font-term;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                    vertical-alignment: center;
+                                                    horizontal-alignment: Tokens.rtl ? right : left;
+                                                }
+
+                                                Text {
+                                                    text: row.result;
+                                                    color: (row.result == "denied" || row.result == "error")
+                                                        ? Tokens.term-error
+                                                        : ((row.result == "locked" || row.result == "canceled" || row.result == "warn")
+                                                            ? Tokens.term-warn
+                                                            : Tokens.term-text);
+                                                    font-family: Tokens.font-mono;
+                                                    font-size: Tokens.font-term;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                y: parent.height - 1px;
+                                                x: Tokens.space-md;
+                                                width: parent.width - Tokens.space-md * 2;
+                                                height: 1px;
+                                                background: #39FF6A1A;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2407,7 +2570,8 @@ export component ManagerWindow inherits Window {
                     text: root.tab-limits-label;
                     color: Tokens.text;
                     font-size: Tokens.font-title;
-                    font-weight: 600;
+                    font-weight: 700;
+                    letter-spacing: Tokens.rtl ? 0px : 0.4px;
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
 
@@ -2425,20 +2589,22 @@ export component ManagerWindow inherits Window {
 
                     limits-col := VerticalLayout {
                         width: parent.width;
-                        spacing: Tokens.space-sm;
+                        padding: 6px;
+                        spacing: Tokens.space-gap;
                         alignment: start;
 
                         for item in [root.limits-admin, root.limits-safemode, root.limits-disk, root.limits-store, root.limits-hello]: Rectangle {
                             background: Tokens.surface;
-                            border-color: Tokens.border;
+                            border-color: Tokens.clay-highlight;
                             border-width: 1px;
-                            border-radius: Tokens.radius-control;
+                            border-radius: Tokens.radius-card;
+                            drop-shadow-offset-x: 6px;
+                            drop-shadow-offset-y: 6px;
+                            drop-shadow-blur: 16px;
+                            drop-shadow-color: Tokens.clay-shadow;
 
                             VerticalLayout {
-                                padding-left: Tokens.space-md;
-                                padding-right: Tokens.space-md;
-                                padding-top: Tokens.space-sm;
-                                padding-bottom: Tokens.space-sm;
+                                padding: Tokens.space-md;
 
                                 Text {
                                     text: item;
@@ -2529,6 +2695,40 @@ export component ManagerWindow inherits Window {
                 remove-row(path, pin) => { root.remove-hidden-clicked(path, pin); }
                 set-relock-policy(path, code) => { root.set-hidden-relock-policy(path, code); }
                 toggle-password-only(path, val) => { root.toggle-hidden-password-only(path, val); }
+            }
+            }
+
+            if (root.width >= 820px && Tokens.rtl): Rectangle {
+                width: 246px;
+                background: root.repaint-bg;
+
+                ManagerSidebar {
+                    x: 0px;
+                    y: Tokens.space-md;
+                    width: 230px;
+                    height: parent.height - Tokens.space-md * 2;
+                    window-title: root.window-title;
+                    active-tab: root.active-tab;
+                    tab-apps-label: root.tab-apps-label;
+                    tab-folders-label: root.tab-folders-label;
+                    tab-hidden-label: root.tab-hidden-label;
+                    tab-security-label: root.tab-security-label;
+                    tab-activity-label: root.tab-activity-label;
+                    tab-limits-label: root.tab-limits-label;
+                    theme-label: root.theme-label;
+                    select-tab(idx) => {
+                        root.active-tab = idx;
+                        root.tab-changed();
+                        if (idx == 2) {
+                            root.refresh-activity();
+                        } else if (idx == 4 || idx == 5) {
+                            root.refresh-folders();
+                        }
+                    }
+                    toggle-theme => {
+                        root.toggle-theme();
+                    }
+                }
             }
         }
     }

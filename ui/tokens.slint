@@ -1,65 +1,96 @@
-// Design tokens derived strictly from DESIGN.md
+// Design tokens derived strictly from DESIGN.md (Cyberpunk + Claymorphism)
 
 export global Tokens {
     in-out property <bool> dark-mode: false;
     in-out property <bool> rtl: false;
     in-out property <bool> reduced-motion: false;
 
-    // Colors (DESIGN.md section 2)
-    out property <color> bg: dark-mode ? #121413 : #F6F5F2;
-    out property <color> surface: dark-mode ? #1B1D1C : #FFFFFF;
-    out property <color> text: dark-mode ? #ECEBE6 : #16181D;
-    out property <color> text-muted: dark-mode ? #A3A8A2 : #5A5F6B;
-    out property <color> border: dark-mode ? #2E3230 : #D9D6CF;
-    out property <color> accent: dark-mode ? #4FD1B5 : #0B6B5D;
-    out property <color> on-accent: dark-mode ? #0A1A16 : #FFFFFF;
-    out property <color> danger: dark-mode ? #F2837B : #B3261E;
-    out property <color> warning: dark-mode ? #E5B04A : #8A5A00;
+    // Core palette (Light / Dark)
+    out property <color> bg: dark-mode ? #0E0F0C : #ECE8DF;
+    out property <color> surface: dark-mode ? #171914 : #F4F1EA;
+    out property <color> clay-pressed: dark-mode ? #11130E : #E4DFD4;
+    out property <color> clay-highlight: dark-mode ? #24271D : #FFFFFF;
+    out property <color> clay-shadow: dark-mode ? #050604 : #CFC9BA;
+    out property <color> text: dark-mode ? #F1F0E6 : #16160F;
+    out property <color> text-muted: dark-mode ? #8D8C7D : #6B6A5E;
+    out property <color> border: dark-mode ? #24271D : #CFC9BA;
+    out property <color> accent: dark-mode ? #D7FF3A : #FF4D2E;
+    out property <color> accent2: dark-mode ? #FF4D2E : #B6F000;
+    out property <color> accent-glow: dark-mode ? #D7FF3A66 : #FF4D2E66;
+    // High-contrast ink on accent buttons (meets WCAG AA in both light and dark modes)
+    out property <color> on-accent: dark-mode ? #0E0F0C : #16160F;
+    out property <color> danger: dark-mode ? #FF4D5E : #FF4D2E;
+    out property <color> warning: dark-mode ? #FFD23A : #8A5A00;
+    out property <color> transparent: #00000000;
 
-    // Typography (DESIGN.md section 3)
-    out property <string> font-family: rtl ? "Nirmala UI" : "Segoe UI Variable";
+    // Always-dark hacker terminal palette (Activity logs)
+    out property <color> term-bg: #0B0F0A;
+    out property <color> term-header: #122014;
+    out property <color> term-text: #39FF6A;
+    out property <color> term-warn: #FFD23A;
+    out property <color> term-error: #FF4D5E;
+    out property <color> term-timestamp: #6AA57A;
+    out property <color> term-border: #39FF6A55;
+    out property <color> term-glow: #39FF6A33;
+    out property <color> term-scanline: #00000038;
+
+    // Typography (system fallbacks; Urdu keeps Nirmala UI)
+    out property <string> font-family: rtl ? "Nirmala UI" : "Chakra Petch";
+    out property <string> font-mono: rtl ? "Nirmala UI" : "JetBrains Mono";
     out property <length> font-body: rtl ? 16px : 14px;
     out property <length> font-caption: rtl ? 14px : 12px;
     out property <length> font-title: rtl ? 22px : 20px;
-    out property <length> font-app-name: rtl ? 30px : 28px;
+    out property <length> font-app-name: rtl ? 28px : 24px;
+    out property <length> font-term: rtl ? 14px : 13px;
 
-    // Spacing & radii (DESIGN.md section 4)
+    // Spacing & asymmetric cyber-clay radii
     out property <length> space-xs: 4px;
     out property <length> space-sm: 8px;
     out property <length> space-md: 16px;
+    out property <length> space-gap: 20px;
     out property <length> space-lg: 24px;
-    out property <length> radius-control: 6px;
-    out property <length> radius-dialog: 8px;
+    out property <length> radius-control: 22px;
+    out property <length> radius-cut: 6px;
+    out property <length> radius-nav: 20px;
+    out property <length> radius-nav-cut: 6px;
+    out property <length> radius-card: 32px;
+    out property <length> radius-dialog: 32px;
+    out property <length> radius-sidebar: 40px;
+    out property <length> radius-sidebar-cut: 12px;
+    out property <length> radius-tile: 26px;
+    out property <length> radius-tile-cut: 8px;
     out property <length> min-target: 32px;
     out property <length> focus-ring: 2px;
 
-    // Lock screen fixed dialog dimensions (DESIGN.md sections 4 and 5.1)
+    // Lock screen fixed dialog dimensions (420x372)
     out property <length> lock-dialog-width: 420px;
     out property <length> lock-dialog-height: 372px;
-    out property <length> lock-shield-size: 64px;
+    out property <length> lock-shield-size: 54px;
     out property <length> lock-app-icon-size: 32px;
     out property <length> lock-input-height: 44px;
     out property <length> lock-button-height: 44px;
     out property <length> lock-close-size: 32px;
-    out property <length> lock-radius-dialog: 14px;
-    out property <length> lock-radius-control: 10px;
-    out property <length> lock-padding: 24px;
+    out property <length> lock-radius-dialog: 44px;
+    out property <length> lock-radius-cut: 12px;
+    out property <length> lock-radius-control: 22px;
+    out property <length> lock-padding: 18px;
 
-    // Lock popup palette sampled from docs/design/lock-popup-reference.png (owner-approved always-dark theme)
-    out property <color> lock-bg: #0F111D;
-    out property <color> lock-surface: #0B0B13;
-    out property <color> lock-border: #E07A16;
-    out property <color> lock-border-subtle: #2A2E42;
-    out property <color> lock-accent-from: #F9A61A;
-    out property <color> lock-accent-to: #ED8B0E;
-    out property <color> lock-on-accent: #0D0F18;
-    out property <color> lock-text: #F5F6F8;
-    out property <color> lock-text-muted: #9CA3B2;
-    out property <color> lock-danger: #F2837B;
-    out property <color> lock-glow: #F9A61A22;
-    out property <color> lock-streak: #F9A61A26;
-    out property <color> lock-transparent: #00000000;
+    // Lock popup palette mapped cleanly to Light/Dark clay tokens
+    out property <color> lock-bg: bg;
+    out property <color> lock-surface: surface;
+    out property <color> lock-pressed: clay-pressed;
+    out property <color> lock-border: border;
+    out property <color> lock-border-subtle: clay-highlight;
+    out property <color> lock-accent-from: accent;
+    out property <color> lock-accent-to: accent;
+    out property <color> lock-on-accent: on-accent;
+    out property <color> lock-text: text;
+    out property <color> lock-text-muted: text-muted;
+    out property <color> lock-danger: danger;
+    out property <color> lock-glow: accent-glow;
+    out property <color> lock-shadow: clay-shadow;
+    out property <color> lock-transparent: transparent;
 
-    // Motion (DESIGN.md section 7)
+    // Motion (state transitions <= 120ms, zero continuous loops)
     out property <duration> anim-duration: reduced-motion ? 0ms : 120ms;
 }

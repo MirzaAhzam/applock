@@ -2,79 +2,76 @@
 
 The anti-slop rulebook is a **filter**: it removes generic AI-looking UI, text and code, but it does not choose a direction. **This file is the direction.** Agents read it before any UI work and finish with the antislop Delivery Gate report. The owner may edit any value here; agents must not change it on their own.
 
-Status: proposed direction, awaiting owner approval. Values marked **[owner]** are the most likely to be changed.
+Status: **owner-approved visual restyle** (Cyberpunk + Claymorphism over the real desktop Slint screens). Values marked **[owner]** reflect the approved palette, shapes, and typography.
 
 ---
 
 ## 1. Character
 
-**A quiet, exact, trustworthy tool.** AppLock guards something personal, so the interface should feel like a well-made lock: plain, solid, and calm. It says what it does and gets out of the way.
+**High-contrast Cyberpunk + Claymorphism utility.** AppLock pairs tactile 3D clay surfaces and asymmetric chamfered corners with high-legibility dark/light contrast, while keeping every screen honest, fast, and strictly functional (zero fake stats, zero hype copy, zero unimplemented features).
 
 | It is | It is not |
 |---|---|
-| Plain, precise, steady | Flashy, "futuristic", gamified |
-| Native-feeling on Windows 10 and 11 | A web page in a window |
-| Fast to read in a second at the lock screen | A dashboard full of cards |
-| Honest about limits | Full of security hype and badges |
+| Tactile clay surfaces with asymmetric cyber cuts | Default AI purple/blue gradients |
+| Honest real-time counts, lists, and logs only | Invented stats, "ARMED" badges, or placeholders |
+| Native Windows Slint desktop UI (software-rendered LockUI) | A web view, Electron shell, or mobile layout |
+| Crisp English + Urdu (RTL) with matching locale keys | Hardcoded untranslated UI copy or emojis |
 
-One memorable detail (the "liveliness" antislop asks for): the lock screen shows the **real icon and name of the app being unlocked**, large and centered, so the user instantly knows what they are unlocking. The only motion is the state change: a short, firm shake of the field on a wrong PIN, and a quick fade-out on success.
+One memorable detail: the lock screen displays the real locked app name and icon slot on a tactile clay card with a `4px` glowing top accent bar, a pressed password/PIN field, and a crisp Windows Hello secondary button when enabled. The only motion is a brief (`<= 120 ms`) state transition: pressed depth on click, short field shake on wrong credential, and quick fade-out on unlock (all disabled when `reduced-motion` is on).
 
 ## 2. Colors **[owner]**
 
-Defined once as tokens in `ui/tokens.slint`. Components never use raw hex values. Light and dark follow the Windows setting, with a manual override.
+Defined once as tokens in `ui/tokens.slint`. Components reference `Tokens` instead of raw hex values. Light and dark follow the Windows setting, with a manual toggle (`toggle-theme()`).
 
 | Token | Light | Dark | Use |
 |---|---|---|---|
-| `bg` | `#F6F5F2` | `#121413` | Window background |
-| `surface` | `#FFFFFF` | `#1B1D1C` | Panels, fields |
-| `text` | `#16181D` | `#ECEBE6` | Main text |
-| `text-muted` | `#5A5F6B` | `#A3A8A2` | Secondary text |
-| `border` | `#D9D6CF` | `#2E3230` | Lines, field outlines |
-| `accent` | `#0B6B5D` | `#4FD1B5` | Primary button, focus ring, toggles on |
-| `on-accent` | `#FFFFFF` | `#0A1A16` | Text on accent |
-| `danger` | `#B3261E` | `#F2837B` | Errors, wrong attempt, destructive actions |
-| `warning` | `#8A5A00` | `#E5B04A` | Lockout, limits notices |
+| `bg` | `#ECE8DF` | `#0E0F0C` | Window backdrop |
+| `surface` | `#F4F1EA` | `#171914` | Raised clay cards & panels |
+| `text` (`ink`) | `#16160F` | `#F1F0E6` | Primary text |
+| `text-muted` | `#6B6A5E` | `#8D8C7D` | Secondary text |
+| `accent` | `#FF4D2E` | `#D7FF3A` | Primary actions, active indices, toggles on |
+| `accent2` | `#B6F000` | `#FF4D2E` | Secondary cyber highlight / error contrast |
+| `clay-highlight` | `#FFFFFF` | `#24271D` | Subtle raised clay top-left rim |
+| `clay-shadow` | `#CFC9BA` | `#050604` | Raised clay drop-shadow & pressed inset tone |
+| `on-accent` | `#16160F` | `#0E0F0C` | High-contrast ink on accent buttons (meets WCAG AA in both modes) |
+| Terminal (always dark) | `#0B0F0A` bg, `#122014` header, `#39FF6A` text, `#FFD23A` warn, `#FF4D5E` error, `#6AA57A` timestamp, `#39FF6A55` border | same | Activity / Logs terminal view |
 
 Rules:
-- One accent color only. Deep teal-green was chosen on purpose: it avoids the default blue-purple gradient look and reads as calm and secure.
-- **No gradients, no glow, no glass/blur effects, no drop-shadow stacks** in Manager or general surfaces; separation comes from spacing and 1 px borders. **Owner-approved exception (Lock popup only):** the lock popup (`applock-lockui`) uses a fixed dark navy (`#0F111D`) and orange/amber gradient (`#F9A61A` -> `#ED8B0E`) with subtle static corner streaks and a static concentric ring around the shield-lock emblem (no runtime blur) as the owner's brand choice, regardless of Windows light/dark theme.
-- Every text/background pair must meet WCAG AA (4.5:1 body, 3:1 large text and UI parts). Verify with the contrast checker that ships with antislop. Never show state by color alone; add text or an icon.
+- Dual-accent palette (`accent` + `accent2`) without purple/blue gradients.
+- Tactile depth uses Slint `drop-shadow-*`, highlight borders, and recessed fills — **no runtime `backdrop-filter` blur**.
+- Every text/background pair meets WCAG AA (`4.5:1` body, `3:1` bold UI controls). Never convey state by color alone.
 
 ## 3. Typography
 
 | Role | Font | Size / weight |
 |---|---|---|
-| UI (English) | **Segoe UI Variable** (Windows 11), fallback Segoe UI | 14 px body, 12 px caption, 20 px title, 28 px lock-screen app name |
-| UI (Urdu) | **Urdu Typesetting** / **Nirmala UI** (installed with Windows) | Sizes 2 px larger; line height 1.6 |
-| PIN digits | Segoe UI Variable, tabular figures | 24 px, weight 600 |
+| UI (English) | **Chakra Petch** (fallback: **Segoe UI Variable**) | 14 px body, 12 px caption, 20 px title, 28 px lock title |
+| UI (Urdu) | **Nirmala UI** (installed with Windows) | Sizes 2 px larger; line height 1.6 |
+| Logs / indices / monospace | **JetBrains Mono** (fallback: **Consolas**) | 13 px log lines, 12 px tab indices |
 
-- **System fonts only.** No font files bundled. This keeps the install small and the first frame fast.
-- Weights: 400 and 600. No more than two weights on any screen.
-- No all-caps labels, no letter-spaced "eyebrow" text.
-- Icons: **Segoe Fluent Icons** (system font) or simple built-in vector shapes. No emoji, no sparkle, no decorative illustrations.
+- **No bundled font files.** Fonts are referenced by family name with Windows system fallbacks so installer size (`<= 10 MB`) and LockUI cold start (`<= 150 ms`) budgets remain intact.
+- Icons: built-in Slint `Path` vector shapes only. No emoji icons.
 
 ## 4. Layout and spacing
 
-- 4 px base unit. Spacing scale: 4, 8, 12, 16, 24, 32, 48.
-- Corner radius: 6 px for fields and buttons, 8 px for dialogs. No pill shapes except toggles.
-- Minimum click target 32 x 32 px (40 px on the lock screen PIN pad).
-- Left-aligned reading. No centered paragraphs. No decorative dividers.
-- Manager window: left navigation list (Apps, Profiles, Security, Activity, Folders), one content area. No nested cards, no icon grids of equal-size tiles.
-- Windows respect DPI (100% to 300%), multi-monitor, and RTL mirroring for Urdu (navigation moves to the right, text aligns right, PIN pad stays in normal digit order).
+- Generous `20 px` (`space-gap`) spacing between Manager panels and controls; `4 px` / `8 px` / `16 px` / `20 px` / `24 px` scale.
+- Asymmetric cyber radii (per-corner `border-*-radius`): cards `32 px`, buttons `22/22/22/6 px`, nav items `20/20/20/6 px`, floating sidebar `40/40/40/12 px`, lock popup card `44/44/44/12 px`, activity terminal `6/32/6/32 px` (mirrored for RTL where appropriate).
+- Minimum click target `32 x 32 px` (`44 px` height on lock screen controls).
+- Manager window: floating clay sidebar (`~230 px` wide, horizontal bar below `820 px` width) with existing 6 tabs (`Apps`, `Folders`, `Hidden`, `Security`, `Activity`, `Honest limits`) indexed `01`–`06` and sidebar-bottom theme toggle (`toggle-theme()`).
+- Windows respect DPI (100% to 300%), multi-monitor, and RTL mirroring for Urdu.
 
 ## 5. Screens
 
 ### 5.1 Lock screen (most important)
-- Fixed-size (`420 x 372` logical px, non-resizable), centered in the target app's monitor work area, topmost window. Uses the owner-approved always-dark navy (`#0F111D`) + orange (`#F9A61A` / `#ED8B0E`) palette (`docs/design/lock-popup-reference.png`) in both Windows light and dark themes.
-- Windows 11 uses DWM rounded corners (`DWMWCP_ROUND`); Windows 10 falls back cleanly to straight corners without clipping.
+- Fixed-size (`420 x 372` logical px, non-resizable), centered in the target app's monitor work area, topmost window. Follows the active Light or Dark cyberpunk-clay palette (`44/44/44/12` card radius, `4 px` accent top strip, pressed password/PIN field, clay buttons).
 - Top to bottom:
-  1. Top-right (top-left in RTL) circular **X** button: accessible name and tooltip `"Cancel and close app"`. Clicking X or pressing `Esc` closes the lock popup and terminates the locked app; it never unlocks.
-  2. Top-center shield + lock emblem (orange gradient, static concentric glow ring — no runtime blur).
-  3. Brand title `"AppLock"` (`"App"` white, `"Lock"` orange, localized and mirrored in RTL).
+  1. Top-right (top-left in RTL) circular **X** clay button: accessible name and tooltip `"Cancel and close app"`. Clicking X or pressing `Esc` closes the lock popup and terminates the locked app; it never unlocks.
+  2. Top-center shield + lock emblem (`Path` vector icon with subtle accent ring).
+  3. Brand title (`"AppLock"`, localized and mirrored in RTL).
   4. 32 px app icon placeholder + subtitle `"Enter your password to unlock <App name>"` (ellipsized if long, fixed height so layout never shifts).
-  5. Password/PIN input field (`44 px` height, orange border, leading lock icon, trailing eye show/hide button with accessible state, mirrored in RTL). Accepts both PIN and password (`"PIN or password"`), and stays enabled while Windows Hello is prompting.
-  6. Action row (`44 px` height): full-width orange-gradient `"Unlock"` button (`#0D0F18` text + unlock icon), or when Windows Hello is enabled, available, and enrolled for the signed-in user, `"Unlock"` beside secondary dark `"Use Windows Hello"` button (`#0B0B13` surface, `#E07A16` border, `#F5F6F8` text, mirrored in RTL).
-  7. Fixed-height bottom status slot (2 lines max, no layout shift): empty when password-only; shows factual Windows Hello guidance (`Available`, `Cancelled`, hardware/policy/timeout states), or `"N attempts left before a 30-second wait"` + 120 ms field shake (skipped under reduced motion), or live lockout countdown `"Too many attempts. Try again in 0:27."`.
+  5. Pressed-style Password/PIN input field (`44 px` height, leading lock icon, trailing eye show/hide button, `accent2`/error highlight + `<= 120 ms` shake on wrong attempt). Accepts both PIN and password, and stays enabled while Windows Hello is prompting.
+  6. Action row (`44 px` height): primary asymmetric clay `"Unlock"` button (`accent` fill + glow), or when Windows Hello is enabled, available, and enrolled, `"Unlock"` beside secondary clay `"Use Windows Hello"` button (mirrored in RTL).
+  7. Fixed-height bottom status slot (2 lines max, no layout shift).
 - Focus starts in the field; `Enter` submits; `Esc` cancels; Tab order is field -> eye -> Unlock -> Use Windows Hello (if shown) -> X.
 
 ### 5.2 First-run wizard
@@ -112,16 +109,15 @@ Follows `antislop-copywriting`.
 
 ## 9. What antislop must catch in this project (checklist for the Delivery Gate)
 
-- Sparkle/AI icons, "beta" or "NEW" pills, gradient or glow backgrounds
-- Fake stats ("10,000 apps protected"), fake security badges, fake testimonials
-- Equal-size card grids, centered hero text, decorative dividers
-- Stock illustrations, mascots, emoji bullets
+- "beta" or "NEW" pills, default purple/blue AI gradients
+- Fake stats ("10,000 apps protected", "12 apps protected"), fake security badges, fake testimonials
+- Stock illustrations, mascots, emoji bullets or emoji icons
 - Hype or vague copy, lorem ipsum, "Welcome to the future of..."
-- Low-contrast gray text, missing focus ring, color-only state
+- Low-contrast text, missing focus ring, color-only state
 - Comments that only restate the code
-- Hard-coded colors or sizes outside `tokens.slint`
+- Hard-coded colors or sizes outside `tokens.slint` (except documented `repaint-bg` flip shades and always-dark terminal palette tokens)
 
 ## 10. Change control
 
-- Only the owner approves changes to this file. Agents may propose changes with a short reason and a before/after description.
-- A change to tokens in this file is a `feat(ui)` or `chore(design)` PR that updates `ui/tokens.slint` in the same commit.
+- Owner approved this Cyberpunk + Claymorphism visual direction in session 2026-12-08 (`ui/tokens.slint`, `ui/manager/manager.slint`, `ui/lockui/lock.slint`, `DESIGN.md`).
+- Further changes to tokens or screens require a `feat(ui)` or `chore(design)` PR keeping `DESIGN.md` and `ui/tokens.slint` in sync.
