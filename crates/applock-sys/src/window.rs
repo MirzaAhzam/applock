@@ -1013,7 +1013,7 @@ pub fn read_windows_apps_use_dark_theme() -> bool {
     )
 }
 
-/// Reads the user's explicit AppLock theme choice (`ThemeMode`: `1` = dark, `0` = light), if saved.
+/// Reads the user's explicit `AppLock` theme choice (`ThemeMode`: `1` = dark, `0` = light), if saved.
 #[must_use]
 pub fn read_saved_theme_override() -> Option<bool> {
     match read_hkcu_dword(APPLOCK_USER_SUBKEY, APPLOCK_THEME_MODE_VALUE) {
@@ -1024,8 +1024,13 @@ pub fn read_saved_theme_override() -> Option<bool> {
 }
 
 /// Persists the user's explicit theme toggle choice (`HKCU\Software\AppLock\ThemeMode`).
+#[must_use]
 pub fn save_theme_override(dark: bool) -> bool {
-    write_hkcu_dword(APPLOCK_USER_SUBKEY, APPLOCK_THEME_MODE_VALUE, u32::from(dark))
+    write_hkcu_dword(
+        APPLOCK_USER_SUBKEY,
+        APPLOCK_THEME_MODE_VALUE,
+        u32::from(dark),
+    )
 }
 
 /// Resolves theme precedence cleanly: CLI override > saved user override > Windows system theme.
@@ -1044,7 +1049,7 @@ pub const fn select_effective_dark_theme(
     system_dark
 }
 
-/// Resolves the effective dark-mode boolean for Manager and LockUI from CLI, HKCU override, or Windows theme.
+/// Resolves the effective dark-mode boolean for Manager and `LockUI` from CLI, HKCU override, or Windows theme.
 #[must_use]
 pub fn resolve_effective_dark_theme(cli_override: Option<bool>) -> bool {
     select_effective_dark_theme(
@@ -1364,9 +1369,6 @@ mod tests {
         unsafe {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr());
         }
-        assert_eq!(
-            read_hkcu_dword(temp_subkey, APPLOCK_THEME_MODE_VALUE),
-            None
-        );
+        assert_eq!(read_hkcu_dword(temp_subkey, APPLOCK_THEME_MODE_VALUE), None);
     }
 }
