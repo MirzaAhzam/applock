@@ -10,7 +10,7 @@ mod hello;
 
 use std::cell::RefCell;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,12 +22,14 @@ use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
 use applock_sys::vault_acl::{normalize_target_path, open_path_in_shell};
 use applock_sys::window::{
     activate_centered_dialog, configure_lock_overlay_hwnd, find_own_window_hwnd,
-    prepare_hwnd_for_hello_prompt, restore_lock_hwnd_topmost, WindowBounds,
+    hide_hwnd_for_hello_prompt, prepare_hwnd_for_hello_prompt, resolve_effective_dark_theme,
+    WindowBounds,
 };
 use hello::{
     evaluate_initial_hello_state, message_for_hello_state,
-    perform_hello_unlock_roundtrip_cancellable, HelloAuthenticator, HelloPromptGate,
-    HelloRoundtripResult, HelloUiState, ServiceHelloAuthenticator,
+    perform_hello_unlock_roundtrip_cancellable, HelloAuthenticator, HelloCapabilitySnapshot,
+    HelloPromptGate, HelloRoundtripResult, HelloUiState, InitialHelloPlan,
+    ServiceHelloAuthenticator,
 };
 
 const LOCK_DIALOG_WIDTH: i32 = 420;
@@ -106,7 +108,7 @@ struct CliArgs {
     app_name: String,
     pid: u32,
     lang: Language,
-    dark: bool,
+    dark: Option<bool>,
     bounds: Option<WindowBounds>,
     overlay_pipe: Option<String>,
     toggle_path: Option<String>,
@@ -122,7 +124,7 @@ impl Default for CliArgs {
             app_name: "App".to_string(),
             pid: 0,
             lang: Language::En,
-            dark: true,
+            dark: None,
             bounds: None,
             overlay_pipe: None,
             toggle_path: None,
@@ -171,8 +173,8 @@ where
                     };
                 }
             }
-            "--dark" => args.dark = true,
-            "--light" => args.dark = false,
+            "--dark" => args.dark = Some(true),
+            "--light" => args.dark = Some(false),
             "--x" => x = it.next().and_then(|v| v.parse::<i32>().ok()),
             "--y" => y = it.next().and_then(|v| v.parse::<i32>().ok()),
             "--width" => width = it.next().and_then(|v| v.parse::<i32>().ok()),
@@ -426,7 +428,7 @@ fn run_bench_m0_worker(with_hello: bool) -> ExitCode {
     };
     let args = CliArgs::default();
     let strings = LockStrings::load(args.lang);
-    configure_initial_window(&window, &args, &strings, None);
+    configure_initial_window(&window, &args, &strings, None, None);
     if with_hello {
         let _bg = thread::spawn(|| {
             let _ = ServiceHelloAuthenticator::for_app(0).query_capability();
@@ -512,11 +514,36 @@ fn configure_initial_window(
     window: &LockWindow,
     args: &CliArgs,
     strings: &LockStrings,
+    startup_hello: Option<StartupHelloDecision>,
     hello_shared: Option<Arc<HelloUiShared>>,
 ) {
     let tokens = window.global::<Tokens>();
-    tokens.set_dark_mode(args.dark);
+    tokens.set_dark_mode(resolve_effective_dark_theme(args.dark));
     tokens.set_rtl(args.lang.is_rtl());
+
+    if let Some(decision) = startup_hello {
+        window.set_hello_visible(decision.plan.button_visible);
+        match decision.roundtrip {
+            Some(result) => {
+                if let Some(ref shared) = hello_shared {
+                    let weak_init = window.as_weak();
+                    apply_hello_roundtrip_result(&weak_init, shared, window, result);
+                }
+            }
+            None => {
+                if decision.plan.ui_state != HelloUiState::Hidden
+                    && !window.get_busy()
+                    && !window.get_is_locked_out()
+                    && window.get_error_text().is_empty()
+                {
+                    window.set_status_is_error(decision.plan.ui_state != HelloUiState::Available);
+                    window.set_error_text(
+                        message_for_hello_state(decision.plan.ui_state, strings).into(),
+                    );
+                }
+            }
+        }
+    }
 
     let target_pt = target_center_point(args.bounds);
     let weak = window.as_weak();
@@ -525,10 +552,10 @@ fn configure_initial_window(
             .upgrade()
             .map_or(96, |w| dpi_from_scale_factor(w.window().scale_factor()));
         if let Some(hwnd) = find_own_window_hwnd() {
+            if let Some(shared) = hello_shared.as_ref() {
+                shared.cached_hwnd.store(hwnd, Ordering::Release);
+            }
             activate_centered_dialog(hwnd, target_pt, LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT, dpi);
-        }
-        if let Some(shared) = hello_shared {
-            spawn_hello_startup_probe(weak.clone(), shared);
         }
     });
 
@@ -646,53 +673,60 @@ struct HelloUiShared {
     auth: Arc<dyn HelloAuthenticator>,
     strings: LockStrings,
     target_pid: u32,
+    current_bounds: Arc<Mutex<Option<WindowBounds>>>,
+    cached_hwnd: AtomicIsize,
 }
 
 impl HelloUiShared {
     fn is_terminal(&self) -> bool {
         self.unlocked.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
     }
+
+    fn target_center(&self) -> Option<(i32, i32)> {
+        let bounds = self.current_bounds.lock().ok().and_then(|g| *g);
+        target_center_point(bounds)
+    }
 }
 
-fn spawn_hello_startup_probe(weak_ui: slint::Weak<LockWindow>, shared: Arc<HelloUiShared>) {
-    thread::spawn(move || {
-        let snap = shared.auth.query_capability();
-        let plan = evaluate_initial_hello_state(snap);
-        shared.auth.log_hello_event(
-            "lockui_hello_startup",
-            shared.target_pid,
-            if plan.button_visible {
-                "available"
-            } else {
-                "hidden_or_unavailable"
-            },
-            snap.diag_code,
-        );
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(w) = weak_ui.upgrade() else {
-                return;
-            };
-            if shared.is_terminal() {
-                return;
-            }
-            w.set_hello_visible(plan.button_visible);
-            if plan.ui_state != HelloUiState::Hidden
-                && !w.get_busy()
-                && !w.get_is_locked_out()
-                && w.get_error_text().is_empty()
-            {
-                w.set_status_is_error(plan.ui_state != HelloUiState::Available);
-                w.set_error_text(message_for_hello_state(plan.ui_state, &shared.strings).into());
-            }
-            if plan.button_visible
-                && !w.get_busy()
-                && !w.get_is_locked_out()
-                && shared.gate.claim_auto_prompt(plan.auto_prompt)
-            {
-                launch_hello_prompt(weak_ui, shared, &w);
-            }
-        });
-    });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartupHelloDecision {
+    plan: InitialHelloPlan,
+    roundtrip: Option<HelloRoundtripResult>,
+}
+
+fn run_startup_hello_sequence(
+    auth: &dyn HelloAuthenticator,
+    gate: &HelloPromptGate,
+    cancel: &Arc<AtomicBool>,
+    target_pid: u32,
+    prepare_foreground: fn(),
+) -> StartupHelloDecision {
+    let snap = auth.query_capability();
+    let plan = evaluate_initial_hello_state(snap);
+    auth.log_hello_event(
+        "lockui_hello_startup",
+        target_pid,
+        if plan.button_visible {
+            "available"
+        } else {
+            "hidden_or_unavailable"
+        },
+        snap.diag_code,
+    );
+    if plan.button_visible && plan.auto_prompt && gate.claim_auto_prompt(true) {
+        prepare_foreground();
+        let outcome = perform_hello_unlock_roundtrip_cancellable(auth, 0, target_pid, cancel);
+        gate.finish_prompt();
+        StartupHelloDecision {
+            plan,
+            roundtrip: Some(outcome),
+        }
+    } else {
+        StartupHelloDecision {
+            plan,
+            roundtrip: None,
+        }
+    }
 }
 
 fn launch_hello_prompt(
@@ -703,14 +737,17 @@ fn launch_hello_prompt(
     w.set_hello_busy(true);
     w.set_status_is_error(false);
     w.set_error_text(message_for_hello_state(HelloUiState::Prompting, &shared.strings).into());
-    let hwnd = find_own_window_hwnd().unwrap_or(0);
-    prepare_hwnd_for_hello_prompt(hwnd);
+    let hwnd = find_own_window_hwnd().unwrap_or_else(|| shared.cached_hwnd.load(Ordering::Acquire));
+    if hwnd != 0 {
+        shared.cached_hwnd.store(hwnd, Ordering::Release);
+    }
+    hide_hwnd_for_hello_prompt(hwnd);
     shared.hello_cancel.store(false, Ordering::Release);
 
     thread::spawn(move || {
         let result = perform_hello_unlock_roundtrip_cancellable(
             shared.auth.as_ref(),
-            hwnd,
+            0,
             shared.target_pid,
             &shared.hello_cancel,
         );
@@ -719,12 +756,29 @@ fn launch_hello_prompt(
             let Some(w) = weak_ui.upgrade() else {
                 return;
             };
-            restore_lock_hwnd_topmost(hwnd);
             w.set_hello_busy(false);
-            w.invoke_focus_pin_field();
             if shared.is_terminal() {
                 return;
             }
+            if matches!(result, HelloRoundtripResult::Unlocked) {
+                shared.unlocked.store(true, Ordering::Release);
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            let restore_hwnd = if hwnd != 0 {
+                hwnd
+            } else {
+                shared.cached_hwnd.load(Ordering::Acquire)
+            };
+            let dpi = dpi_from_scale_factor(w.window().scale_factor());
+            activate_centered_dialog(
+                restore_hwnd,
+                shared.target_center(),
+                LOCK_DIALOG_WIDTH,
+                LOCK_DIALOG_HEIGHT,
+                dpi,
+            );
+            w.invoke_focus_pin_field();
             apply_hello_roundtrip_result(&weak_ui, &shared, &w, result);
         });
     });
@@ -871,28 +925,11 @@ where
     F: Fn(&str) -> VerifyOutcome + Send + Sync + 'static,
 {
     let strings = LockStrings::load(args.lang);
-    let Ok(window) = LockWindow::new() else {
-        return ExitCode::FAILURE;
-    };
-    let current_bounds = Arc::new(Mutex::new(args.bounds.unwrap_or(WindowBounds {
-        left: 100,
-        top: 100,
-        width: LOCK_DIALOG_WIDTH,
-        height: LOCK_DIALOG_HEIGHT,
-    })));
+    let current_bounds = Arc::new(Mutex::new(args.bounds));
     let unlocked = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let hello_cancel = Arc::new(AtomicBool::new(false));
     let hello_gate = Arc::new(HelloPromptGate::new());
-
-    if let Some(pipe_name) = args.overlay_pipe.clone() {
-        spawn_overlay_listener(
-            &window,
-            pipe_name,
-            Arc::clone(&current_bounds),
-            Arc::clone(&hello_gate),
-        );
-    }
 
     let hello_shared = hello_target.map(|target| {
         let auth: Arc<dyn HelloAuthenticator> = match target {
@@ -907,10 +944,47 @@ where
             auth,
             strings: strings.clone(),
             target_pid: args.pid,
+            current_bounds: Arc::clone(&current_bounds),
+            cached_hwnd: AtomicIsize::new(0),
         })
     });
 
-    configure_initial_window(&window, args, &strings, hello_shared.clone());
+    let startup_decision = if let Some(ref shared) = hello_shared {
+        let decision = run_startup_hello_sequence(
+            shared.auth.as_ref(),
+            &shared.gate,
+            &shared.hello_cancel,
+            shared.target_pid,
+            || prepare_hwnd_for_hello_prompt(0),
+        );
+        if matches!(decision.roundtrip, Some(HelloRoundtripResult::Unlocked)) {
+            return ExitCode::SUCCESS;
+        }
+        Some(decision)
+    } else {
+        None
+    };
+
+    let Ok(window) = LockWindow::new() else {
+        return ExitCode::FAILURE;
+    };
+
+    if let Some(pipe_name) = args.overlay_pipe.clone() {
+        spawn_overlay_listener(
+            &window,
+            pipe_name,
+            Arc::clone(&current_bounds),
+            Arc::clone(&hello_gate),
+        );
+    }
+
+    configure_initial_window(
+        &window,
+        args,
+        &strings,
+        startup_decision,
+        hello_shared.clone(),
+    );
     wire_unlock_callbacks(
         &window,
         strings,
@@ -951,7 +1025,7 @@ where
 fn spawn_overlay_listener(
     window: &LockWindow,
     pipe_name: String,
-    bounds_state: Arc<Mutex<WindowBounds>>,
+    bounds_state: Arc<Mutex<Option<WindowBounds>>>,
     hello_gate: Arc<HelloPromptGate>,
 ) {
     let weak_win = window.as_weak();
@@ -975,17 +1049,22 @@ fn spawn_overlay_listener(
 
 fn apply_overlay_update(
     weak_win: &slint::Weak<LockWindow>,
-    bounds_state: &Arc<Mutex<WindowBounds>>,
+    bounds_state: &Arc<Mutex<Option<WindowBounds>>>,
     hello_gate: &Arc<HelloPromptGate>,
     update: OverlayUpdate,
 ) {
     let visible = update.visibility == WindowVisibility::Visible;
-    let _ = bounds_state;
     let target_pt = if update.rect.width > 0 && update.rect.height > 0 {
-        Some((
-            update.rect.x.saturating_add(update.rect.width / 2),
-            update.rect.y.saturating_add(update.rect.height / 2),
-        ))
+        let next_bounds = WindowBounds {
+            left: update.rect.x,
+            top: update.rect.y,
+            width: update.rect.width,
+            height: update.rect.height,
+        };
+        if let Ok(mut guard) = bounds_state.lock() {
+            *guard = Some(next_bounds);
+        }
+        target_center_point(Some(next_bounds))
     } else {
         None
     };
@@ -1051,7 +1130,7 @@ mod tests {
         assert_eq!(parsed.app_name, "WhatsApp");
         assert_eq!(parsed.pid, 4242);
         assert_eq!(parsed.lang, Language::Ur);
-        assert!(parsed.dark);
+        assert_eq!(parsed.dark, Some(true));
         assert_eq!(
             parsed.bounds,
             Some(WindowBounds {
@@ -1081,8 +1160,10 @@ mod tests {
         assert_eq!(parsed.app_name, "App");
         assert_eq!(parsed.pid, 0);
         assert_eq!(parsed.lang, Language::En);
-        assert!(!parsed.dark);
+        assert_eq!(parsed.dark, Some(false));
         assert!(parsed.bounds.is_none());
+        let default_args = CliArgs::default();
+        assert_eq!(default_args.dark, None);
     }
 
     #[test]
@@ -1213,5 +1294,115 @@ mod tests {
         let folder_flag = parse_args(["--unlock-all-folders".to_string()]);
         assert!(folder_flag.unlock_all_paths);
         assert_eq!(folder_flag.unlock_all_mode, Some(false));
+    }
+
+    #[test]
+    fn sequential_startup_hello_runs_before_window_and_falls_back_on_cancel() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockHelloAuth {
+            snap: HelloCapabilitySnapshot,
+            outcome: applock_sys::hello::HelloSignOutcome,
+        }
+
+        impl HelloAuthenticator for MockHelloAuth {
+            fn query_capability(&self) -> HelloCapabilitySnapshot {
+                self.snap
+            }
+            fn begin_challenge(&self, _target_pid: u32) -> hello::HelloBeginResult {
+                hello::HelloBeginResult::Challenge {
+                    challenge: [7_u8; 32],
+                    algorithm: 1,
+                }
+            }
+            fn sign_challenge(
+                &self,
+                hwnd: isize,
+                _challenge: &[u8],
+            ) -> applock_sys::hello::HelloSignOutcome {
+                assert_eq!(hwnd, 0);
+                self.outcome.clone()
+            }
+            fn complete_challenge(
+                &self,
+                _target_pid: u32,
+                _challenge: [u8; 32],
+                _algorithm: u8,
+                outcome_tag: u8,
+                _signature: &[u8],
+            ) -> hello::HelloCompleteResult {
+                if outcome_tag == applock_ipc::HELLO_OUTCOME_SIGNED {
+                    hello::HelloCompleteResult::Allowed
+                } else {
+                    hello::HelloCompleteResult::Rejected { code: 400 }
+                }
+            }
+            fn log_hello_event(&self, _step: &str, _target_pid: u32, _result: &str, _code: i32) {}
+        }
+
+        static FG_COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn count_fg() {
+            FG_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let active_snap = HelloCapabilitySnapshot {
+            service_status: hello::HelloServiceStatus::Active {
+                auto_prompt: true,
+                algorithm: 1,
+            },
+            key_credential_supported: Some(true),
+            consent_availability: Some(0),
+            diag_code: 0,
+        };
+
+        // 1. Hello auto-prompt succeeds -> returns Unlocked so LockWindow never opens.
+        let gate_ok = HelloPromptGate::new();
+        let cancel_ok = Arc::new(AtomicBool::new(false));
+        let auth_ok = MockHelloAuth {
+            snap: active_snap,
+            outcome: applock_sys::hello::HelloSignOutcome::Signed {
+                signature: vec![1, 2, 3],
+                detected_algorithm: Some(1),
+            },
+        };
+        let dec_ok = run_startup_hello_sequence(&auth_ok, &gate_ok, &cancel_ok, 42, count_fg);
+        assert_eq!(dec_ok.roundtrip, Some(HelloRoundtripResult::Unlocked));
+        assert!(!gate_ok.is_in_flight());
+        assert!(FG_COUNT.load(Ordering::Relaxed) >= 1);
+
+        // 2. Hello cancelled -> returns Cancelled state so LockWindow opens with retry button.
+        let gate_cancel = HelloPromptGate::new();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let auth_cancel = MockHelloAuth {
+            snap: active_snap,
+            outcome: applock_sys::hello::HelloSignOutcome::Cancelled { hresult: -2 },
+        };
+        let dec_cancel =
+            run_startup_hello_sequence(&auth_cancel, &gate_cancel, &cancel_flag, 42, count_fg);
+        assert!(dec_cancel.plan.button_visible);
+        assert_eq!(
+            dec_cancel.roundtrip,
+            Some(HelloRoundtripResult::State {
+                ui_state: HelloUiState::Cancelled,
+                hide_button: false,
+            })
+        );
+        assert!(!gate_cancel.is_in_flight());
+
+        // 3. Hello disabled/not registered -> skips Hello prompt cleanly so LockWindow opens directly.
+        let gate_off = HelloPromptGate::new();
+        let cancel_off = Arc::new(AtomicBool::new(false));
+        let auth_off = MockHelloAuth {
+            snap: HelloCapabilitySnapshot {
+                service_status: hello::HelloServiceStatus::NotRegistered,
+                key_credential_supported: None,
+                consent_availability: None,
+                diag_code: 0,
+            },
+            outcome: applock_sys::hello::HelloSignOutcome::Cancelled { hresult: 0 },
+        };
+        let dec_off = run_startup_hello_sequence(&auth_off, &gate_off, &cancel_off, 42, count_fg);
+        assert!(!dec_off.plan.button_visible);
+        assert_eq!(dec_off.roundtrip, None);
     }
 }
