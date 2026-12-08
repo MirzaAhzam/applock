@@ -23,6 +23,8 @@ pub struct LockedApp {
     pub mode: LockMode,
     /// When `true`, Windows Hello is skipped and master PIN/password is required (`v9+`).
     pub require_password_only: bool,
+    /// When `true`, lock enforcement is active; `false` keeps the entry in the protected list (`v10+`).
+    pub enabled: bool,
 }
 
 /// In-memory rules evaluator used on the hot decision path (zero disk/network I/O).
@@ -33,12 +35,14 @@ pub struct RuleEngine {
 }
 
 impl RuleEngine {
-    /// Builds a `RuleEngine` from configured locked apps.
+    /// Builds a `RuleEngine` from configured locked apps (skipping paused entries with `enabled == false`).
     #[must_use]
     pub fn from_apps(apps: &[LockedApp]) -> Self {
         let mut rules = HashMap::with_capacity(apps.len());
         for app in apps {
-            rules.insert(app.app_id.to_ascii_lowercase(), app.mode);
+            if app.enabled {
+                rules.insert(app.app_id.to_ascii_lowercase(), app.mode);
+            }
         }
         Self {
             rules,
@@ -145,6 +149,11 @@ const MULTI_PROCESS_EXES: &[&str] = &[
     "ms-teams.exe",
     "slack.exe",
     "code.exe",
+    "cursor.exe",
+    "antigravity.exe",
+    "windsurf.exe",
+    "zed.exe",
+    "electron.exe",
     "spotify.exe",
     "telegram.exe",
     "whatsapp.exe",
@@ -156,6 +165,30 @@ const MULTI_PROCESS_EXES: &[&str] = &[
     "steam.exe",
     "steamwebhelper.exe",
     "epicgameslauncher.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "onenote.exe",
+    "outlook.exe",
+    "acrobat.exe",
+    "acrord32.exe",
+    "vlc.exe",
+    "blender.exe",
+    "obs64.exe",
+    "zoom.exe",
+    "webex.exe",
+    "update.exe",
+];
+
+/// Sibling filenames indicating a Chromium, Electron, or `WebView2` runtime directory.
+pub const MULTIPROCESS_RUNTIME_MARKERS: &[&str] = &[
+    "chrome_elf.dll",
+    "msedge_elf.dll",
+    "icudtl.dat",
+    "resources.pak",
+    "webview2loader.dll",
+    "libcef.dll",
+    "electron.exe",
 ];
 
 /// Returns `true` if `app_id` is a critical Windows system/host/self executable
@@ -222,16 +255,25 @@ mod tests {
                 app_id: "notepad.exe".to_string(),
                 mode: LockMode::Always,
                 require_password_only: false,
+                enabled: true,
             },
             LockedApp {
                 app_id: "msedge.exe".to_string(),
                 mode: LockMode::Grace { seconds: 300 },
                 require_password_only: true,
+                enabled: true,
+            },
+            LockedApp {
+                app_id: "paused.exe".to_string(),
+                mode: LockMode::Always,
+                require_password_only: false,
+                enabled: false,
             },
         ];
         let mut engine = RuleEngine::from_apps(&apps);
 
         assert!(!engine.should_lock("calc.exe", 1000));
+        assert!(!engine.should_lock("paused.exe", 1000));
         assert!(engine.should_lock("Notepad.exe", 1000));
         assert!(engine.should_lock("msedge.exe", 1000));
 
@@ -292,6 +334,9 @@ mod tests {
         );
         assert_eq!(classify_app("explorer.exe", None), AppCategory::Explorer);
         assert_eq!(classify_app("msedge.exe", None), AppCategory::MultiProcess);
+        assert_eq!(classify_app("cursor.exe", None), AppCategory::MultiProcess);
+        assert_eq!(classify_app("winword.exe", None), AppCategory::MultiProcess);
+        assert_eq!(classify_app("acrobat.exe", None), AppCategory::MultiProcess);
         assert_eq!(
             classify_app(
                 "Notepad.exe",

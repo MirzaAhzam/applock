@@ -1,7 +1,7 @@
 # AppLock Codemap
 
 ## Crates & Key Files
-- `crates/applock-core`: Rules, DPAPI config (`v9`), Argon2id auth, unified `authenticator.rs`, lockout, activity & diagnostic logs.
+- `crates/applock-core`: Rules, DPAPI config (`v10`), Argon2id auth, unified `authenticator.rs`, lockout, activity & diagnostic logs.
   - `auth.rs`: Argon2id password/PIN hashing and constant-time comparison.
   - `config.rs`: Atomic DPAPI config storage with last-known-good fallback (`FR-TAMP-04`).
   - `lockout.rs`: Escalating wrong-attempt lockout state machine (`FR-AUTH-04`).
@@ -23,6 +23,7 @@
 - **Credential system:** `crates/applock-core/src/auth.rs` (Argon2id + `subtle` constant-time verify), `crates/applock-core/src/lockout.rs` (lockout), `crates/applock-core/src/config.rs` (DPAPI storage), verified solely in `crates/applock-service/src/main.rs`.
 
 ## Recent Work
+- App unlock crash/lag/self-suspend hardening & Manager bulk Lock all / Unlock all (`v10` config): expanded multi-process classification + cached Chromium/Electron/CEF/WebView2 runtime markers, anti-double-suspend `(pid, start_key)` tracking, child-first/parent-last process tree resume + post-unlock suspended-thread watchdog (`NtQuerySystemInformation`), auxiliary/splash window hide & 1.2s settle guards in `applock-agent`, and `ListProtectedAppsStatus`/`BulkSetProtectedApps`/`HelloBulkUnlockApps` powering the credential/Hello-gated `"Lock all"` / `"Unlock all"` control in Manager (`en`/`ur`).
 - Windows Hello hardening, `FR-TAMP-05` IPC client verification & diagnostics: `SM_REMOTESESSION` RDP fallback, `IAsyncInfo::Cancel()` on popup close/password unlock, client (`1.2s`) & service (`8/10s` HTTP `429`) Hello rate-limits, shared `is_hello_allowed_for_target`, PID+SID+same-dir+`WinVerifyTrust` pipe ACL checks, LockUI crash-retry unit coverage, and Manager/CLI `"Save Hello diagnostic"` (`--hello-diag`) secret-free export.
 - Manager Windows Hello setup & per-item password-only policy (`v9` config): Security tab live hardware/key status, WinBio fingerprint count when available, password-gated Enable/Disable/Re-register & auto-prompt toggle, `ms-settings:` shortcuts + honest note, `require_password_only` policy on apps/folders/hidden enforced in service & LockUI.
 - Lock popup Windows Hello (`v8` config + `hello_auto_prompt`): async startup check, `hello.rs` `HelloAuthenticator` challenge-response flow, Win32 foreground/TOPMOST yield + `IInitializeWithWindow`, `420x372` `"Use Windows Hello"` button & 10 en/ur states, password/Esc coexistence, and LockUI `--bench-m0`.

@@ -22,9 +22,9 @@ use applock_sys::notifications::NotificationPrivacyGuard;
 use applock_sys::pipe::{PipeClient, EVENT_PIPE_NAME, PIPE_NAME};
 use applock_sys::process::{
     current_cpu_time_100ns, current_private_memory_bytes, graceful_close_then_terminate,
-    hide_process_windows, is_process_alive, query_image_path, query_process_start_key,
-    resume_process, show_process_windows, show_user_notice, terminate_process,
-    try_acquire_singleton,
+    has_visible_process_window, hide_process_windows, is_process_alive, query_image_path,
+    query_process_start_key, resume_process, show_process_windows, show_user_notice,
+    terminate_process, try_acquire_singleton,
 };
 use applock_sys::timer::{wait_event_or_timer, SyncEvent, WaitOutcome, WaitableTimer};
 use applock_sys::vault_acl::{
@@ -53,11 +53,14 @@ struct WindowOwnerRecord {
 
 type WindowOwnerMap = Arc<Mutex<HashMap<isize, WindowOwnerRecord>>>;
 
+const UNLOCK_SETTLE_DURATION: Duration = Duration::from_millis(1200);
+
 #[derive(Debug, Clone)]
 struct UnlockedApp {
     start_key: u64,
     hwnds: HashSet<isize>,
     keys: Vec<String>,
+    unlocked_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -69,7 +72,14 @@ struct UnlockedTracker {
 impl UnlockedTracker {
     #[cfg(test)]
     fn mark_unlocked(&mut self, pid: u32, is_explorer: bool, hwnds: &[isize], keys: Vec<String>) {
-        self.mark_unlocked_with_key(pid, 0, is_explorer, hwnds, keys);
+        self.mark_unlocked_with_key_at(
+            pid,
+            0,
+            is_explorer,
+            hwnds,
+            keys,
+            Instant::now() - UNLOCK_SETTLE_DURATION - Duration::from_millis(50),
+        );
     }
 
     fn mark_unlocked_with_key(
@@ -79,6 +89,18 @@ impl UnlockedTracker {
         is_explorer: bool,
         hwnds: &[isize],
         keys: Vec<String>,
+    ) {
+        self.mark_unlocked_with_key_at(pid, start_key, is_explorer, hwnds, keys, Instant::now());
+    }
+
+    fn mark_unlocked_with_key_at(
+        &mut self,
+        pid: u32,
+        start_key: u64,
+        is_explorer: bool,
+        hwnds: &[isize],
+        keys: Vec<String>,
+        now: Instant,
     ) {
         if is_explorer {
             for &h in hwnds {
@@ -99,7 +121,9 @@ impl UnlockedTracker {
             start_key,
             hwnds: HashSet::new(),
             keys: Vec::new(),
+            unlocked_at: now,
         });
+        entry.unlocked_at = now;
         if entry.start_key == 0 && start_key != 0 {
             entry.start_key = start_key;
         }
@@ -144,27 +168,49 @@ impl UnlockedTracker {
         }
     }
 
+    #[cfg(test)]
     fn relock_pid(&mut self, pid: u32) -> Option<Vec<String>> {
         self.pids.remove(&pid).map(|a| a.keys)
     }
 
-    fn relock_hwnd(&mut self, hwnd: isize) -> Option<Vec<String>> {
+    fn handle_window_hide<V>(
+        &mut self,
+        hwnd: isize,
+        fallback_pid: u32,
+        now: Instant,
+        mut pid_has_visible_window: V,
+    ) -> Option<Vec<String>>
+    where
+        V: FnMut(u32) -> bool,
+    {
         if self.explorer_hwnds.remove(&hwnd) {
             return Some(vec!["explorer.exe".to_string()]);
         }
         let matched_pid = self
             .pids
             .iter()
-            .find_map(|(&pid, app)| app.hwnds.contains(&hwnd).then_some(pid));
-        if let Some(pid) = matched_pid {
-            if let Some(app) = self.pids.get_mut(&pid) {
-                app.hwnds.remove(&hwnd);
-                if app.hwnds.is_empty() {
-                    return self.pids.remove(&pid).map(|a| a.keys);
-                }
+            .find_map(|(&pid, app)| app.hwnds.contains(&hwnd).then_some(pid))
+            .or_else(|| (fallback_pid != 0 && self.pids.contains_key(&fallback_pid)).then_some(fallback_pid))?;
+        let (should_remove, past_settle) = {
+            let app = self.pids.get_mut(&matched_pid)?;
+            let was_tracked = app.hwnds.remove(&hwnd);
+            let past_settle = now.duration_since(app.unlocked_at) >= UNLOCK_SETTLE_DURATION;
+            if !was_tracked {
+                // Closing an untracked splash/menu/tooltip must never relock a live visible app.
+                let empty_and_hidden = past_settle && !pid_has_visible_window(matched_pid);
+                (empty_and_hidden, past_settle)
+            } else {
+                (app.hwnds.is_empty(), past_settle)
             }
+        };
+        if !should_remove {
+            return None;
         }
-        None
+        if !past_settle || pid_has_visible_window(matched_pid) {
+            // App still has a live visible window (e.g. splash -> main HWND transition).
+            return None;
+        }
+        self.pids.remove(&matched_pid).map(|a| a.keys)
     }
 
     fn invalidate_all(&mut self) -> Vec<Vec<String>> {
@@ -172,27 +218,47 @@ impl UnlockedTracker {
         self.pids.drain().map(|(_, app)| app.keys).collect()
     }
 
+    #[cfg(test)]
     fn prune_invisible<F, P>(
         &mut self,
-        mut is_visible: F,
-        mut is_alive_pid: P,
+        is_visible: F,
+        is_alive_pid: P,
     ) -> Vec<(u32, Vec<String>)>
     where
         F: FnMut(isize) -> bool,
         P: FnMut(u32) -> bool,
     {
+        self.prune_invisible_at(Instant::now(), is_visible, is_alive_pid, |_| false)
+    }
+
+    fn prune_invisible_at<F, P, V>(
+        &mut self,
+        now: Instant,
+        mut is_visible: F,
+        mut is_alive_pid: P,
+        mut pid_has_visible_window: V,
+    ) -> Vec<(u32, Vec<String>)>
+    where
+        F: FnMut(isize) -> bool,
+        P: FnMut(u32) -> bool,
+        V: FnMut(u32) -> bool,
+    {
         self.explorer_hwnds.retain(|&h| is_visible(h));
         let mut expired = Vec::new();
         let mut to_remove = Vec::new();
         for (&pid, app) in &mut self.pids {
+            if !is_alive_pid(pid) {
+                to_remove.push(pid);
+                continue;
+            }
+            if now.duration_since(app.unlocked_at) < UNLOCK_SETTLE_DURATION {
+                continue;
+            }
             if app.hwnds.is_empty() {
-                if !is_alive_pid(pid) {
-                    to_remove.push(pid);
-                }
                 continue;
             }
             app.hwnds.retain(|&h| is_visible(h));
-            if app.hwnds.is_empty() {
+            if app.hwnds.is_empty() && !pid_has_visible_window(pid) {
                 to_remove.push(pid);
             }
         }
@@ -1133,7 +1199,14 @@ fn reconcile_hidden_unlocked_apps(
 ) {
     let expired = unlocked_tracker
         .lock()
-        .map(|mut t| t.prune_invisible(is_window_alive_and_visible, is_pid_alive_any))
+        .map(|mut t| {
+            t.prune_invisible_at(
+                Instant::now(),
+                is_window_alive_and_visible,
+                is_pid_alive_any,
+                has_visible_process_window,
+            )
+        })
         .unwrap_or_default();
     if expired.is_empty() {
         return;
@@ -1166,48 +1239,47 @@ fn relock_on_hide_event(
     ev: &applock_sys::winevent::WindowEvent,
     exe_name: &str,
 ) {
-    let mut keys_to_mask: Vec<String> = Vec::new();
-    let mut is_explorer_relock = exe_name.eq_ignore_ascii_case("explorer.exe");
+    let orig = hwnd_to_pid
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&ev.hwnd));
+    let mut is_explorer_relock = exe_name.eq_ignore_ascii_case("explorer.exe")
+        || orig
+            .as_ref()
+            .is_some_and(|o| o.exe_name.eq_ignore_ascii_case("explorer.exe"));
+    let fallback_pid = orig.as_ref().map_or(ev.pid, |o| o.pid);
+    let now = Instant::now();
 
-    if let Ok(mut tracker) = unlocked_tracker.lock() {
-        if let Some(keys) = tracker.relock_hwnd(ev.hwnd) {
-            keys_to_mask.extend(keys);
-        }
-        if !is_explorer_relock {
-            if let Some(keys) = tracker.relock_pid(ev.pid) {
-                keys_to_mask.extend(keys);
-            }
-        }
-    }
-
-    if let Ok(mut map) = hwnd_to_pid.lock() {
-        if let Some(orig) = map.remove(&ev.hwnd) {
-            if orig.exe_name.eq_ignore_ascii_case("explorer.exe") {
-                is_explorer_relock = true;
-            } else if orig.pid != ev.pid {
-                if let Ok(mut tracker) = unlocked_tracker.lock() {
-                    if let Some(keys) = tracker.relock_pid(orig.pid) {
-                        keys_to_mask.extend(keys);
-                    }
-                }
-            }
-            if !keys_to_mask.is_empty() && !is_explorer_relock {
-                keys_to_mask.push(orig.exe_name);
-                if let Some(pkg) = uwp_package_prefix_from_path(&orig.image_path) {
-                    keys_to_mask.push(pkg);
-                }
-            }
-        }
-    }
+    let mut keys_to_mask: Vec<String> = unlocked_tracker
+        .lock()
+        .ok()
+        .and_then(|mut tracker| {
+            tracker.handle_window_hide(ev.hwnd, fallback_pid, now, has_visible_process_window)
+        })
+        .unwrap_or_default();
 
     if keys_to_mask.is_empty() {
         return;
     }
+    if keys_to_mask
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case("explorer.exe"))
+    {
+        is_explorer_relock = true;
+    }
+    if let Some(orig) = orig {
+        if !is_explorer_relock {
+            keys_to_mask.push(orig.exe_name);
+            if let Some(pkg) = uwp_package_prefix_from_path(&orig.image_path) {
+                keys_to_mask.push(pkg);
+            }
+        }
+    }
     if !is_explorer_relock {
-        queue_service_relock(ev.pid, &keys_to_mask);
+        queue_service_relock(fallback_pid, &keys_to_mask);
         emit_agent_diag(
             "hide_event",
-            ev.pid,
+            fallback_pid,
             exe_name,
             uwp_package_prefix_from_path(&ev.image_path).as_deref(),
             strategy_name(exe_name),
@@ -1742,9 +1814,14 @@ fn unlock_active_instance(
                 g.unmask_app(key);
             }
         }
-        let _ = resume_process(pid);
-        for &ep in extra_pids {
-            let _ = resume_process(ep);
+        // Resume helper/child processes first, root process last.
+        for &ep in extra_pids.iter().rev() {
+            if ep != 0 && ep != pid {
+                let _ = resume_process(ep);
+            }
+        }
+        if pid != 0 {
+            let _ = resume_process(pid);
         }
     }
     show_process_windows(hidden_hwnds);
@@ -1921,6 +1998,7 @@ fn run_lockui_retry_loop(
             }
             None | Some(LockUiOutcome::UnexpectedExit) => {
                 if !is_explorer && !is_pid_alive_any(pid) {
+                    queue_service_relock(pid, matched_keys);
                     let _ = active_overlays.lock().map(|mut g| g.remove(&overlay_key));
                     return;
                 }
@@ -2269,5 +2347,72 @@ mod tests {
         let (due_final, rem) = tracker.pop_due(t0 + Duration::from_secs(10));
         assert_eq!(due_final, vec![r"D:\Vault\Secret".to_string()]);
         assert_eq!(rem, None);
+    }
+
+    #[test]
+    fn auxiliary_window_hide_does_not_relock_live_visible_app() {
+        let mut tracker = UnlockedTracker::default();
+        let t0 = Instant::now();
+        tracker.mark_unlocked_with_key_at(
+            8080,
+            12_345,
+            false,
+            &[1001],
+            vec!["discord.exe".to_string()],
+            t0,
+        );
+        let after_settle = t0 + UNLOCK_SETTLE_DURATION + Duration::from_millis(50);
+        // Untracked popup/tooltip HWND 9999 closing must NOT relock while app still has visible windows.
+        assert_eq!(
+            tracker.handle_window_hide(9999, 8080, after_settle, |_| true),
+            None
+        );
+        assert!(tracker.is_unlocked(8080, 1001, false));
+
+        // Even closing tracked HWND 1001 during splash->main transition stays unlocked if another visible HWND exists.
+        assert_eq!(
+            tracker.handle_window_hide(1001, 8080, after_settle, |_| true),
+            None
+        );
+        assert!(tracker.is_unlocked(8080, 1002, false));
+
+        // Once the final tracked window closes AND no visible window remains for the PID, relock cleanly.
+        assert_eq!(
+            tracker.handle_window_hide(1002, 8080, after_settle, |_| false),
+            Some(vec!["discord.exe".to_string()])
+        );
+        assert!(!tracker.is_unlocked(8080, 1002, false));
+    }
+
+    #[test]
+    fn prune_invisible_respects_post_unlock_settle_window() {
+        let mut tracker = UnlockedTracker::default();
+        let t0 = Instant::now();
+        tracker.mark_unlocked_with_key_at(
+            9090,
+            55_555,
+            false,
+            &[2001],
+            vec!["obsidian.exe".to_string()],
+            t0,
+        );
+        // Immediately after unlock, ShowWindowAsync may not have completed on frame 1.
+        let early = tracker.prune_invisible_at(
+            t0 + Duration::from_millis(200),
+            |_| false,
+            |_| true,
+            |_| false,
+        );
+        assert!(early.is_empty());
+        assert!(tracker.is_unlocked(9090, 2001, false));
+
+        // After settle window, if all windows are invisible/closed, it relocks.
+        let late = tracker.prune_invisible_at(
+            t0 + UNLOCK_SETTLE_DURATION + Duration::from_millis(100),
+            |_| false,
+            |_| true,
+            |_| false,
+        );
+        assert_eq!(late, vec![(9090, vec!["obsidian.exe".to_string()])]);
     }
 }

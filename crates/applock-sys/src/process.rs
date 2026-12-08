@@ -29,13 +29,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MB_OK, MB_TOPMOST, SW_HIDE, SW_SHOW,
 };
 
-use crate::window::close_app_window_hwnd;
+use std::ffi::c_void;
+use crate::window::{close_app_window_hwnd, is_window_cloaked};
 use crate::{to_wide_null, WinError};
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtSuspendProcess(process_handle: HANDLE) -> NTSTATUS;
     fn NtResumeProcess(process_handle: HANDLE) -> NTSTATUS;
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> NTSTATUS;
 }
 
 /// RAII guard holding a named Windows mutex for single-instance processes.
@@ -555,6 +562,182 @@ unsafe extern "system" fn hide_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     1
 }
 
+/// Returns `true` if `pid` currently owns at least one visible, non-cloaked top-level window.
+#[must_use]
+pub fn has_visible_process_window(pid: u32) -> bool {
+    struct VisibleSearch {
+        pid: u32,
+        found: bool,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut VisibleSearch);
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &raw mut win_pid);
+        if win_pid == state.pid && IsWindowVisible(hwnd) != 0 && !is_window_cloaked(hwnd as isize) {
+            state.found = true;
+            return 0;
+        }
+        1
+    }
+
+    if pid == 0 {
+        return false;
+    }
+    let mut state = VisibleSearch { pid, found: false };
+    // SAFETY: `state` is a valid stack struct live for the duration of `EnumWindows`.
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), (&raw mut state) as LPARAM);
+    }
+    state.found
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UnicodeStringNt {
+    length: u16,
+    maximum_length: u16,
+    buffer: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SystemProcessInfoNt {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeStringNt,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    handle_count: u32,
+    session_id: u32,
+    unique_process_key: usize,
+    peak_virtual_size: usize,
+    virtual_size: usize,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_page_count: usize,
+    read_operation_count: i64,
+    write_operation_count: i64,
+    other_operation_count: i64,
+    read_transfer_count: i64,
+    write_transfer_count: i64,
+    other_transfer_count: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SystemThreadInfoNt {
+    kernel_time: i64,
+    user_time: i64,
+    create_time: i64,
+    wait_time: u32,
+    start_address: usize,
+    unique_process: usize,
+    unique_thread: usize,
+    priority: i32,
+    base_priority: i32,
+    context_switches: u32,
+    thread_state: u32,
+    wait_reason: u32,
+}
+
+/// Checks via `NtQuerySystemInformation(SystemProcessInformation)` whether all live threads of
+/// `pid` are in `Waiting` (`5`) with wait reason `Suspended` (`5`).
+///
+/// Returns `Some(true)` if `pid` exists with at least one thread and every thread is suspended,
+/// `Some(false)` if any thread is not suspended, or `None` if `pid` was not found or query failed.
+#[must_use]
+pub fn is_process_suspended(pid: u32) -> Option<bool> {
+    const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1_073_741_820; // 0xC0000004
+    const KTHREAD_STATE_WAITING: u32 = 5;
+    const KWAIT_REASON_SUSPENDED: u32 = 5;
+
+    if pid == 0 {
+        return None;
+    }
+    let mut cap: usize = 256 * 1024;
+    let mut buf = Vec::<u8>::new();
+    for _ in 0..5 {
+        buf.resize(cap, 0);
+        let len_u32 = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let mut needed: u32 = 0;
+        // SAFETY: `buf` is a writable allocation of `len_u32` bytes for `NtQuerySystemInformation`.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                len_u32,
+                &raw mut needed,
+            )
+        };
+        if status >= 0 {
+            let mut offset: usize = 0;
+            let proc_sz = size_of::<SystemProcessInfoNt>();
+            let thread_sz = size_of::<SystemThreadInfoNt>();
+            while let Some(header_slice) = buf.get(offset..offset.saturating_add(proc_sz)) {
+                // SAFETY: `header_slice` is at least `size_of::<SystemProcessInfoNt>()` bytes.
+                let info = unsafe { ptr::read_unaligned(header_slice.as_ptr().cast::<SystemProcessInfoNt>()) };
+                if info.unique_process_id == pid as usize {
+                    let count = usize::try_from(info.number_of_threads).unwrap_or(0);
+                    if count == 0 {
+                        return Some(false);
+                    }
+                    let mut threads_offset = offset.saturating_add(proc_sz);
+                    let mut saw_thread = false;
+                    for _ in 0..count {
+                        let Some(ts) = buf.get(threads_offset..threads_offset.saturating_add(thread_sz)) else {
+                            return None;
+                        };
+                        // SAFETY: `ts` is `size_of::<SystemThreadInfoNt>()` bytes.
+                        let th = unsafe { ptr::read_unaligned(ts.as_ptr().cast::<SystemThreadInfoNt>()) };
+                        saw_thread = true;
+                        if th.thread_state != KTHREAD_STATE_WAITING
+                            || th.wait_reason != KWAIT_REASON_SUSPENDED
+                        {
+                            return Some(false);
+                        }
+                        threads_offset = threads_offset.saturating_add(thread_sz);
+                    }
+                    return Some(saw_thread);
+                }
+                if info.next_entry_offset == 0 {
+                    break;
+                }
+                let step = usize::try_from(info.next_entry_offset).unwrap_or(0);
+                if step == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(step);
+            }
+            return None;
+        }
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return None;
+        }
+        cap = usize::try_from(needed)
+            .unwrap_or(cap)
+            .saturating_add(64 * 1024)
+            .min(32 * 1024 * 1024);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +754,22 @@ mod tests {
         assert!(query_parent_pid(pid).is_some());
         assert_eq!(collect_process_tree(pid).first().copied(), Some(pid));
         assert!(is_process_elevated(pid).is_some());
+        assert_eq!(is_process_suspended(0), None);
+        assert_eq!(is_process_suspended(pid), Some(false));
+    }
+
+    #[test]
+    fn suspend_and_resume_update_nt_thread_suspend_state() {
+        let Ok(pid) = launch_hidden_command("cmd /c ping -n 4 127.0.0.1 > nul") else {
+            return;
+        };
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        if is_process_alive(pid) {
+            assert!(suspend_process(pid).is_ok());
+            assert_eq!(is_process_suspended(pid), Some(true));
+            assert!(resume_process(pid).is_ok());
+            assert_eq!(is_process_suspended(pid), Some(false));
+        }
+        let _ = terminate_process(pid);
     }
 }

@@ -24,7 +24,8 @@ const CONFIG_VERSION_V5: u16 = 5;
 const CONFIG_VERSION_V6: u16 = 6;
 const CONFIG_VERSION_V7: u16 = 7;
 const CONFIG_VERSION_V8: u16 = 8;
-const CONFIG_VERSION: u16 = 9;
+const CONFIG_VERSION_V9: u16 = 9;
+const CONFIG_VERSION: u16 = 10;
 const MAX_TAMPER_LOG_BYTES: u64 = 256 * 1024;
 
 /// Default auto-relock duration in minutes for newly locked/hidden vault items.
@@ -223,6 +224,7 @@ impl AppConfig {
                 }
             }
             out.push(u8::from(app.require_password_only));
+            out.push(u8::from(app.enabled));
         }
         let path_count =
             u32::try_from(self.locked_paths.len()).map_err(|_| CoreError::CorruptConfig)?;
@@ -364,15 +366,21 @@ fn decode_locked_apps(cur: &mut &[u8], version: u16) -> Result<Vec<LockedApp>, C
             }
             _ => return Err(CoreError::CorruptConfig),
         };
-        let require_password_only = if version >= CONFIG_VERSION {
+        let require_password_only = if version >= CONFIG_VERSION_V9 {
             read_bool(cur)?
         } else {
             false
+        };
+        let enabled = if version >= CONFIG_VERSION {
+            read_bool(cur)?
+        } else {
+            true
         };
         locked_apps.push(LockedApp {
             app_id,
             mode,
             require_password_only,
+            enabled,
         });
     }
     Ok(locked_apps)
@@ -449,7 +457,7 @@ fn decode_locked_paths(cur: &mut &[u8], version: u16) -> Result<Vec<LockedPath>,
         } else {
             RelockPolicy::default()
         };
-        let unlock_policy = if version >= CONFIG_VERSION {
+        let unlock_policy = if version >= CONFIG_VERSION_V9 {
             PathUnlockPolicy::from_bool(read_bool(cur)?)
         } else {
             PathUnlockPolicy::AllowHello
@@ -839,6 +847,7 @@ mod tests {
                 app_id: "notepad.exe".to_string(),
                 mode: LockMode::Grace { seconds: 60 },
                 require_password_only: true,
+                enabled: true,
             }],
             locked_paths: vec![LockedPath {
                 path: r"C:\Users\Test\SecretFolder".to_string(),
@@ -1231,13 +1240,15 @@ mod tests {
         assert!(dir.join("config.bin.v8.bak").exists());
 
         migrated_v8.locked_apps[0].require_password_only = true;
+        migrated_v8.locked_apps[0].enabled = false;
         migrated_v8.locked_paths[0].unlock_policy = PathUnlockPolicy::PasswordOnly;
         save_atomic(&cfg_path, &migrated_v8)?;
-        let ConfigLoadOutcome::Loaded(reloaded_v9) = load_with_marker(&cfg_path, true)? else {
+        let ConfigLoadOutcome::Loaded(reloaded_v10) = load_with_marker(&cfg_path, true)? else {
             return Err(CoreError::CorruptConfig);
         };
-        assert!(reloaded_v9.locked_apps[0].require_password_only);
-        assert!(reloaded_v9.locked_paths[0].unlock_policy.is_password_only());
+        assert!(reloaded_v10.locked_apps[0].require_password_only);
+        assert!(!reloaded_v10.locked_apps[0].enabled);
+        assert!(reloaded_v10.locked_paths[0].unlock_policy.is_password_only());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

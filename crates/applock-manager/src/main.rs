@@ -15,11 +15,14 @@ mod hello;
 
 use applock_core::rules::is_critical_system_app;
 use applock_i18n::{Language, LockStrings, ManagerStrings};
-use applock_ipc::{Request, Response};
+use applock_ipc::{
+    Request, Response, HELLO_OUTCOME_CANCELLED_OR_ERROR, HELLO_OUTCOME_SIGNED,
+};
 use applock_sys::apps::{
     browse_exe_dialog, enumerate_installed_apps, extract_icon_rgba, DiscoveredApp,
 };
 use applock_sys::crypto::fill_random;
+use applock_sys::hello::{sign_hello_challenge_for_hwnd, HelloSignOutcome};
 use applock_sys::pipe::{PipeClient, PIPE_NAME};
 use applock_sys::vault_acl::{
     browse_any_file_dialog, browse_folder_dialog, browse_save_text_dialog,
@@ -37,6 +40,40 @@ use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecM
 struct AppLockCache {
     modes: HashMap<String, u64>,
     pw_only: HashSet<String>,
+    protected_apps: HashMap<String, bool>,
+}
+
+fn protected_app_counts(cache: &AppLockCache) -> (i32, i32) {
+    let mut total = 0_i32;
+    let mut locked = 0_i32;
+    for (id, &enabled) in &cache.protected_apps {
+        if is_critical_system_app(id) {
+            continue;
+        }
+        total = total.saturating_add(1);
+        if enabled {
+            locked = locked.saturating_add(1);
+        }
+    }
+    if total == 0 && !cache.modes.is_empty() {
+        for id in cache.modes.keys() {
+            if !is_critical_system_app(id) {
+                total = total.saturating_add(1);
+                locked = locked.saturating_add(1);
+            }
+        }
+    }
+    (total, locked)
+}
+
+fn is_bulk_hello_eligible(hello_registered: bool, cache: &AppLockCache) -> bool {
+    if !hello_registered {
+        return false;
+    }
+    !cache
+        .protected_apps
+        .iter()
+        .any(|(id, &enabled)| enabled && cache.pw_only.contains(id))
 }
 
 #[allow(
@@ -225,14 +262,28 @@ fn build_app_entries(
         }
     }
 
-    let mut custom_locked: Vec<(&String, &u64)> = cache
-        .modes
-        .iter()
-        .filter(|(id, _)| !seen.contains(*id))
-        .collect();
-    custom_locked.sort_by(|a, b| a.0.cmp(b.0));
-    for (id, &secs) in custom_locked {
-        let unsafe_to_lock = is_critical_system_app(id);
+    let mut custom_entries: Vec<(String, bool, u64)> = if cache.protected_apps.is_empty() {
+        cache
+            .modes
+            .iter()
+            .filter(|(id, _)| !seen.contains(*id))
+            .map(|(id, &secs)| (id.clone(), true, secs))
+            .collect()
+    } else {
+        cache
+            .protected_apps
+            .iter()
+            .filter(|(id, _)| !seen.contains(*id))
+            .map(|(id, &enabled)| (id.clone(), enabled, cache.modes.get(id).copied().unwrap_or(0)))
+            .collect()
+    };
+    custom_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (id, enabled, secs) in custom_entries {
+        let unsafe_to_lock = is_critical_system_app(&id);
+        let locked = !unsafe_to_lock && enabled;
+        if locked_only && !locked {
+            continue;
+        }
         if q.is_empty() || id.to_ascii_lowercase().contains(&q) {
             entries.push(AppEntry {
                 id: id.as_str().into(),
@@ -240,11 +291,11 @@ fn build_app_entries(
                 path: id.as_str().into(),
                 icon: Image::default(),
                 has_icon: false,
-                locked: !unsafe_to_lock,
+                locked,
                 unsafe_to_lock,
                 grace_seconds: i32::try_from(secs).unwrap_or(0),
                 mode_label: format_mode_label(secs).into(),
-                require_password_only: !unsafe_to_lock && cache.pw_only.contains(id),
+                require_password_only: locked && cache.pw_only.contains(&id),
             });
         }
     }
@@ -322,8 +373,13 @@ fn apply_strings(window: &ManagerWindow, lang: Language) {
     window.set_relock_30m_label(mgr_s.relock_30m.into());
     window.set_relock_60m_label(mgr_s.relock_60m.into());
     window.set_relock_never_label(mgr_s.relock_never.into());
-    window.set_password_only_label(mgr_s.hello_require_password_item.into());
-    window.set_limits_hello(mgr_s.limits_hello.into());
+    window.set_password_only_label(mgr_s.hello_require_password_item.clone().into());
+    window.set_limits_hello(mgr_s.limits_hello.clone().into());
+    window.set_lock_all_label(mgr_s.lock_all_apps.clone().into());
+    window.set_unlock_all_label(mgr_s.unlock_all_apps.clone().into());
+    window.set_bulk_confirm_btn_label(mgr_s.bulk_confirm_btn.clone().into());
+    window.set_bulk_cancel_btn_label(mgr_s.bulk_cancel_btn.clone().into());
+    window.set_bulk_hello_btn_label(mgr_s.bulk_hello_btn.clone().into());
 }
 
 fn apply_hello_strings(window: &ManagerWindow, mgr_s: &ManagerStrings) {
@@ -379,7 +435,28 @@ fn fetch_locked_apps() -> AppLockCache {
         }
     }
 
-    AppLockCache { modes, pw_only }
+    let mut protected_apps = HashMap::new();
+    let mut prot_nonce = [0_u8; 16];
+    if fill_random(&mut prot_nonce).is_ok() {
+        if let Some(Response::ProtectedAppsStatus {
+            nonce: r_nonce,
+            apps,
+        }) = send_ipc(&Request::ListProtectedAppsStatus { nonce: prot_nonce })
+        {
+            if r_nonce == prot_nonce {
+                protected_apps = apps
+                    .into_iter()
+                    .map(|(id, enabled)| (id.to_ascii_lowercase(), enabled))
+                    .collect();
+            }
+        }
+    }
+
+    AppLockCache {
+        modes,
+        pw_only,
+        protected_apps,
+    }
 }
 
 fn trigger_full_repaint(w: &ManagerWindow) {
@@ -435,6 +512,10 @@ fn apply_fetched_locked_apps(
     if let Ok(mut guard) = locked_cache.lock() {
         (*guard).clone_from(locked);
     }
+    let (total, locked_count) = protected_app_counts(locked);
+    window.set_protected_total_count(total);
+    window.set_protected_locked_count(locked_count);
+    window.set_bulk_hello_available(is_bulk_hello_eligible(window.get_hello_registered(), locked));
     let locked_only = window.get_filter_locked_only();
     let entries =
         DISCOVERED_APPS.with(|cell| build_app_entries(&cell.borrow(), locked, query, locked_only));
@@ -450,10 +531,11 @@ fn refresh_app_model(window: &ManagerWindow, locked_cache: &Arc<Mutex<AppLockCac
 fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<AppLockCache>>) {
     window.set_loading_apps(true);
     let weak_bg = window.as_weak();
-    let _ = locked_cache;
+    let lock_bg = Arc::clone(locked_cache);
 
     thread::spawn(move || {
         let raw_apps: Vec<DiscoveredApp> = enumerate_installed_apps();
+        let locked = fetch_locked_apps();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
                 let rows: Vec<AppRowState> = raw_apps
@@ -471,18 +553,7 @@ fn start_async_discovery(window: &ManagerWindow, locked_cache: &Arc<Mutex<AppLoc
                     *cell.borrow_mut() = rows;
                 });
                 w.set_loading_apps(false);
-                let locked = fetch_locked_apps();
-                let locked_only = w.get_filter_locked_only();
-                let entries = DISCOVERED_APPS.with(|cell| {
-                    build_app_entries(
-                        &cell.borrow(),
-                        &locked,
-                        w.get_search_query().as_str(),
-                        locked_only,
-                    )
-                });
-                w.set_apps(ModelRc::new(VecModel::from(entries)));
-                trigger_full_repaint(&w);
+                apply_fetched_locked_apps(&w, &lock_bg, &locked, w.get_search_query().as_str());
             }
         });
     });
@@ -663,7 +734,237 @@ fn spawn_app_state_update<F>(
     });
 }
 
-fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<AppLockCache>>) {
+fn format_bulk_apps_status(
+    mgr_s: &ManagerStrings,
+    lock_s: &LockStrings,
+    locked: bool,
+    resp: Option<Response>,
+    expected_nonce: [u8; 16],
+) -> (bool, bool, String) {
+    match resp {
+        Some(Response::BulkAppsResult {
+            nonce: r_nonce,
+            ok: true,
+            changed_count,
+            failed_apps,
+            ..
+        }) if r_nonce == expected_nonce => {
+            if failed_apps.is_empty() {
+                let prefix = if locked {
+                    &mgr_s.bulk_locked_ok
+                } else {
+                    &mgr_s.bulk_unlocked_ok
+                };
+                (true, false, format!("{prefix} {changed_count}"))
+            } else {
+                (
+                    true,
+                    true,
+                    format!("{} {}", mgr_s.bulk_partial_fail, failed_apps.join(", ")),
+                )
+            }
+        }
+        Some(Response::BulkAppsResult {
+            nonce: r_nonce,
+            ok: false,
+            lockout_remaining_secs,
+            failed_apps,
+            ..
+        }) if r_nonce == expected_nonce => {
+            if !failed_apps.is_empty() && lockout_remaining_secs == 0 {
+                (
+                    false,
+                    true,
+                    format!("{} {}", mgr_s.bulk_partial_fail, failed_apps.join(", ")),
+                )
+            } else {
+                (
+                    false,
+                    true,
+                    format_credential_fail(lock_s, lockout_remaining_secs),
+                )
+            }
+        }
+        Some(Response::Error {
+            nonce: r_nonce,
+            code: 403,
+        }) if r_nonce == expected_nonce => (false, true, lock_s.wrong_credential.clone()),
+        _ => (false, true, mgr_s.err_service_offline.clone()),
+    }
+}
+
+fn run_bulk_apps_set_async(
+    weak: &slint::Weak<ManagerWindow>,
+    locked_cache: &Arc<Mutex<AppLockCache>>,
+    lang: Language,
+    locked: bool,
+    secret: Vec<u8>,
+) {
+    let Some(w) = weak.upgrade() else {
+        return;
+    };
+    if w.get_bulk_busy() {
+        return;
+    }
+    w.set_bulk_busy(true);
+    w.set_bulk_status("".into());
+    w.set_bulk_is_error(false);
+    let weak_bg = weak.clone();
+    let lock_bg = Arc::clone(locked_cache);
+    thread::spawn(move || {
+        let mgr_s = ManagerStrings::load(lang);
+        let lock_s = LockStrings::load(lang);
+        let mut nonce = [0_u8; 16];
+        let (ok, is_err, msg) = if fill_random(&mut nonce).is_ok() {
+            let resp = send_ipc(&Request::BulkSetProtectedApps {
+                nonce,
+                locked,
+                secret,
+            });
+            format_bulk_apps_status(&mgr_s, &lock_s, locked, resp, nonce)
+        } else {
+            (false, true, mgr_s.err_io)
+        };
+        let latest = fetch_locked_apps();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                w.set_bulk_busy(false);
+                if ok {
+                    w.set_bulk_confirm_open(false);
+                }
+                w.set_bulk_pin_input("".into());
+                w.set_bulk_is_error(is_err);
+                w.set_bulk_status(msg.into());
+                apply_fetched_locked_apps(&w, &lock_bg, &latest, w.get_search_query().as_str());
+            }
+        });
+    });
+}
+
+fn run_bulk_unlock_hello_async(
+    weak: &slint::Weak<ManagerWindow>,
+    locked_cache: &Arc<Mutex<AppLockCache>>,
+    lang: Language,
+) {
+    let Some(w) = weak.upgrade() else {
+        return;
+    };
+    if w.get_bulk_busy() {
+        return;
+    }
+    let hwnd = find_own_window_hwnd().unwrap_or(0);
+    if hwnd != 0 {
+        prepare_hwnd_for_hello_prompt(hwnd);
+    }
+    w.set_bulk_busy(true);
+    w.set_bulk_status("".into());
+    w.set_bulk_is_error(false);
+    let weak_bg = weak.clone();
+    let lock_bg = Arc::clone(locked_cache);
+    thread::spawn(move || {
+        let mgr_s = ManagerStrings::load(lang);
+        let lock_s = LockStrings::load(lang);
+        let mut nonce = [0_u8; 16];
+        let (ok, is_err, msg) = match (
+            fill_random(&mut nonce).ok(),
+            send_ipc(&Request::HelloBegin {
+                nonce,
+                target_pid: 0,
+            }),
+        ) {
+            (
+                Some(()),
+                Some(Response::HelloChallenge {
+                    nonce: r_nonce,
+                    challenge,
+                    algorithm,
+                    ..
+                }),
+            ) if r_nonce == nonce => {
+                let sign_out = sign_hello_challenge_for_hwnd(hwnd, &challenge);
+                let mut done_nonce = [0_u8; 16];
+                let _ = fill_random(&mut done_nonce);
+                match sign_out {
+                    HelloSignOutcome::Signed {
+                        signature,
+                        detected_algorithm,
+                    } => {
+                        let resp = send_ipc(&Request::HelloBulkUnlockApps {
+                            nonce: done_nonce,
+                            challenge,
+                            algorithm: detected_algorithm.unwrap_or(algorithm),
+                            outcome_tag: HELLO_OUTCOME_SIGNED,
+                            signature,
+                        });
+                        format_bulk_apps_status(&mgr_s, &lock_s, false, resp, done_nonce)
+                    }
+                    HelloSignOutcome::Cancelled { .. } => {
+                        let _ = send_ipc(&Request::HelloBulkUnlockApps {
+                            nonce: done_nonce,
+                            challenge,
+                            algorithm,
+                            outcome_tag: HELLO_OUTCOME_CANCELLED_OR_ERROR,
+                            signature: Vec::new(),
+                        });
+                        (false, true, lock_s.hello_status_cancelled)
+                    }
+                    HelloSignOutcome::KeyNotFoundOrInvalid { .. } => {
+                        let _ = send_ipc(&Request::HelloBulkUnlockApps {
+                            nonce: done_nonce,
+                            challenge,
+                            algorithm,
+                            outcome_tag: HELLO_OUTCOME_CANCELLED_OR_ERROR,
+                            signature: Vec::new(),
+                        });
+                        (false, true, lock_s.hello_status_key_invalid)
+                    }
+                    HelloSignOutcome::Failed { .. } => {
+                        let _ = send_ipc(&Request::HelloBulkUnlockApps {
+                            nonce: done_nonce,
+                            challenge,
+                            algorithm,
+                            outcome_tag: HELLO_OUTCOME_CANCELLED_OR_ERROR,
+                            signature: Vec::new(),
+                        });
+                        (false, true, lock_s.hello_status_service_timeout)
+                    }
+                }
+            }
+            (_, Some(Response::CredentialResult { lockout_remaining_secs, .. })) => (
+                false,
+                true,
+                format_credential_fail(&lock_s, lockout_remaining_secs),
+            ),
+            (
+                _,
+                Some(Response::Error {
+                    code: 403 | 404,
+                    ..
+                }),
+            ) => (false, true, lock_s.hello_status_key_invalid),
+            _ => (false, true, mgr_s.err_service_offline),
+        };
+        let latest = fetch_locked_apps();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak_bg.upgrade() {
+                w.set_bulk_busy(false);
+                if ok {
+                    w.set_bulk_confirm_open(false);
+                    w.set_bulk_pin_input("".into());
+                }
+                w.set_bulk_is_error(is_err);
+                w.set_bulk_status(msg.into());
+                apply_fetched_locked_apps(&w, &lock_bg, &latest, w.get_search_query().as_str());
+            }
+        });
+    });
+}
+
+fn wire_apps_callbacks(
+    window: &ManagerWindow,
+    current_lang: &Rc<Cell<Language>>,
+    locked_cache: &Arc<Mutex<AppLockCache>>,
+) {
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
     window.on_search_changed(move |query| {
@@ -759,6 +1060,81 @@ fn wire_apps_callbacks(window: &ManagerWindow, locked_cache: &Arc<Mutex<AppLockC
         spawn_app_state_update(&weak, &lock_ref, move || {
             send_set_app_password_only(&normalized, require_pw)
         });
+    });
+
+    let weak = window.as_weak();
+    let lock_ref = Arc::clone(locked_cache);
+    let lang_cell = Rc::clone(current_lang);
+    window.on_bulk_toggle_apps_clicked(move || {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        if w.get_bulk_busy() {
+            return;
+        }
+        let lang = lang_cell.get();
+        let mgr_s = ManagerStrings::load(lang);
+        let (total, locked_count) = lock_ref
+            .lock()
+            .map_or((0, 0), |guard| protected_app_counts(&guard));
+        if total == 0 {
+            w.set_bulk_confirm_open(false);
+            w.set_bulk_is_error(false);
+            w.set_bulk_status(mgr_s.bulk_empty_hint.into());
+            trigger_full_repaint(&w);
+            return;
+        }
+        if locked_count < total {
+            w.set_bulk_confirm_open(false);
+            w.set_bulk_pin_input("".into());
+            run_bulk_apps_set_async(&weak, &lock_ref, lang, true, Vec::new());
+        } else {
+            w.set_bulk_confirm_prompt(format!("{} {total}", mgr_s.bulk_confirm_prefix).into());
+            w.set_bulk_pin_input("".into());
+            w.set_bulk_status("".into());
+            w.set_bulk_is_error(false);
+            if let Ok(guard) = lock_ref.lock() {
+                w.set_bulk_hello_available(is_bulk_hello_eligible(w.get_hello_registered(), &guard));
+            }
+            w.set_bulk_confirm_open(true);
+            trigger_full_repaint(&w);
+        }
+    });
+
+    let weak = window.as_weak();
+    let lock_ref = Arc::clone(locked_cache);
+    let lang_cell = Rc::clone(current_lang);
+    window.on_bulk_unlock_confirm_submitted(move |secret| {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        let lang = lang_cell.get();
+        let lock_s = LockStrings::load(lang);
+        if secret.is_empty() {
+            w.set_bulk_is_error(true);
+            w.set_bulk_status(lock_s.wrong_credential.into());
+            trigger_full_repaint(&w);
+            return;
+        }
+        run_bulk_apps_set_async(&weak, &lock_ref, lang, false, secret.as_bytes().to_vec());
+    });
+
+    let weak = window.as_weak();
+    let lock_ref = Arc::clone(locked_cache);
+    let lang_cell = Rc::clone(current_lang);
+    window.on_bulk_unlock_hello_clicked(move || {
+        run_bulk_unlock_hello_async(&weak, &lock_ref, lang_cell.get());
+    });
+
+    let weak = window.as_weak();
+    window.on_bulk_unlock_cancelled(move || {
+        if let Some(w) = weak.upgrade() {
+            w.set_bulk_confirm_open(false);
+            w.set_bulk_pin_input("".into());
+            w.set_bulk_status("".into());
+            w.set_bulk_is_error(false);
+            trigger_full_repaint(&w);
+        }
     });
 }
 
@@ -1902,7 +2278,7 @@ fn main() -> ExitCode {
     }
 
     wire_gate_callbacks(&window, &current_lang, &locked_cache);
-    wire_apps_callbacks(&window, &locked_cache);
+    wire_apps_callbacks(&window, &current_lang, &locked_cache);
     wire_folders_callbacks(&window, &current_lang);
     wire_security_callbacks(&window, &current_lang, &dark_mode);
     wire_activity_callbacks(&window);
@@ -1973,6 +2349,7 @@ mod tests {
         let cache = AppLockCache {
             modes: HashMap::from([("whatsapp.exe".to_string(), 300)]),
             pw_only: HashSet::from(["whatsapp.exe".to_string(), "notepad.exe".to_string()]),
+            protected_apps: HashMap::from([("whatsapp.exe".to_string(), true)]),
         };
         let all = build_app_entries(&list, &cache, "", false);
         assert_eq!(all.len(), 2);
@@ -2012,12 +2389,40 @@ mod tests {
         let cache = AppLockCache {
             modes: HashMap::from([("svchost.exe".to_string(), 0)]),
             pw_only: HashSet::from(["svchost.exe".to_string()]),
+            protected_apps: HashMap::from([("svchost.exe".to_string(), true)]),
         };
         let entries = build_app_entries(&list, &cache, "", false);
         assert_eq!(entries.len(), 2);
         assert!(entries
             .iter()
             .all(|e| e.unsafe_to_lock && !e.locked && !e.require_password_only));
+    }
+
+    #[test]
+    fn protected_counts_and_hello_eligibility_reflect_bulk_toggle_state() {
+        let empty = AppLockCache::default();
+        assert_eq!(protected_app_counts(&empty), (0, 0));
+
+        let partial = AppLockCache {
+            modes: HashMap::from([("notepad.exe".to_string(), 0)]),
+            pw_only: HashSet::new(),
+            protected_apps: HashMap::from([
+                ("notepad.exe".to_string(), true),
+                ("calc.exe".to_string(), false),
+                ("svchost.exe".to_string(), true),
+            ]),
+        };
+        assert_eq!(protected_app_counts(&partial), (2, 1));
+        assert!(is_bulk_hello_eligible(true, &partial));
+        assert!(!is_bulk_hello_eligible(false, &partial));
+
+        let with_pw_only = AppLockCache {
+            modes: HashMap::from([("notepad.exe".to_string(), 0)]),
+            pw_only: HashSet::from(["notepad.exe".to_string()]),
+            protected_apps: HashMap::from([("notepad.exe".to_string(), true)]),
+        };
+        assert_eq!(protected_app_counts(&with_pw_only), (1, 1));
+        assert!(!is_bulk_hello_eligible(true, &with_pw_only));
     }
 
     #[test]
