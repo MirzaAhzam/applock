@@ -1229,19 +1229,16 @@ fn handle_cancel_lock(state: &Arc<Mutex<ServiceState>>, target_pid: u32) -> bool
         return false;
     }
     let resolved_app = resolve_matching_app_id(state, target_pid, now_unix_secs());
-    let pids = state
-        .lock()
-        .map(|mut guard| {
-            let (ordered, _) = collect_related_pids_children_first(
-                &mut guard,
-                target_pid,
-                resolved_app.as_deref(),
-            );
-            ordered
-        })
-        .unwrap_or_else(|_| {
-            order_children_first_root_last(&collect_process_tree(target_pid), target_pid)
-        });
+    let pids = if let Ok(mut guard) = state.lock() {
+        let (ordered, _) = collect_related_pids_children_first(
+            &mut guard,
+            target_pid,
+            resolved_app.as_deref(),
+        );
+        ordered
+    } else {
+        order_children_first_root_last(&collect_process_tree(target_pid), target_pid)
+    };
     for pid in pids {
         if is_protected_shell_process(pid) {
             continue;
@@ -6188,7 +6185,26 @@ mod tests {
                 if apps == vec![("calc.exe".to_string(), true), ("notepad.exe".to_string(), true)]
         ));
 
-        // Hello bulk unlock must fail closed when a password-only app is enabled.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hello_bulk_unlock_fails_closed_when_password_only_active() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let nonce = [78_u8; 16];
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetAppLocked {
+                    nonce,
+                    app_id: "notepad.exe".to_string(),
+                    locked: true,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
         assert!(matches!(
             send_test_req(
                 &state,
@@ -6213,7 +6229,6 @@ mod tests {
             ),
             Some(Response::Error { code: 403, .. })
         ));
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 

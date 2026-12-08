@@ -860,6 +860,97 @@ fn cancel_hello_challenge(challenge: [u8; 32], algorithm: u8) {
     });
 }
 
+fn execute_hello_bulk_unlock_ipc(
+    hwnd: isize,
+    mgr_s: &ManagerStrings,
+    lock_s: &LockStrings,
+) -> (bool, bool, String) {
+    let mut nonce = [0_u8; 16];
+    match (
+        fill_random(&mut nonce).ok(),
+        send_ipc(&Request::HelloBegin {
+            nonce,
+            target_pid: 0,
+        }),
+    ) {
+        (
+            Some(()),
+            Some(Response::HelloChallenge {
+                nonce: r_nonce,
+                challenge,
+                algorithm,
+                ..
+            }),
+        ) if r_nonce == nonce => match sign_hello_challenge_for_hwnd(hwnd, &challenge) {
+            HelloSignOutcome::Signed {
+                signature,
+                detected_algorithm,
+            } => {
+                let mut done_nonce = [0_u8; 16];
+                let _ = fill_random(&mut done_nonce);
+                let resp = send_ipc(&Request::HelloBulkUnlockApps {
+                    nonce: done_nonce,
+                    challenge,
+                    algorithm: detected_algorithm.unwrap_or(algorithm),
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature,
+                });
+                format_bulk_apps_status(mgr_s, lock_s, false, resp, done_nonce)
+            }
+            HelloSignOutcome::Cancelled { .. } => {
+                cancel_hello_challenge(challenge, algorithm);
+                (false, true, lock_s.hello_status_cancelled.clone())
+            }
+            HelloSignOutcome::DeviceNotPresent { .. } => {
+                cancel_hello_challenge(challenge, algorithm);
+                (false, true, lock_s.hello_status_device_not_present.clone())
+            }
+            HelloSignOutcome::NotConfiguredForUser { .. } => {
+                cancel_hello_challenge(challenge, algorithm);
+                (false, true, lock_s.hello_status_not_configured.clone())
+            }
+            HelloSignOutcome::DisabledByPolicy { .. } => {
+                cancel_hello_challenge(challenge, algorithm);
+                (false, true, lock_s.hello_status_disabled_by_policy.clone())
+            }
+            HelloSignOutcome::DeviceBusy { .. } => {
+                cancel_hello_challenge(challenge, algorithm);
+                (false, true, lock_s.hello_status_device_busy.clone())
+            }
+            HelloSignOutcome::RetriesExhausted { .. } => {
+                cancel_hello_challenge(challenge, algorithm);
+                (false, true, lock_s.hello_status_retries_exhausted.clone())
+            }
+            HelloSignOutcome::KeyNotFoundOrInvalid { .. } => {
+                cancel_hello_challenge(challenge, algorithm);
+                (false, true, lock_s.hello_status_key_invalid.clone())
+            }
+            HelloSignOutcome::Failed { .. } => {
+                cancel_hello_challenge(challenge, algorithm);
+                (false, true, lock_s.hello_status_service_timeout.clone())
+            }
+        },
+        (
+            _,
+            Some(Response::CredentialResult {
+                lockout_remaining_secs,
+                ..
+            }),
+        ) => (
+            false,
+            true,
+            format_credential_fail(lock_s, lockout_remaining_secs),
+        ),
+        (
+            _,
+            Some(Response::Error {
+                code: 403 | 404, ..
+            }),
+        ) => (false, true, lock_s.hello_status_key_invalid.clone()),
+        _ => (false, true, mgr_s.err_service_offline.clone()),
+    }
+}
+
 fn run_bulk_unlock_hello_async(
     weak: &slint::Weak<ManagerWindow>,
     locked_cache: &Arc<Mutex<AppLockCache>>,
@@ -883,90 +974,7 @@ fn run_bulk_unlock_hello_async(
     thread::spawn(move || {
         let mgr_s = ManagerStrings::load(lang);
         let lock_s = LockStrings::load(lang);
-        let mut nonce = [0_u8; 16];
-        let (ok, is_err, msg) = match (
-            fill_random(&mut nonce).ok(),
-            send_ipc(&Request::HelloBegin {
-                nonce,
-                target_pid: 0,
-            }),
-        ) {
-            (
-                Some(()),
-                Some(Response::HelloChallenge {
-                    nonce: r_nonce,
-                    challenge,
-                    algorithm,
-                    ..
-                }),
-            ) if r_nonce == nonce => {
-                let sign_out = sign_hello_challenge_for_hwnd(hwnd, &challenge);
-                match sign_out {
-                    HelloSignOutcome::Signed {
-                        signature,
-                        detected_algorithm,
-                    } => {
-                        let mut done_nonce = [0_u8; 16];
-                        let _ = fill_random(&mut done_nonce);
-                        let resp = send_ipc(&Request::HelloBulkUnlockApps {
-                            nonce: done_nonce,
-                            challenge,
-                            algorithm: detected_algorithm.unwrap_or(algorithm),
-                            outcome_tag: HELLO_OUTCOME_SIGNED,
-                            signature,
-                        });
-                        format_bulk_apps_status(&mgr_s, &lock_s, false, resp, done_nonce)
-                    }
-                    HelloSignOutcome::Cancelled { .. } => {
-                        cancel_hello_challenge(challenge, algorithm);
-                        (false, true, lock_s.hello_status_cancelled)
-                    }
-                    HelloSignOutcome::DeviceNotPresent { .. } => {
-                        cancel_hello_challenge(challenge, algorithm);
-                        (false, true, lock_s.hello_status_device_not_present)
-                    }
-                    HelloSignOutcome::NotConfiguredForUser { .. } => {
-                        cancel_hello_challenge(challenge, algorithm);
-                        (false, true, lock_s.hello_status_not_configured)
-                    }
-                    HelloSignOutcome::DisabledByPolicy { .. } => {
-                        cancel_hello_challenge(challenge, algorithm);
-                        (false, true, lock_s.hello_status_disabled_by_policy)
-                    }
-                    HelloSignOutcome::DeviceBusy { .. } => {
-                        cancel_hello_challenge(challenge, algorithm);
-                        (false, true, lock_s.hello_status_device_busy)
-                    }
-                    HelloSignOutcome::RetriesExhausted { .. } => {
-                        cancel_hello_challenge(challenge, algorithm);
-                        (false, true, lock_s.hello_status_retries_exhausted)
-                    }
-                    HelloSignOutcome::KeyNotFoundOrInvalid { .. } => {
-                        cancel_hello_challenge(challenge, algorithm);
-                        (false, true, lock_s.hello_status_key_invalid)
-                    }
-                    HelloSignOutcome::Failed { .. } => {
-                        cancel_hello_challenge(challenge, algorithm);
-                        (false, true, lock_s.hello_status_service_timeout)
-                    }
-                }
-            }
-            (
-                _,
-                Some(Response::CredentialResult {
-                    lockout_remaining_secs,
-                    ..
-                }),
-            ) => (
-                false,
-                true,
-                format_credential_fail(&lock_s, lockout_remaining_secs),
-            ),
-            (_, Some(Response::Error { code: 403 | 404, .. })) => {
-                (false, true, lock_s.hello_status_key_invalid)
-            }
-            _ => (false, true, mgr_s.err_service_offline),
-        };
+        let (ok, is_err, msg) = execute_hello_bulk_unlock_ipc(hwnd, &mgr_s, &lock_s);
         let latest = fetch_locked_apps();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak_bg.upgrade() {
@@ -1084,7 +1092,14 @@ fn wire_apps_callbacks(
             send_set_app_password_only(&normalized, require_pw)
         });
     });
+    wire_bulk_apps_callbacks(window, current_lang, locked_cache);
+}
 
+fn wire_bulk_apps_callbacks(
+    window: &ManagerWindow,
+    current_lang: &Rc<Cell<Language>>,
+    locked_cache: &Arc<Mutex<AppLockCache>>,
+) {
     let weak = window.as_weak();
     let lock_ref = Arc::clone(locked_cache);
     let lang_cell = Rc::clone(current_lang);

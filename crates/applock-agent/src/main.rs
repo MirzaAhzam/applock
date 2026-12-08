@@ -78,7 +78,9 @@ impl UnlockedTracker {
             is_explorer,
             hwnds,
             keys,
-            Instant::now() - UNLOCK_SETTLE_DURATION - Duration::from_millis(50),
+            Instant::now()
+                .checked_sub(UNLOCK_SETTLE_DURATION + Duration::from_millis(50))
+                .unwrap_or_else(Instant::now),
         );
     }
 
@@ -200,12 +202,12 @@ impl UnlockedTracker {
             let app = self.pids.get_mut(&matched_pid)?;
             let was_tracked = app.hwnds.remove(&hwnd);
             let past_settle = now.duration_since(app.unlocked_at) >= UNLOCK_SETTLE_DURATION;
-            if !was_tracked {
+            if was_tracked {
+                (app.hwnds.is_empty(), past_settle)
+            } else {
                 // Closing an untracked splash/menu/tooltip must never relock a live visible app.
                 let empty_and_hidden = past_settle && !pid_has_visible_window(matched_pid);
                 (empty_and_hidden, past_settle)
-            } else {
-                (app.hwnds.is_empty(), past_settle)
             }
         };
         if !should_remove {
