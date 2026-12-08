@@ -1248,7 +1248,10 @@ mod tests {
         };
         assert!(reloaded_v10.locked_apps[0].require_password_only);
         assert!(!reloaded_v10.locked_apps[0].enabled);
-        assert!(reloaded_v10.locked_paths[0].unlock_policy.is_password_only());
+        assert!(reloaded_v10
+            .locked_paths[0]
+            .unlock_policy
+            .is_password_only());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -2091,24 +2091,8 @@ impl Response {
                 out.push(u8::from(*auto_prompt));
             }
             Self::DiagnosticLines { nonce, lines } => encode_diagnostic_lines(out, *nonce, lines)?,
-            Self::ProtectedAppsStatus { nonce, apps } => {
-                encode_protected_apps_status(out, *nonce, apps)?;
-            }
-            Self::BulkAppsResult {
-                nonce,
-                ok,
-                lockout_remaining_secs,
-                changed_count,
-                failed_apps,
-            } => {
-                encode_bulk_apps_result(
-                    out,
-                    *nonce,
-                    *ok,
-                    *lockout_remaining_secs,
-                    *changed_count,
-                    failed_apps,
-                )?;
+            Self::ProtectedAppsStatus { .. } | Self::BulkAppsResult { .. } => {
+                self.encode_bulk_response(out)?;
             }
             Self::Error { nonce, code } => {
                 out.push(255);
@@ -2118,6 +2102,29 @@ impl Response {
             _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
+    }
+
+    fn encode_bulk_response(&self, out: &mut Vec<u8>) -> Result<(), IpcError> {
+        match self {
+            Self::ProtectedAppsStatus { nonce, apps } => {
+                encode_protected_apps_status(out, *nonce, apps)
+            }
+            Self::BulkAppsResult {
+                nonce,
+                ok,
+                lockout_remaining_secs,
+                changed_count,
+                failed_apps,
+            } => encode_bulk_apps_result(
+                out,
+                *nonce,
+                *ok,
+                *lockout_remaining_secs,
+                *changed_count,
+                failed_apps,
+            ),
+            _ => Err(IpcError::MalformedPayload),
+        }
     }
 
     /// Decodes a `Response` from raw bytes with strict validation.
@@ -3396,7 +3403,10 @@ mod tests {
 
         let mut trailing_list = Request::ListProtectedAppsStatus { nonce }.encode()?;
         trailing_list.push(0);
-        assert_eq!(Request::decode(&trailing_list), Err(IpcError::TrailingBytes));
+        assert_eq!(
+            Request::decode(&trailing_list),
+            Err(IpcError::TrailingBytes)
+        );
 
         let oversized_status = Response::ProtectedAppsStatus {
             nonce,

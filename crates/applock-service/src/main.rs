@@ -995,7 +995,10 @@ fn collect_related_pids_children_first(
     for sp in tracked_children {
         push_unique_pid(&mut raw_pids, sp);
     }
-    (order_children_first_root_last(&raw_pids, target_pid), strategy)
+    (
+        order_children_first_root_last(&raw_pids, target_pid),
+        strategy,
+    )
 }
 
 fn force_resume_if_kernel_suspended(pid: u32) -> (u32, u32) {
@@ -1229,11 +1232,16 @@ fn handle_cancel_lock(state: &Arc<Mutex<ServiceState>>, target_pid: u32) -> bool
     let pids = state
         .lock()
         .map(|mut guard| {
-            let (ordered, _) =
-                collect_related_pids_children_first(&mut guard, target_pid, resolved_app.as_deref());
+            let (ordered, _) = collect_related_pids_children_first(
+                &mut guard,
+                target_pid,
+                resolved_app.as_deref(),
+            );
             ordered
         })
-        .unwrap_or_else(|_| order_children_first_root_last(&collect_process_tree(target_pid), target_pid));
+        .unwrap_or_else(|_| {
+            order_children_first_root_last(&collect_process_tree(target_pid), target_pid)
+        });
     for pid in pids {
         if is_protected_shell_process(pid) {
             continue;
@@ -2929,7 +2937,10 @@ fn handle_hello_unlock_path_at(
     }
 }
 
-fn list_protected_apps_status_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) -> Response {
+fn list_protected_apps_status_response(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+) -> Response {
     let mut apps: Vec<(String, bool)> = state
         .lock()
         .map(|g| {
@@ -3874,7 +3885,7 @@ fn classify_with_runtime_markers(
     full_path: &str,
 ) -> AppCategory {
     let base = classify_app(exe_name, Some(full_path));
-    if !matches!(base, AppCategory::ClassicSingle) {
+    if !matches!(base, AppCategory::ClassicSingleProcess) {
         return base;
     }
     let Some(dir) = Path::new(full_path).parent() else {
@@ -3899,7 +3910,7 @@ fn classify_with_runtime_markers(
     if is_multiprocess_dir {
         AppCategory::MultiProcess
     } else {
-        AppCategory::ClassicSingle
+        AppCategory::ClassicSingleProcess
     }
 }
 

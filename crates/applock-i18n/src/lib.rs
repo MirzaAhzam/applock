@@ -502,6 +502,7 @@ impl ManagerStrings {
         s.load_folder_strings(&map);
         s.load_hidden_strings(&map);
         s.load_hello_strings(&map);
+        s.load_bulk_strings(&map);
         s
     }
 
@@ -603,6 +604,11 @@ impl ManagerStrings {
             "mgr_limits_hello",
             "Windows Hello prompts are convenience between usability and security: Windows may accept your Windows PIN inside the prompt, and AppLock cannot restrict it to biometrics only. Use Password only on sensitive apps or folders.",
         );
+    }
+
+    fn load_bulk_strings(&mut self, map: &HashMap<String, String>) {
+        let get =
+            |k: &str, fallback: &str| map.get(k).cloned().unwrap_or_else(|| fallback.to_string());
         self.lock_all_apps = get("mgr_lock_all_apps", "Lock all");
         self.unlock_all_apps = get("mgr_unlock_all_apps", "Unlock all");
         self.bulk_confirm_prefix = get("mgr_bulk_confirm_prefix", "Unlock all protected apps:");
@@ -611,14 +617,8 @@ impl ManagerStrings {
         self.bulk_hello_btn = get("mgr_bulk_hello_btn", "Use Windows Hello");
         self.bulk_locked_ok = get("mgr_bulk_locked_ok", "Protected apps locked:");
         self.bulk_unlocked_ok = get("mgr_bulk_unlocked_ok", "Protected apps unlocked:");
-        self.bulk_partial_fail = get(
-            "mgr_bulk_partial_fail",
-            "Some apps could not be updated:",
-        );
-        self.bulk_empty_hint = get(
-            "mgr_bulk_empty_hint",
-            "No apps in your protected list yet.",
-        );
+        self.bulk_partial_fail = get("mgr_bulk_partial_fail", "Some apps could not be updated:");
+        self.bulk_empty_hint = get("mgr_bulk_empty_hint", "No apps in your protected list yet.");
     }
 
     fn load_hidden_strings(&mut self, map: &HashMap<String, String>) {

@@ -29,9 +29,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MB_OK, MB_TOPMOST, SW_HIDE, SW_SHOW,
 };
 
-use std::ffi::c_void;
 use crate::window::{close_app_window_hwnd, is_window_cloaked};
 use crate::{to_wide_null, WinError};
+use std::ffi::c_void;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -692,7 +692,9 @@ pub fn is_process_suspended(pid: u32) -> Option<bool> {
             let thread_sz = size_of::<SystemThreadInfoNt>();
             while let Some(header_slice) = buf.get(offset..offset.saturating_add(proc_sz)) {
                 // SAFETY: `header_slice` is at least `size_of::<SystemProcessInfoNt>()` bytes.
-                let info = unsafe { ptr::read_unaligned(header_slice.as_ptr().cast::<SystemProcessInfoNt>()) };
+                let info = unsafe {
+                    ptr::read_unaligned(header_slice.as_ptr().cast::<SystemProcessInfoNt>())
+                };
                 if info.unique_process_id == pid as usize {
                     let count = usize::try_from(info.number_of_threads).unwrap_or(0);
                     if count == 0 {
@@ -701,11 +703,12 @@ pub fn is_process_suspended(pid: u32) -> Option<bool> {
                     let mut threads_offset = offset.saturating_add(proc_sz);
                     let mut saw_thread = false;
                     for _ in 0..count {
-                        let Some(ts) = buf.get(threads_offset..threads_offset.saturating_add(thread_sz)) else {
-                            return None;
-                        };
+                        let ts =
+                            buf.get(threads_offset..threads_offset.saturating_add(thread_sz))?;
                         // SAFETY: `ts` is `size_of::<SystemThreadInfoNt>()` bytes.
-                        let th = unsafe { ptr::read_unaligned(ts.as_ptr().cast::<SystemThreadInfoNt>()) };
+                        let th = unsafe {
+                            ptr::read_unaligned(ts.as_ptr().cast::<SystemThreadInfoNt>())
+                        };
                         saw_thread = true;
                         if th.thread_state != KTHREAD_STATE_WAITING
                             || th.wait_reason != KWAIT_REASON_SUSPENDED

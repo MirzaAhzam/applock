@@ -168,9 +168,12 @@ impl UnlockedTracker {
         }
     }
 
-    #[cfg(test)]
     fn relock_pid(&mut self, pid: u32) -> Option<Vec<String>> {
         self.pids.remove(&pid).map(|a| a.keys)
+    }
+
+    fn relock_explorer_hwnd(&mut self, hwnd: isize) -> bool {
+        self.explorer_hwnds.remove(&hwnd)
     }
 
     fn handle_window_hide<V>(
@@ -190,7 +193,9 @@ impl UnlockedTracker {
             .pids
             .iter()
             .find_map(|(&pid, app)| app.hwnds.contains(&hwnd).then_some(pid))
-            .or_else(|| (fallback_pid != 0 && self.pids.contains_key(&fallback_pid)).then_some(fallback_pid))?;
+            .or_else(|| {
+                (fallback_pid != 0 && self.pids.contains_key(&fallback_pid)).then_some(fallback_pid)
+            })?;
         let (should_remove, past_settle) = {
             let app = self.pids.get_mut(&matched_pid)?;
             let was_tracked = app.hwnds.remove(&hwnd);
@@ -219,11 +224,7 @@ impl UnlockedTracker {
     }
 
     #[cfg(test)]
-    fn prune_invisible<F, P>(
-        &mut self,
-        is_visible: F,
-        is_alive_pid: P,
-    ) -> Vec<(u32, Vec<String>)>
+    fn prune_invisible<F, P>(&mut self, is_visible: F, is_alive_pid: P) -> Vec<(u32, Vec<String>)>
     where
         F: FnMut(isize) -> bool,
         P: FnMut(u32) -> bool,
@@ -1569,7 +1570,7 @@ fn handle_foreground_event(
     if !is_locked {
         if let Ok(mut tracker) = unlocked_tracker.lock() {
             if is_explorer {
-                let _ = tracker.relock_hwnd(ev.hwnd);
+                let _ = tracker.relock_explorer_hwnd(ev.hwnd);
             } else {
                 let _ = tracker.relock_pid(ev.pid);
             }
