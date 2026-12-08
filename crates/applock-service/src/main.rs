@@ -1230,11 +1230,8 @@ fn handle_cancel_lock(state: &Arc<Mutex<ServiceState>>, target_pid: u32) -> bool
     }
     let resolved_app = resolve_matching_app_id(state, target_pid, now_unix_secs());
     let pids = if let Ok(mut guard) = state.lock() {
-        let (ordered, _) = collect_related_pids_children_first(
-            &mut guard,
-            target_pid,
-            resolved_app.as_deref(),
-        );
+        let (ordered, _) =
+            collect_related_pids_children_first(&mut guard, target_pid, resolved_app.as_deref());
         ordered
     } else {
         order_children_first_root_last(&collect_process_tree(target_pid), target_pid)
