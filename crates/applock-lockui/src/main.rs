@@ -27,9 +27,8 @@ use applock_sys::window::{
 };
 use hello::{
     evaluate_initial_hello_state, message_for_hello_state,
-    perform_hello_unlock_roundtrip_cancellable, HelloAuthenticator, HelloCapabilitySnapshot,
-    HelloPromptGate, HelloRoundtripResult, HelloUiState, InitialHelloPlan,
-    ServiceHelloAuthenticator,
+    perform_hello_unlock_roundtrip_cancellable, HelloAuthenticator, HelloPromptGate,
+    HelloRoundtripResult, HelloUiState, InitialHelloPlan, ServiceHelloAuthenticator,
 };
 
 const LOCK_DIALOG_WIDTH: i32 = 420;
@@ -1298,6 +1297,7 @@ mod tests {
 
     #[test]
     fn sequential_startup_hello_runs_before_window_and_falls_back_on_cancel() {
+        use hello::HelloCapabilitySnapshot;
         use std::sync::atomic::AtomicUsize;
 
         struct MockHelloAuth {
