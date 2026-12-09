@@ -2442,6 +2442,16 @@ fn run_hello_diag_cli(out_path: Option<&str>) -> ExitCode {
     }
 }
 
+/// Applies the user's saved icon (falling back to the embedded exe icon) to a Manager HWND.
+fn apply_saved_manager_icon(hwnd: isize) {
+    let saved_icon = read_saved_app_icon_id();
+    if let Some(entry) = selected_catalog_icon(saved_icon.as_deref()) {
+        apply_selected_icon_to_hwnd(hwnd, entry);
+    } else {
+        apply_window_icon_from_exe(hwnd);
+    }
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--version" || a == "-V") {
@@ -2508,12 +2518,7 @@ fn main() -> ExitCode {
     let dark_guard = Arc::clone(&dark_mode);
     let follow_guard = Arc::clone(&follow_system_theme);
     if let Some(hwnd) = find_own_window_hwnd() {
-        let saved_icon = read_saved_app_icon_id();
-        if let Some(entry) = selected_catalog_icon(saved_icon.as_deref()) {
-            apply_selected_icon_to_hwnd(hwnd, entry);
-        } else {
-            apply_window_icon_from_exe(hwnd);
-        }
+        apply_saved_manager_icon(hwnd);
         let _ = install_opaque_window_guard_with_mode(hwnd, render_mode, move || {
             schedule_async_full_repaint(&weak_guard, &dark_guard, &follow_guard);
         });
@@ -2526,12 +2531,7 @@ fn main() -> ExitCode {
     let dark_focus = Arc::clone(&dark_mode);
     let follow_focus = Arc::clone(&follow_system_theme);
     let _focus_repaint_hook = OwnFocusRepaintHook::install(move |hwnd| {
-        let saved_icon = read_saved_app_icon_id();
-        if let Some(entry) = selected_catalog_icon(saved_icon.as_deref()) {
-            apply_selected_icon_to_hwnd(hwnd, entry);
-        } else {
-            apply_window_icon_from_exe(hwnd);
-        }
+        apply_saved_manager_icon(hwnd);
         let weak_cb = weak_focus.clone();
         let dark_cb = Arc::clone(&dark_focus);
         let follow_cb = Arc::clone(&follow_focus);

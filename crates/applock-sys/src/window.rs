@@ -1939,12 +1939,9 @@ mod tests {
         let lnk_w = to_wide_null(&lnk_path.to_string_lossy());
         let exe_w = to_wide_null(&exe_path.to_string_lossy());
 
-        let com = match open_ole_com_scope() {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
+        let Ok(com) = open_ole_com_scope() else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
         };
         // SAFETY: Creates a temporary `.lnk` in `%TEMP%` with `IShellLinkW`, updates it with
         // `update_shortcut_icon`, and verifies `GetIconLocation` returns `ico_path`.
