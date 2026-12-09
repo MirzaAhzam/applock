@@ -77,13 +77,25 @@ fn notify_result_pipe_unlocked(pipe_name: Option<&str>) {
     }
 }
 
-const fn should_apply_overlay_update(
+#[derive(Clone, Copy)]
+struct OverlayGuardState {
     in_flight: bool,
     is_terminal: bool,
     hello_busy: bool,
     unlocking_fade: bool,
-) -> bool {
-    !(in_flight || is_terminal || hello_busy || unlocking_fade)
+}
+
+impl OverlayGuardState {
+    const fn allows_update(self) -> bool {
+        !(self.in_flight || self.is_terminal || self.hello_busy || self.unlocking_fade)
+    }
+}
+
+struct SessionFlags {
+    unlocked: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    hello_cancel: Arc<AtomicBool>,
+    result_pipe: Option<String>,
 }
 
 fn format_subtitle(prefix: &str, app_name: &str) -> String {
@@ -909,10 +921,7 @@ fn run_lockui(args: &CliArgs) -> ExitCode {
 fn wire_unlock_callbacks<F>(
     window: &LockWindow,
     strings: LockStrings,
-    unlocked: &Arc<AtomicBool>,
-    cancelled: &Arc<AtomicBool>,
-    hello_cancel: &Arc<AtomicBool>,
-    result_pipe: Option<String>,
+    flags: &SessionFlags,
     hello_shared: Option<Arc<HelloUiShared>>,
     verifier: F,
 ) where
@@ -920,9 +929,10 @@ fn wire_unlock_callbacks<F>(
 {
     let verifier = Arc::new(verifier);
     let weak = window.as_weak();
-    let unlocked_cb = Arc::clone(unlocked);
-    let cancelled_unlock = Arc::clone(cancelled);
-    let hello_cancel_unlock = Arc::clone(hello_cancel);
+    let unlocked_cb = Arc::clone(&flags.unlocked);
+    let cancelled_unlock = Arc::clone(&flags.cancelled);
+    let hello_cancel_unlock = Arc::clone(&flags.hello_cancel);
+    let result_pipe = flags.result_pipe.clone();
     let failed_attempts = Arc::new(AtomicU8::new(0));
 
     window.on_unlock_submitted(move |secret| {
@@ -985,6 +995,34 @@ fn wire_unlock_callbacks<F>(
     }
 }
 
+fn build_hello_shared(
+    hello_target: Option<HelloTarget>,
+    args: &CliArgs,
+    strings: &LockStrings,
+    flags: &SessionFlags,
+    current_bounds: &Arc<Mutex<Option<WindowBounds>>>,
+    hello_gate: &Arc<HelloPromptGate>,
+) -> Option<Arc<HelloUiShared>> {
+    hello_target.map(|target| {
+        let auth: Arc<dyn HelloAuthenticator> = match target {
+            HelloTarget::App => Arc::new(ServiceHelloAuthenticator::for_app(args.pid)),
+            HelloTarget::Path(path) => Arc::new(ServiceHelloAuthenticator::for_path(path)),
+        };
+        Arc::new(HelloUiShared {
+            unlocked: Arc::clone(&flags.unlocked),
+            cancelled: Arc::clone(&flags.cancelled),
+            hello_cancel: Arc::clone(&flags.hello_cancel),
+            gate: Arc::clone(hello_gate),
+            auth,
+            strings: strings.clone(),
+            target_pid: args.pid,
+            result_pipe: flags.result_pipe.clone(),
+            current_bounds: Arc::clone(current_bounds),
+            cached_hwnd: AtomicIsize::new(0),
+        })
+    })
+}
+
 fn run_lockui_with_verifier<F>(
     args: &CliArgs,
     hello_target: Option<HelloTarget>,
@@ -1004,29 +1042,21 @@ where
 
     let strings = LockStrings::load(args.lang);
     let current_bounds = Arc::new(Mutex::new(args.bounds));
-    let unlocked = Arc::new(AtomicBool::new(false));
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let hello_cancel = Arc::new(AtomicBool::new(false));
+    let flags = SessionFlags {
+        unlocked: Arc::new(AtomicBool::new(false)),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        hello_cancel: Arc::new(AtomicBool::new(false)),
+        result_pipe: args.result_pipe.clone(),
+    };
     let hello_gate = Arc::new(HelloPromptGate::new());
-
-    let hello_shared = hello_target.map(|target| {
-        let auth: Arc<dyn HelloAuthenticator> = match target {
-            HelloTarget::App => Arc::new(ServiceHelloAuthenticator::for_app(args.pid)),
-            HelloTarget::Path(path) => Arc::new(ServiceHelloAuthenticator::for_path(path)),
-        };
-        Arc::new(HelloUiShared {
-            unlocked: Arc::clone(&unlocked),
-            cancelled: Arc::clone(&cancelled),
-            hello_cancel: Arc::clone(&hello_cancel),
-            gate: Arc::clone(&hello_gate),
-            auth,
-            strings: strings.clone(),
-            target_pid: args.pid,
-            result_pipe: args.result_pipe.clone(),
-            current_bounds: Arc::clone(&current_bounds),
-            cached_hwnd: AtomicIsize::new(0),
-        })
-    });
+    let hello_shared = build_hello_shared(
+        hello_target,
+        args,
+        &strings,
+        &flags,
+        &current_bounds,
+        &hello_gate,
+    );
 
     let startup_decision = if let Some(ref shared) = hello_shared {
         let decision = run_startup_hello_sequence(
@@ -1037,7 +1067,7 @@ where
             || prepare_hwnd_for_hello_prompt(0),
         );
         if matches!(decision.roundtrip, Some(HelloRoundtripResult::Unlocked)) {
-            unlocked.store(true, Ordering::Release);
+            flags.unlocked.store(true, Ordering::Release);
             notify_result_pipe_unlocked(args.result_pipe.as_deref());
             return ExitCode::SUCCESS;
         }
@@ -1056,8 +1086,8 @@ where
             pipe_name,
             Arc::clone(&current_bounds),
             Arc::clone(&hello_gate),
-            Arc::clone(&unlocked),
-            Arc::clone(&cancelled),
+            Arc::clone(&flags.unlocked),
+            Arc::clone(&flags.cancelled),
         );
     }
 
@@ -1068,19 +1098,10 @@ where
         startup_decision,
         hello_shared.clone(),
     );
-    wire_unlock_callbacks(
-        &window,
-        strings,
-        &unlocked,
-        &cancelled,
-        &hello_cancel,
-        args.result_pipe.clone(),
-        hello_shared,
-        verifier,
-    );
+    wire_unlock_callbacks(&window, strings, &flags, hello_shared, verifier);
 
-    let cancelled_close = Arc::clone(&cancelled);
-    let hello_cancel_close = Arc::clone(&hello_cancel);
+    let cancelled_close = Arc::clone(&flags.cancelled);
+    let hello_cancel_close = Arc::clone(&flags.hello_cancel);
     window.window().on_close_requested(move || {
         cancelled_close.store(true, Ordering::Release);
         hello_cancel_close.store(true, Ordering::Release);
@@ -1088,8 +1109,8 @@ where
         slint::CloseRequestResponse::HideWindow
     });
 
-    let cancelled_cb = Arc::clone(&cancelled);
-    let hello_cancel_cb = Arc::clone(&hello_cancel);
+    let cancelled_cb = Arc::clone(&flags.cancelled);
+    let hello_cancel_cb = Arc::clone(&flags.hello_cancel);
     window.on_cancelled(move || {
         cancelled_cb.store(true, Ordering::Release);
         hello_cancel_cb.store(true, Ordering::Release);
@@ -1101,8 +1122,8 @@ where
     }
 
     exit_code_for_flags(
-        unlocked.load(Ordering::Acquire),
-        cancelled.load(Ordering::Acquire),
+        flags.unlocked.load(Ordering::Acquire),
+        flags.cancelled.load(Ordering::Acquire),
     )
 }
 
@@ -1176,14 +1197,14 @@ fn apply_overlay_update(
     let was_visible_ui = Arc::clone(was_visible);
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = weak_ui.upgrade() {
-            let terminal =
-                unlocked_ui.load(Ordering::Acquire) || cancelled_ui.load(Ordering::Acquire);
-            if !should_apply_overlay_update(
-                gate_ui.is_in_flight(),
-                terminal,
-                w.get_hello_busy(),
-                w.get_unlocking_fade(),
-            ) {
+            let guard_state = OverlayGuardState {
+                in_flight: gate_ui.is_in_flight(),
+                is_terminal: unlocked_ui.load(Ordering::Acquire)
+                    || cancelled_ui.load(Ordering::Acquire),
+                hello_busy: w.get_hello_busy(),
+                unlocking_fade: w.get_unlocking_fade(),
+            };
+            if !guard_state.allows_update() {
                 return;
             }
             let dpi = dpi_from_scale_factor(w.window().scale_factor());
@@ -1557,10 +1578,40 @@ mod tests {
         assert_ne!(m1, m2);
 
         // Overlay updates must never reactivate a LockWindow during Hello or terminal states.
-        assert!(!should_apply_overlay_update(true, false, false, false));
-        assert!(!should_apply_overlay_update(false, true, false, false));
-        assert!(!should_apply_overlay_update(false, false, true, false));
-        assert!(!should_apply_overlay_update(false, false, false, true));
-        assert!(should_apply_overlay_update(false, false, false, false));
+        assert!(!OverlayGuardState {
+            in_flight: true,
+            is_terminal: false,
+            hello_busy: false,
+            unlocking_fade: false,
+        }
+        .allows_update());
+        assert!(!OverlayGuardState {
+            in_flight: false,
+            is_terminal: true,
+            hello_busy: false,
+            unlocking_fade: false,
+        }
+        .allows_update());
+        assert!(!OverlayGuardState {
+            in_flight: false,
+            is_terminal: false,
+            hello_busy: true,
+            unlocking_fade: false,
+        }
+        .allows_update());
+        assert!(!OverlayGuardState {
+            in_flight: false,
+            is_terminal: false,
+            hello_busy: false,
+            unlocking_fade: true,
+        }
+        .allows_update());
+        assert!(OverlayGuardState {
+            in_flight: false,
+            is_terminal: false,
+            hello_busy: false,
+            unlocking_fade: false,
+        }
+        .allows_update());
     }
 }

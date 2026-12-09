@@ -1840,13 +1840,17 @@ fn spawn_result_pipe_listener<F>(pipe_name: &str, stop_flag: &Arc<AtomicBool>, o
 where
     F: FnOnce() + Send + 'static,
 {
-    let Ok(server) = PipeServer::create(pipe_name) else {
-        return;
-    };
+    let pipe_owned = pipe_name.to_string();
     let stop = Arc::clone(stop_flag);
-    let _ = thread::Builder::new()
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let spawn_res = thread::Builder::new()
         .name("applock-result-pipe".to_string())
         .spawn(move || {
+            let Ok(server) = PipeServer::create(&pipe_owned) else {
+                let _ = ready_tx.send(false);
+                return;
+            };
+            let _ = ready_tx.send(true);
             let mut callback = Some(on_unlocked);
             while !stop.load(Ordering::Acquire) {
                 if server.accept().is_err() {
@@ -1868,6 +1872,9 @@ where
                 server.disconnect();
             }
         });
+    if spawn_res.is_ok() {
+        let _ = ready_rx.recv();
+    }
 }
 
 fn spawn_lockui_and_wait<F>(

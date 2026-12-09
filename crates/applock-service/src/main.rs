@@ -2978,7 +2978,7 @@ fn handle_query_pid_unlocked(
             locked: false,
         };
     }
-    let full_path = (pid != 0).then(|| query_image_path(pid)).flatten();
+    let full_path = (pid != 0).then(|| query_image_path(pid)).and_then(Result::ok);
     let cat = full_path.as_deref().map_or_else(
         || classify_app(&key, None),
         |p| classify_with_runtime_markers(&mut guard, &key, p),
