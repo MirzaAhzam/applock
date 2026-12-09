@@ -33,6 +33,14 @@ export struct FolderEntry {
     require-password-only: bool,
 }
 
+export struct AppIconOption {
+    id: string,
+    label: string,
+    preview: image,
+    has-preview: bool,
+    is-default: bool,
+}
+
 component PolicyCheckbox inherits Rectangle {
     in property <bool> checked: false;
     in property <string> label;
@@ -772,6 +780,7 @@ component ManagerSidebar inherits Rectangle {
     in property <string> tab-security-label;
     in property <string> tab-activity-label;
     in property <string> tab-limits-label;
+    in property <string> tab-icon-label;
     in property <string> theme-label;
     callback select-tab(int);
     callback toggle-theme();
@@ -887,104 +896,111 @@ component ManagerSidebar inherits Rectangle {
             background: Tokens.transparent;
         }
 
-        for nav in [
-            { idx: 0, code: "01", label: root.tab-apps-label },
-            { idx: 4, code: "02", label: root.tab-folders-label },
-            { idx: 5, code: "03", label: root.tab-hidden-label },
-            { idx: 1, code: "04", label: root.tab-security-label },
-            { idx: 2, code: "05", label: root.tab-activity-label },
-            { idx: 3, code: "06", label: root.tab-limits-label },
-        ]: Rectangle {
-            height: 40px;
-            border-top-left-radius: Tokens.radius-nav;
-            border-top-right-radius: Tokens.radius-nav;
-            border-bottom-right-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-nav;
-            border-bottom-left-radius: Tokens.rtl ? Tokens.radius-nav : Tokens.radius-nav-cut;
-            background: root.active-tab == nav.idx
-                ? Tokens.clay-pressed
-                : (nav-touch.has-hover ? Tokens.bg : Tokens.transparent);
-            border-width: nav-focus.has-focus ? Tokens.focus-ring : (root.active-tab == nav.idx ? 1px : 0px);
-            border-color: (nav-focus.has-focus || root.active-tab == nav.idx) ? Tokens.accent : Tokens.transparent;
-            accessible-role: tab;
-            accessible-label: nav.label;
-
-            animate background {
-                duration: Tokens.anim-duration;
-                easing: ease-out;
-            }
-
-            nav-focus := FocusScope {
-                key-pressed(event) => {
-                    if (event.text == Key.Return || event.text == " ") {
-                        root.select-tab(nav.idx);
-                        accept
-                    }
-                    reject
-                }
-            }
-
-            nav-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.select-tab(nav.idx);
-                }
-            }
-
-            if root.active-tab == nav.idx: Rectangle {
-                x: Tokens.rtl ? (parent.width - 7px) : 4px;
-                y: 10px;
-                width: 3px;
-                height: 20px;
-                border-radius: 2px;
-                background: Tokens.accent;
-                drop-shadow-offset-x: 0px;
-                drop-shadow-offset-y: 0px;
-                drop-shadow-blur: 8px;
-                drop-shadow-color: Tokens.accent-glow;
-            }
-
-            HorizontalLayout {
-                padding-left: Tokens.space-md;
-                padding-right: Tokens.space-md;
-                spacing: Tokens.space-sm;
-
-                if !Tokens.rtl: Text {
-                    width: 22px;
-                    text: nav.code;
-                    color: root.active-tab == nav.idx ? Tokens.accent : Tokens.text-muted;
-                    font-family: Tokens.font-mono;
-                    font-size: Tokens.font-caption;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-
-                Text {
-                    horizontal-stretch: 1;
-                    text: nav.label;
-                    color: Tokens.text;
-                    font-size: Tokens.font-body;
-                    font-weight: root.active-tab == nav.idx ? 700 : 500;
-                    vertical-alignment: center;
-                    horizontal-alignment: Tokens.rtl ? right : left;
-                    overflow: elide;
-                }
-
-                if Tokens.rtl: Text {
-                    width: 22px;
-                    text: nav.code;
-                    color: root.active-tab == nav.idx ? Tokens.accent : Tokens.text-muted;
-                    font-family: Tokens.font-mono;
-                    font-size: Tokens.font-caption;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                    horizontal-alignment: right;
-                }
-            }
-        }
-
-        Rectangle {
+        Flickable {
             vertical-stretch: 1;
-            background: Tokens.transparent;
+            viewport-height: nav-col.preferred-height;
+
+            nav-col := VerticalLayout {
+                width: parent.width;
+                spacing: 4px;
+                alignment: start;
+
+                for nav in [
+                    { idx: 0, code: "01", label: root.tab-apps-label },
+                    { idx: 4, code: "02", label: root.tab-folders-label },
+                    { idx: 5, code: "03", label: root.tab-hidden-label },
+                    { idx: 1, code: "04", label: root.tab-security-label },
+                    { idx: 2, code: "05", label: root.tab-activity-label },
+                    { idx: 3, code: "06", label: root.tab-limits-label },
+                    { idx: 6, code: "07", label: root.tab-icon-label },
+                ]: Rectangle {
+                    height: 36px;
+                    border-top-left-radius: Tokens.radius-nav;
+                    border-top-right-radius: Tokens.radius-nav;
+                    border-bottom-right-radius: Tokens.rtl ? Tokens.radius-nav-cut : Tokens.radius-nav;
+                    border-bottom-left-radius: Tokens.rtl ? Tokens.radius-nav : Tokens.radius-nav-cut;
+                    background: root.active-tab == nav.idx
+                        ? Tokens.clay-pressed
+                        : (nav-touch.has-hover ? Tokens.bg : Tokens.transparent);
+                    border-width: nav-focus.has-focus ? Tokens.focus-ring : (root.active-tab == nav.idx ? 1px : 0px);
+                    border-color: (nav-focus.has-focus || root.active-tab == nav.idx) ? Tokens.accent : Tokens.transparent;
+                    accessible-role: tab;
+                    accessible-label: nav.label;
+
+                    animate background {
+                        duration: Tokens.anim-duration;
+                        easing: ease-out;
+                    }
+
+                    nav-focus := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == Key.Return || event.text == " ") {
+                                root.select-tab(nav.idx);
+                                accept
+                            }
+                            reject
+                        }
+                    }
+
+                    nav-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.select-tab(nav.idx);
+                        }
+                    }
+
+                    if root.active-tab == nav.idx: Rectangle {
+                        x: Tokens.rtl ? (parent.width - 7px) : 4px;
+                        y: 8px;
+                        width: 3px;
+                        height: 20px;
+                        border-radius: 2px;
+                        background: Tokens.accent;
+                        drop-shadow-offset-x: 0px;
+                        drop-shadow-offset-y: 0px;
+                        drop-shadow-blur: 8px;
+                        drop-shadow-color: Tokens.accent-glow;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Tokens.space-md;
+                        padding-right: Tokens.space-md;
+                        spacing: Tokens.space-sm;
+
+                        if !Tokens.rtl: Text {
+                            width: 22px;
+                            text: nav.code;
+                            color: root.active-tab == nav.idx ? Tokens.accent : Tokens.text-muted;
+                            font-family: Tokens.font-mono;
+                            font-size: Tokens.font-caption;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: nav.label;
+                            color: Tokens.text;
+                            font-size: Tokens.font-body;
+                            font-weight: root.active-tab == nav.idx ? 700 : 500;
+                            vertical-alignment: center;
+                            horizontal-alignment: Tokens.rtl ? right : left;
+                            overflow: elide;
+                        }
+
+                        if Tokens.rtl: Text {
+                            width: 22px;
+                            text: nav.code;
+                            color: root.active-tab == nav.idx ? Tokens.accent : Tokens.text-muted;
+                            font-family: Tokens.font-mono;
+                            font-size: Tokens.font-caption;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                }
+            }
         }
 
         CyberButton {
@@ -1005,6 +1021,7 @@ component ManagerTopBar inherits Rectangle {
     in property <string> tab-security-label;
     in property <string> tab-activity-label;
     in property <string> tab-limits-label;
+    in property <string> tab-icon-label;
     in property <string> theme-label;
     callback select-tab(int);
     callback toggle-theme();
@@ -1051,6 +1068,7 @@ component ManagerTopBar inherits Rectangle {
                         { idx: 1, label: root.tab-security-label },
                         { idx: 2, label: root.tab-activity-label },
                         { idx: 3, label: root.tab-limits-label },
+                        { idx: 6, label: root.tab-icon-label },
                     ]: Rectangle {
                         width: max(84px, top-nav-lbl.preferred-width + 20px);
                         height: 36px;
@@ -1137,6 +1155,17 @@ export component ManagerWindow inherits Window {
     in property <string> tab-security-label: "Security";
     in property <string> tab-activity-label: "Activity";
     in property <string> tab-limits-label: "Honest limits";
+    in property <string> tab-icon-label: "App Icon";
+
+    // App Icon tab
+    in property <string> icon-title: "App Icon";
+    in property <string> icon-subtitle: "Choose the icon shown for AppLock windows, taskbar, and shortcuts.";
+    in property <string> icon-note: "Window, taskbar, Start Menu, and Desktop shortcut icons update when selected. File Explorer icons embedded inside the .exe files stay fixed to the default icon.";
+    in property <string> icon-default-badge: "Default";
+    in property <string> icon-status: "";
+    in property <[AppIconOption]> app-icons: [];
+    in-out property <string> selected-app-icon: "hooded";
+    callback app-icon-selected(string);
 
     // Activity tab
     in property <[ActivityRow]> activity-rows: [];
@@ -1597,6 +1626,7 @@ export component ManagerWindow inherits Window {
             tab-security-label: root.tab-security-label;
             tab-activity-label: root.tab-activity-label;
             tab-limits-label: root.tab-limits-label;
+            tab-icon-label: root.tab-icon-label;
             theme-label: root.theme-label;
             select-tab(idx) => {
                 root.active-tab = idx;
@@ -1632,6 +1662,7 @@ export component ManagerWindow inherits Window {
                     tab-security-label: root.tab-security-label;
                     tab-activity-label: root.tab-activity-label;
                     tab-limits-label: root.tab-limits-label;
+                    tab-icon-label: root.tab-icon-label;
                     theme-label: root.theme-label;
                     select-tab(idx) => {
                         root.active-tab = idx;
@@ -2752,6 +2783,269 @@ export component ManagerWindow inherits Window {
                 }
             }
 
+            // Tab 6: App Icon selector
+            VerticalLayout {
+                visible: root.active-tab == 6;
+                padding: Tokens.space-lg;
+                spacing: Tokens.space-md;
+                alignment: start;
+
+                Text {
+                    text: root.icon-title;
+                    color: Tokens.text;
+                    font-size: Tokens.font-title;
+                    font-weight: 700;
+                    letter-spacing: Tokens.rtl ? 0px : 0.4px;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+
+                Text {
+                    text: root.icon-subtitle;
+                    color: Tokens.text-muted;
+                    font-size: Tokens.font-body;
+                    wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+
+                Flickable {
+                    vertical-stretch: 1;
+                    viewport-height: icon-list-col.preferred-height;
+
+                    icon-list-col := VerticalLayout {
+                        width: parent.width;
+                        padding: 6px;
+                        spacing: Tokens.space-gap;
+                        alignment: start;
+
+                        for opt in root.app-icons: Rectangle {
+                            min-height: 92px;
+                            background: (root.selected-app-icon == opt.id)
+                                ? Tokens.clay-pressed
+                                : (opt-touch.has-hover ? Tokens.bg : Tokens.surface);
+                            border-width: opt-focus.has-focus ? Tokens.focus-ring : ((root.selected-app-icon == opt.id) ? 2px : 1px);
+                            border-color: (opt-focus.has-focus || root.selected-app-icon == opt.id)
+                                ? Tokens.accent
+                                : Tokens.clay-highlight;
+                            border-radius: Tokens.radius-card;
+                            drop-shadow-offset-x: (root.selected-app-icon == opt.id) ? 0px : 6px;
+                            drop-shadow-offset-y: (root.selected-app-icon == opt.id) ? 0px : 6px;
+                            drop-shadow-blur: (root.selected-app-icon == opt.id) ? 0px : 16px;
+                            drop-shadow-color: (root.selected-app-icon == opt.id) ? Tokens.transparent : Tokens.clay-shadow;
+                            accessible-role: button;
+                            accessible-label: opt.label;
+
+                            animate background {
+                                duration: Tokens.anim-duration;
+                                easing: ease-out;
+                            }
+
+                            opt-focus := FocusScope {
+                                key-pressed(event) => {
+                                    if (event.text == Key.Return || event.text == " ") {
+                                        root.app-icon-selected(opt.id);
+                                        accept
+                                    }
+                                    reject
+                                }
+                            }
+
+                            opt-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.app-icon-selected(opt.id);
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding: Tokens.space-md;
+                                spacing: Tokens.space-md;
+                                alignment: start;
+
+                                // Left-aligned check indicator in RTL; right-aligned in LTR
+                                if Tokens.rtl: Rectangle {
+                                    width: 28px;
+                                    height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 14px;
+                                    background: (root.selected-app-icon == opt.id) ? Tokens.accent : Tokens.clay-pressed;
+                                    border-width: 1.5px;
+                                    border-color: (root.selected-app-icon == opt.id) ? Tokens.accent : Tokens.border;
+
+                                    if (root.selected-app-icon == opt.id): Path {
+                                        x: 6px;
+                                        y: 6px;
+                                        width: 16px;
+                                        height: 16px;
+                                        viewbox-width: 16;
+                                        viewbox-height: 16;
+                                        fill: Tokens.on-accent;
+                                        commands: "M 3 8.5 L 6.5 12 L 13 4.5 L 11.7 3.3 L 6.5 9.4 L 4.3 7.2 Z";
+                                    }
+                                }
+
+                                if Tokens.rtl: HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: Tokens.space-sm;
+                                    alignment: end;
+
+                                    if opt.is-default: Rectangle {
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: Tokens.bg;
+                                        border-width: 1px;
+                                        border-color: Tokens.border;
+                                        border-radius: Tokens.radius-pill;
+
+                                        HorizontalLayout {
+                                            padding-left: Tokens.space-sm;
+                                            padding-right: Tokens.space-sm;
+                                            Text {
+                                                text: root.icon-default-badge;
+                                                color: Tokens.text;
+                                                font-family: Tokens.font-mono;
+                                                font-size: Tokens.font-caption;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: opt.label;
+                                        color: Tokens.text;
+                                        font-size: Tokens.font-body;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+
+                                // Preview tile frame
+                                Rectangle {
+                                    width: 68px;
+                                    height: 68px;
+                                    y: (parent.height - self.height) / 2;
+                                    background: Tokens.clay-pressed;
+                                    border-top-left-radius: 18px;
+                                    border-top-right-radius: 18px;
+                                    border-bottom-right-radius: Tokens.rtl ? 6px : 18px;
+                                    border-bottom-left-radius: Tokens.rtl ? 18px : 6px;
+                                    border-width: 1px;
+                                    border-color: (root.selected-app-icon == opt.id) ? Tokens.accent : Tokens.border;
+
+                                    if opt.has-preview: Image {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: 60px;
+                                        height: 60px;
+                                        source: opt.preview;
+                                        image-fit: contain;
+                                    }
+                                }
+
+                                if !Tokens.rtl: HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: Tokens.space-sm;
+                                    alignment: start;
+
+                                    Text {
+                                        text: opt.label;
+                                        color: Tokens.text;
+                                        font-size: Tokens.font-body;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: left;
+                                    }
+
+                                    if opt.is-default: Rectangle {
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: Tokens.bg;
+                                        border-width: 1px;
+                                        border-color: Tokens.border;
+                                        border-radius: Tokens.radius-pill;
+
+                                        HorizontalLayout {
+                                            padding-left: Tokens.space-sm;
+                                            padding-right: Tokens.space-sm;
+                                            Text {
+                                                text: root.icon-default-badge;
+                                                color: Tokens.text;
+                                                font-family: Tokens.font-mono;
+                                                font-size: Tokens.font-caption;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !Tokens.rtl: Rectangle {
+                                    width: 28px;
+                                    height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 14px;
+                                    background: (root.selected-app-icon == opt.id) ? Tokens.accent : Tokens.clay-pressed;
+                                    border-width: 1.5px;
+                                    border-color: (root.selected-app-icon == opt.id) ? Tokens.accent : Tokens.border;
+
+                                    if (root.selected-app-icon == opt.id): Path {
+                                        x: 6px;
+                                        y: 6px;
+                                        width: 16px;
+                                        height: 16px;
+                                        viewbox-width: 16;
+                                        viewbox-height: 16;
+                                        fill: Tokens.on-accent;
+                                        commands: "M 3 8.5 L 6.5 12 L 13 4.5 L 11.7 3.3 L 6.5 9.4 L 4.3 7.2 Z";
+                                    }
+                                }
+                            }
+                        }
+
+                        if !root.icon-status.is-empty: Rectangle {
+                            background: Tokens.surface;
+                            border-color: Tokens.accent;
+                            border-width: 1px;
+                            border-radius: Tokens.radius-control;
+
+                            HorizontalLayout {
+                                padding: Tokens.space-sm;
+                                Text {
+                                    text: root.icon-status;
+                                    color: Tokens.text;
+                                    font-size: Tokens.font-caption;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: Tokens.rtl ? right : left;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            background: Tokens.surface;
+                            border-color: Tokens.clay-highlight;
+                            border-width: 1px;
+                            border-radius: Tokens.radius-card;
+                            drop-shadow-offset-x: 4px;
+                            drop-shadow-offset-y: 4px;
+                            drop-shadow-blur: 12px;
+                            drop-shadow-color: Tokens.clay-shadow;
+
+                            VerticalLayout {
+                                padding: Tokens.space-md;
+                                Text {
+                                    text: root.icon-note;
+                                    color: Tokens.text-muted;
+                                    font-size: Tokens.font-body;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: Tokens.rtl ? right : left;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Tab 4: Folders & Files (lock-only, visible in place)
             VaultPane {
                 visible: root.active-tab == 4;
@@ -2848,6 +3142,7 @@ export component ManagerWindow inherits Window {
                     tab-security-label: root.tab-security-label;
                     tab-activity-label: root.tab-activity-label;
                     tab-limits-label: root.tab-limits-label;
+                    tab-icon-label: root.tab-icon-label;
                     theme-label: root.theme-label;
                     select-tab(idx) => {
                         root.active-tab = idx;

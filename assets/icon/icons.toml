@@ -1,0 +1,42 @@
+# AppLock selectable icon catalog.
+# The first entry is the default icon ("hooded").
+#
+# To add a custom icon later:
+# 1. Place your multi-resolution `.ico` file (16, 24, 32, 48, 64, 128, 256 px) inside `assets/icon/`.
+# 2. Add one `[[icon]]` entry below pointing to that filename.
+# 3. Rebuild.
+
+[[icon]]
+id = "hooded"
+ico = "applock.ico"
+label_key = "mgr_icon_hooded"
+label_en = "Hooded"
+label_ur = "ہُڈ والا"
+
+[[icon]]
+id = "shield_lock"
+ico = "shield-lock.ico"
+label_key = "mgr_icon_shield_lock"
+label_en = "Shield & Lock"
+label_ur = "ڈھال اور تالا"
+
+[[icon]]
+id = "round_lock"
+ico = "round-lock.ico"
+label_key = "mgr_icon_round_lock"
+label_en = "Round Lock"
+label_ur = "گول تالا"
+
+[[icon]]
+id = "folder_lock"
+ico = "folder-lock.ico"
+label_key = "mgr_icon_folder_lock"
+label_en = "Folder & Lock"
+label_ur = "فولڈر اور تالا"
+
+[[icon]]
+id = "fingerprint_lock"
+ico = "fingerprint-lock.ico"
+label_key = "mgr_icon_fingerprint_lock"
+label_en = "Fingerprint & Lock"
+label_ur = "فنگر پرنٹ اور تالا"

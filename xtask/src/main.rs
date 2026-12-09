@@ -7,6 +7,7 @@ use std::process::{Command, ExitCode};
 
 const INSTALLER_MAX_BYTES: u64 = 10_485_760;
 const REQUIRED_EXE_ICON_SIZES: [u16; 7] = [16, 24, 32, 48, 64, 128, 256];
+const REQUIRED_LOCKUI_ICON_SIZES: [u16; 4] = [16, 24, 32, 48];
 const REQUIRED_SETUP_ICON_SIZES: [u16; 3] = [16, 32, 48];
 const RT_GROUP_ICON_ID: u32 = 14;
 
@@ -294,7 +295,12 @@ fn check_budgets(bin_dir: &str) -> ExitCode {
                 if size > limit {
                     failed = true;
                 }
-                match verify_pe_icon_sizes(&path, &REQUIRED_EXE_ICON_SIZES) {
+                let required_icons: &[u16] = if bin == "applock-lockui.exe" {
+                    &REQUIRED_LOCKUI_ICON_SIZES
+                } else {
+                    &REQUIRED_EXE_ICON_SIZES
+                };
+                match verify_pe_icon_sizes(&path, required_icons) {
                     Ok(dims) => println!("{}: icon resources {:?} [PASS]", path.display(), dims),
                     Err(err) => {
                         eprintln!("ICON CHECK FAIL: {err}");
@@ -362,7 +368,12 @@ fn package_release(args: &PackageArgs) -> ExitCode {
     let zip_name = format!("applock-{}-{arch}-portable.zip", args.version);
     let zip_path = dist_dir.join(&zip_name);
     let ps_zip = format!(
-        "Compress-Archive -Path '{bin_dir}\\applock-service.exe','{bin_dir}\\applock-agent.exe','{bin_dir}\\applock-lockui.exe','{bin_dir}\\applock-manager.exe' -DestinationPath '{}' -Force",
+        "$stage = Join-Path $env:TEMP ('applock_zip_' + [guid]::NewGuid().ToString('N')); \
+         New-Item -ItemType Directory -Force -Path (Join-Path $stage 'icons') | Out-Null; \
+         Copy-Item '{bin_dir}\\applock-service.exe','{bin_dir}\\applock-agent.exe','{bin_dir}\\applock-lockui.exe','{bin_dir}\\applock-manager.exe' $stage; \
+         Copy-Item 'assets\\icon\\*.ico' (Join-Path $stage 'icons'); \
+         Compress-Archive -Path (Join-Path $stage '*') -DestinationPath '{}' -Force; \
+         Remove-Item -Recurse -Force $stage",
         zip_path.display()
     );
     let zip_ok = Command::new("pwsh")
@@ -474,6 +485,25 @@ mod tests {
             .map_err(|_| "entry 0 off overflow".to_string())?;
         let corner_alpha = ico.get(first_off + 40 + 3).copied();
         assert_eq!(corner_alpha, Some(0));
+
+        for extra_ico in [
+            "assets/icon/shield-lock.ico",
+            "assets/icon/round-lock.ico",
+            "assets/icon/folder-lock.ico",
+            "assets/icon/fingerprint-lock.ico",
+        ] {
+            let extra = fs::read(root.join(extra_ico))
+                .map_err(|e| format!("missing {extra_ico}: {e}"))?;
+            let extra_dims = parse_ico_dimensions(&extra)?;
+            for &req in &REQUIRED_EXE_ICON_SIZES {
+                if !extra_dims.contains(&(req, req)) {
+                    return Err(format!("{extra_ico} missing {req}x{req} frame ({extra_dims:?})"));
+                }
+            }
+            let off0 = usize::try_from(read_u32_le(&extra, 6 + 12).ok_or("missing extra off0")?)
+                .map_err(|_| "extra off0 overflow".to_string())?;
+            assert_eq!(extra.get(off0 + 40 + 3).copied(), Some(0));
+        }
 
         for (file, expected_w, expected_h) in [
             ("assets/icon/applock-icon-1024.png", 1024_u32, 1024_u32),

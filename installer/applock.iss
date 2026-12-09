@@ -44,6 +44,7 @@ Source: "{#BinDir}\applock-service.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\applock-agent.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\applock-lockui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\applock-manager.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\icon\*.ico"; DestDir: "{app}\icons"; Flags: ignoreversion
 
 [Dirs]
 Name: "{commonappdata}\AppLock"

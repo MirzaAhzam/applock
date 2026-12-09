@@ -806,7 +806,7 @@ pub fn extract_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let mut info: ICONINFO = zeroed();
     if GetIconInfo(hicon, &raw mut info) == 0 {
         return None;

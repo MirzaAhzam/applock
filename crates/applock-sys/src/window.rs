@@ -1,11 +1,13 @@
 //! Safe Win32/DWM window bounds and topmost overlay positioning helpers.
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::mem::zeroed;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 
-use windows_sys::core::BOOL;
+use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -16,22 +18,27 @@ use windows_sys::Win32::Graphics::Gdi::{
     MonitorFromPoint, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGBQUAD,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{
+    FreeLibrary, GetModuleHandleW, GetProcAddress, LoadLibraryW,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows_sys::Win32::UI::Shell::{
+    SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    AllowSetForegroundWindow, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
     SendMessageTimeoutW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, ShowWindowAsync, TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, MSG,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
-    SM_CYSMICON, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+    HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE,
+    LR_SHARED, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON,
+    SM_CYSCREEN, SM_CYSMICON, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
     WM_ERASEBKGND, WM_GETTEXT, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
@@ -926,6 +933,32 @@ const WINDOWS_PERSONALIZE_SUBKEY: &str =
 const APPS_USE_LIGHT_THEME_VALUE: &str = "AppsUseLightTheme";
 const APPLOCK_USER_SUBKEY: &str = r"Software\AppLock";
 const APPLOCK_THEME_MODE_VALUE: &str = "ThemeMode";
+const APPLOCK_APP_ICON_VALUE: &str = "AppIcon";
+
+static DYNAMIC_SMALL_ICON: AtomicIsize = AtomicIsize::new(0);
+static DYNAMIC_BIG_ICON: AtomicIsize = AtomicIsize::new(0);
+
+const CLSID_SHELL_LINK: GUID = GUID {
+    data1: 0x0002_1401,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_ISHELL_LINK_W: GUID = GUID {
+    data1: 0x0002_14F9,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_IPERSIST_FILE: GUID = GUID {
+    data1: 0x0000_010B,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const COINIT_APARTMENTTHREADED_VAL: u32 = 0x2;
+const CLSCTX_INPROC_SERVER_VAL: u32 = 0x1;
+const STGM_READWRITE_VAL: u32 = 0x0000_0002;
 
 fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
     let subkey_w = to_wide_null(subkey);
@@ -1060,6 +1093,123 @@ pub fn resolve_effective_dark_theme(cli_override: Option<bool>) -> bool {
     )
 }
 
+fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: `subkey_w` is null-terminated; `hkey` receives a valid handle only on `ERROR_SUCCESS`.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut hkey,
+        )
+    };
+    if open_status != ERROR_SUCCESS || hkey.is_null() {
+        return None;
+    }
+    let mut buf = [0_u16; 128];
+    let mut byte_len = u32::try_from(std::mem::size_of_val(&buf)).unwrap_or(256);
+    let mut reg_type: u32 = 0;
+    // SAFETY: `hkey` is open and `buf` holds initialized `u16` storage matching `byte_len`.
+    let q_status = unsafe {
+        let res = RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            ptr::null(),
+            &raw mut reg_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &raw mut byte_len,
+        );
+        let _ = RegCloseKey(hkey);
+        res
+    };
+    if q_status != ERROR_SUCCESS || reg_type != REG_SZ {
+        return None;
+    }
+    let units = usize::try_from(byte_len / 2).unwrap_or(0).min(buf.len());
+    let slice = buf.get(..units)?;
+    let trimmed_len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16(slice.get(..trimmed_len)?).ok()
+}
+
+fn write_hkcu_string(subkey: &str, value_name: &str, value: &str) -> bool {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+    let data_w = to_wide_null(value);
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: `subkey_w` is null-terminated and `HKEY_CURRENT_USER` allows user-owned subkey writes.
+    let create_status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            ptr::null(),
+            &raw mut hkey,
+            ptr::null_mut(),
+        )
+    };
+    if create_status != ERROR_SUCCESS || hkey.is_null() {
+        return false;
+    }
+    let Ok(byte_len) = u32::try_from(data_w.len().saturating_mul(std::mem::size_of::<u16>()))
+    else {
+        // SAFETY: `hkey` was just opened by `RegCreateKeyExW`.
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return false;
+    };
+    // SAFETY: `hkey` is open; `value_w` and `data_w` are null-terminated UTF-16 buffers.
+    let set_status = unsafe {
+        let res = RegSetValueExW(
+            hkey,
+            value_w.as_ptr(),
+            0,
+            REG_SZ,
+            data_w.as_ptr().cast::<u8>(),
+            byte_len,
+        );
+        let _ = RegCloseKey(hkey);
+        res
+    };
+    set_status == ERROR_SUCCESS
+}
+
+/// Reads the user's selected application icon ID (`HKCU\Software\AppLock\AppIcon`), if saved.
+#[must_use]
+pub fn read_saved_app_icon_id() -> Option<String> {
+    read_hkcu_string(APPLOCK_USER_SUBKEY, APPLOCK_APP_ICON_VALUE)
+}
+
+/// Persists the user's selected application icon ID (`HKCU\Software\AppLock\AppIcon`).
+#[must_use]
+pub fn save_app_icon_id(icon_id: &str) -> bool {
+    write_hkcu_string(APPLOCK_USER_SUBKEY, APPLOCK_APP_ICON_VALUE, icon_id.trim())
+}
+
+/// Resolves `saved` against `valid_ids` (trimmed, ASCII case-insensitive), falling back to `default_id`.
+#[must_use]
+pub fn resolve_app_icon_id<'a>(
+    saved: Option<&str>,
+    valid_ids: &[&'a str],
+    default_id: &'a str,
+) -> &'a str {
+    let Some(raw) = saved.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_id;
+    };
+    valid_ids
+        .iter()
+        .copied()
+        .find(|cand| cand.eq_ignore_ascii_case(raw))
+        .unwrap_or(default_id)
+}
+
 /// Restores `HWND_TOPMOST` and foreground focus on `hwnd` after a Windows Hello prompt completes.
 pub fn restore_lock_hwnd_topmost(hwnd: isize) {
     if hwnd == 0 {
@@ -1187,6 +1337,299 @@ pub fn apply_window_icon_from_exe(hwnd: isize) {
             );
         }
     }
+}
+
+/// Loads `ico_path` via `LR_LOADFROMFILE` and applies both `ICON_SMALL` and `ICON_BIG` on `hwnd`,
+/// freeing any previous dynamic icon handles loaded by earlier calls in this process.
+pub fn apply_window_icon_from_ico_path(hwnd: isize, ico_path: &Path) -> bool {
+    if hwnd == 0 || !ico_path.is_file() {
+        return false;
+    }
+    let raw_hwnd = hwnd as HWND;
+    let path_w = to_wide_null(&ico_path.to_string_lossy());
+    // SAFETY: `raw_hwnd` is non-zero, `path_w` is null-terminated UTF-16, and previous
+    // `LR_LOADFROMFILE`-owned handles are destroyed only after `WM_SETICON` replaces them.
+    unsafe {
+        let sm_w = GetSystemMetrics(SM_CXSMICON);
+        let sm_h = GetSystemMetrics(SM_CYSMICON);
+        let h_small = LoadImageW(
+            ptr::null_mut(),
+            path_w.as_ptr(),
+            IMAGE_ICON,
+            sm_w,
+            sm_h,
+            LR_LOADFROMFILE,
+        );
+        let lg_w = GetSystemMetrics(SM_CXICON);
+        let lg_h = GetSystemMetrics(SM_CYICON);
+        let h_big = LoadImageW(
+            ptr::null_mut(),
+            path_w.as_ptr(),
+            IMAGE_ICON,
+            lg_w,
+            lg_h,
+            LR_LOADFROMFILE,
+        );
+        if h_small.is_null() && h_big.is_null() {
+            return false;
+        }
+        if !h_small.is_null() {
+            let _ = SendMessageW(
+                raw_hwnd,
+                WM_SETICON,
+                usize::try_from(ICON_SMALL).unwrap_or(0),
+                h_small as isize,
+            );
+            let prev = DYNAMIC_SMALL_ICON.swap(h_small as isize, Ordering::AcqRel);
+            if prev != 0 {
+                let _ = DestroyIcon(prev as HICON);
+            }
+        }
+        if !h_big.is_null() {
+            let _ = SendMessageW(
+                raw_hwnd,
+                WM_SETICON,
+                usize::try_from(ICON_BIG).unwrap_or(1),
+                h_big as isize,
+            );
+            let prev = DYNAMIC_BIG_ICON.swap(h_big as isize, Ordering::AcqRel);
+            if prev != 0 {
+                let _ = DestroyIcon(prev as HICON);
+            }
+        }
+    }
+    true
+}
+
+/// Decodes a `size x size` RGBA preview buffer directly from an `.ico` file on disk.
+#[must_use]
+pub fn extract_ico_preview_rgba(ico_path: &Path, size: i32) -> Option<(u32, u32, Vec<u8>)> {
+    if size <= 0 || !ico_path.is_file() {
+        return None;
+    }
+    let path_w = to_wide_null(&ico_path.to_string_lossy());
+    // SAFETY: `path_w` is null-terminated; `hicon` is converted and immediately destroyed.
+    unsafe {
+        let hicon = LoadImageW(
+            ptr::null_mut(),
+            path_w.as_ptr(),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_LOADFROMFILE,
+        );
+        if hicon.is_null() {
+            return None;
+        }
+        let rgba = crate::apps::hicon_to_rgba(hicon as HICON);
+        let _ = DestroyIcon(hicon as HICON);
+        rgba
+    }
+}
+
+type CoInitExFn = unsafe extern "system" fn(*const c_void, u32) -> i32;
+type CoCreateInstFn =
+    unsafe extern "system" fn(*const GUID, *mut c_void, u32, *const GUID, *mut *mut c_void) -> i32;
+type CoUninitFn = unsafe extern "system" fn();
+
+struct OleComScope {
+    dll: windows_sys::Win32::Foundation::HMODULE,
+    should_uninit: bool,
+    co_create: CoCreateInstFn,
+    co_uninit: Option<CoUninitFn>,
+}
+
+impl Drop for OleComScope {
+    fn drop(&mut self) {
+        // SAFETY: `co_uninit` is resolved from live `self.dll` which stays loaded until `FreeLibrary`.
+        unsafe {
+            if self.should_uninit {
+                if let Some(uninit) = self.co_uninit {
+                    uninit();
+                }
+            }
+            if !self.dll.is_null() {
+                let _ = FreeLibrary(self.dll);
+            }
+        }
+    }
+}
+
+fn open_ole_com_scope() -> Result<OleComScope, String> {
+    let dll_w = to_wide_null("ole32.dll");
+    // SAFETY: `ole32.dll` is a standard Windows system DLL; all proc names are null-terminated ASCII.
+    unsafe {
+        let dll = LoadLibraryW(dll_w.as_ptr());
+        if dll.is_null() {
+            return Err("failed to load ole32.dll".to_string());
+        }
+        let p_init = GetProcAddress(dll, c"CoInitializeEx".as_ptr().cast());
+        let p_create = GetProcAddress(dll, c"CoCreateInstance".as_ptr().cast());
+        let p_uninit = GetProcAddress(dll, c"CoUninitialize".as_ptr().cast());
+        let (Some(f_init), Some(f_create)) = (p_init, p_create) else {
+            let _ = FreeLibrary(dll);
+            return Err("missing COM entrypoints in ole32.dll".to_string());
+        };
+        let co_init: CoInitExFn = std::mem::transmute(f_init);
+        let co_create: CoCreateInstFn = std::mem::transmute(f_create);
+        let co_uninit: Option<CoUninitFn> = p_uninit.map(|f| std::mem::transmute(f));
+        let hr = co_init(ptr::null(), COINIT_APARTMENTTHREADED_VAL);
+        let rpc_changed = -2_147_417_850_i32; // RPC_E_CHANGED_MODE
+        if hr < 0 && hr != rpc_changed {
+            let _ = FreeLibrary(dll);
+            return Err(format!("CoInitializeEx failed: 0x{hr:08X}"));
+        }
+        Ok(OleComScope {
+            dll,
+            should_uninit: hr >= 0,
+            co_create,
+            co_uninit,
+        })
+    }
+}
+
+unsafe fn com_slot<F: Copy>(obj: *mut c_void, slot: usize) -> F {
+    let vtbl = *obj.cast::<*const *const c_void>();
+    let fn_ptr = *vtbl.add(slot);
+    std::mem::transmute_copy(&fn_ptr)
+}
+
+unsafe fn com_release(obj: *mut c_void) {
+    if !obj.is_null() {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = com_slot(obj, 2);
+        let _ = release(obj);
+    }
+}
+
+/// Outcome of refreshing `AppLock` Start Menu and Desktop `.lnk` shortcut icons.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShortcutIconReport {
+    /// Count of existing `.lnk` files whose icon location was updated.
+    pub updated: usize,
+    /// Count of `.lnk` files skipped due to standard-user permission limits.
+    pub permission_denied: usize,
+    /// Count of `.lnk` files that failed with another error.
+    pub failed: usize,
+}
+
+/// Updates `IconLocation` (index `0`) on an existing `.lnk` shortcut via `IShellLinkW` + `IPersistFile`.
+///
+/// # Errors
+///
+/// Returns an error description if COM initialization, shortcut loading, icon assignment,
+/// or saving fails.
+pub fn update_shortcut_icon(lnk_path: &Path, ico_path: &Path) -> Result<(), String> {
+    let com = open_ole_com_scope()?;
+    let lnk_w = to_wide_null(&lnk_path.to_string_lossy());
+    let ico_w = to_wide_null(&ico_path.to_string_lossy());
+
+    // SAFETY: COM interface pointers follow Win32 `IShellLinkW` and `IPersistFile` vtable ABI
+    // and are released before returning.
+    unsafe {
+        let mut shell_link: *mut c_void = ptr::null_mut();
+        let hr_create = (com.co_create)(
+            &raw const CLSID_SHELL_LINK,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER_VAL,
+            &raw const IID_ISHELL_LINK_W,
+            &raw mut shell_link,
+        );
+        if hr_create < 0 || shell_link.is_null() {
+            return Err(format!("CoCreateInstance(ShellLink) failed: 0x{hr_create:08X}"));
+        }
+
+        let mut persist_file: *mut c_void = ptr::null_mut();
+        let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+            com_slot(shell_link, 0);
+        let hr_qi = qi(shell_link, &raw const IID_IPERSIST_FILE, &raw mut persist_file);
+        if hr_qi < 0 || persist_file.is_null() {
+            com_release(shell_link);
+            return Err(format!("QueryInterface(IPersistFile) failed: 0x{hr_qi:08X}"));
+        }
+
+        let pf_load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32 =
+            com_slot(persist_file, 5);
+        let hr_load = pf_load(persist_file, lnk_w.as_ptr(), STGM_READWRITE_VAL);
+        if hr_load < 0 {
+            com_release(persist_file);
+            com_release(shell_link);
+            return Err(format!("IPersistFile::Load failed: 0x{hr_load:08X}"));
+        }
+
+        let sl_set_icon: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
+            com_slot(shell_link, 17);
+        let hr_icon = sl_set_icon(shell_link, ico_w.as_ptr(), 0);
+        if hr_icon < 0 {
+            com_release(persist_file);
+            com_release(shell_link);
+            return Err(format!("IShellLinkW::SetIconLocation failed: 0x{hr_icon:08X}"));
+        }
+
+        let pf_save: unsafe extern "system" fn(*mut c_void, *const u16, BOOL) -> i32 =
+            com_slot(persist_file, 6);
+        let hr_save = pf_save(persist_file, lnk_w.as_ptr(), 1);
+        com_release(persist_file);
+        com_release(shell_link);
+        if hr_save < 0 {
+            return Err(format!("IPersistFile::Save failed: 0x{hr_save:08X}"));
+        }
+
+        if let Ok(event) = i32::try_from(SHCNE_UPDATEITEM) {
+            SHChangeNotify(
+                event,
+                SHCNF_PATHW | SHCNF_FLUSH,
+                lnk_w.as_ptr().cast(),
+                ptr::null(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Updates existing user and common `AppLock` Start Menu / Desktop `.lnk` shortcuts to `ico_path`.
+#[must_use]
+pub fn update_applock_shortcut_icons(ico_path: &Path) -> ShortcutIconReport {
+    let mut report = ShortcutIconReport::default();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(app_data) = std::env::var("APPDATA") {
+        candidates.push(
+            PathBuf::from(app_data).join(r"Microsoft\Windows\Start Menu\Programs\AppLock\AppLock Manager.lnk"),
+        );
+    }
+    if let Ok(prog_data) = std::env::var("ProgramData") {
+        candidates.push(
+            PathBuf::from(prog_data).join(r"Microsoft\Windows\Start Menu\Programs\AppLock\AppLock Manager.lnk"),
+        );
+    }
+    if let Ok(user_prof) = std::env::var("USERPROFILE") {
+        candidates.push(PathBuf::from(user_prof).join(r"Desktop\AppLock.lnk"));
+    }
+    if let Ok(public_dir) = std::env::var("PUBLIC") {
+        candidates.push(PathBuf::from(public_dir).join(r"Desktop\AppLock.lnk"));
+    }
+
+    for lnk in candidates {
+        if !lnk.is_file() {
+            continue;
+        }
+        match update_shortcut_icon(&lnk, ico_path) {
+            Ok(()) => report.updated += 1,
+            Err(err) if err.contains("0x80070005") || err.contains("0x80030005") => {
+                report.permission_denied += 1;
+            }
+            Err(_) => report.failed += 1,
+        }
+    }
+
+    if report.updated > 0 {
+        if let Ok(assoc_evt) = i32::try_from(SHCNE_ASSOCCHANGED) {
+            // SAFETY: Broadcasts shell icon cache refresh after shortcut modifications.
+            unsafe {
+                SHChangeNotify(assoc_evt, SHCNF_IDLIST, ptr::null(), ptr::null());
+            }
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -1412,5 +1855,142 @@ mod tests {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr());
         }
         assert_eq!(read_hkcu_dword(temp_subkey, APPLOCK_THEME_MODE_VALUE), None);
+    }
+
+    #[test]
+    fn app_icon_preference_storage_and_invalid_fallback() {
+        use windows_sys::Win32::System::Registry::RegDeleteTreeW;
+
+        let valid = [
+            "hooded",
+            "shield_lock",
+            "round_lock",
+            "folder_lock",
+            "fingerprint_lock",
+        ];
+        assert_eq!(resolve_app_icon_id(None, &valid, "hooded"), "hooded");
+        assert_eq!(resolve_app_icon_id(Some(""), &valid, "hooded"), "hooded");
+        assert_eq!(
+            resolve_app_icon_id(Some("corrupted_value"), &valid, "hooded"),
+            "hooded"
+        );
+        assert_eq!(
+            resolve_app_icon_id(Some("  ROUND_LOCK "), &valid, "hooded"),
+            "round_lock"
+        );
+
+        let temp_subkey = r"Software\AppLock\UnitTestIconTmp";
+        assert_eq!(read_hkcu_string(temp_subkey, APPLOCK_APP_ICON_VALUE), None);
+        assert!(write_hkcu_string(
+            temp_subkey,
+            APPLOCK_APP_ICON_VALUE,
+            "shield_lock"
+        ));
+        let loaded = read_hkcu_string(temp_subkey, APPLOCK_APP_ICON_VALUE);
+        assert_eq!(loaded.as_deref(), Some("shield_lock"));
+        assert_eq!(
+            resolve_app_icon_id(loaded.as_deref(), &valid, "hooded"),
+            "shield_lock"
+        );
+
+        assert!(write_hkcu_string(
+            temp_subkey,
+            APPLOCK_APP_ICON_VALUE,
+            "invalid_choice"
+        ));
+        let invalid_loaded = read_hkcu_string(temp_subkey, APPLOCK_APP_ICON_VALUE);
+        assert_eq!(
+            resolve_app_icon_id(invalid_loaded.as_deref(), &valid, "hooded"),
+            "hooded"
+        );
+
+        let sub_w = to_wide_null(temp_subkey);
+        // SAFETY: Deletes only the dedicated unit-test temporary HKCU subkey created above.
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr());
+        }
+        assert_eq!(read_hkcu_string(temp_subkey, APPLOCK_APP_ICON_VALUE), None);
+    }
+
+    #[test]
+    fn shortcut_icon_location_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("applock_lnk_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let lnk_path = dir.join("test_shortcut.lnk");
+        let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("notepad.exe"));
+        let ico_path = dir.join("custom_icon.ico");
+        let _ = std::fs::write(&ico_path, b"stub");
+
+        let lnk_w = to_wide_null(&lnk_path.to_string_lossy());
+        let exe_w = to_wide_null(&exe_path.to_string_lossy());
+
+        let com = match open_ole_com_scope() {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        // SAFETY: Creates a temporary `.lnk` in `%TEMP%` with `IShellLinkW`, updates it with
+        // `update_shortcut_icon`, and verifies `GetIconLocation` returns `ico_path`.
+        unsafe {
+            let mut sl: *mut c_void = ptr::null_mut();
+            let hr = (com.co_create)(
+                &raw const CLSID_SHELL_LINK,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER_VAL,
+                &raw const IID_ISHELL_LINK_W,
+                &raw mut sl,
+            );
+            assert!(hr >= 0 && !sl.is_null());
+            let mut pf: *mut c_void = ptr::null_mut();
+            let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+                com_slot(sl, 0);
+            assert!(qi(sl, &raw const IID_IPERSIST_FILE, &raw mut pf) >= 0);
+            let set_path: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+                com_slot(sl, 20);
+            assert!(set_path(sl, exe_w.as_ptr()) >= 0);
+            let save: unsafe extern "system" fn(*mut c_void, *const u16, BOOL) -> i32 =
+                com_slot(pf, 6);
+            assert!(save(pf, lnk_w.as_ptr(), 1) >= 0);
+            com_release(pf);
+            com_release(sl);
+        }
+
+        assert!(update_shortcut_icon(&lnk_path, &ico_path).is_ok());
+
+        // SAFETY: Reloads temporary `.lnk` and reads `GetIconLocation` via COM vtable slot 16.
+        unsafe {
+            let mut sl: *mut c_void = ptr::null_mut();
+            let hr = (com.co_create)(
+                &raw const CLSID_SHELL_LINK,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER_VAL,
+                &raw const IID_ISHELL_LINK_W,
+                &raw mut sl,
+            );
+            assert!(hr >= 0 && !sl.is_null());
+            let mut pf: *mut c_void = ptr::null_mut();
+            let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+                com_slot(sl, 0);
+            assert!(qi(sl, &raw const IID_IPERSIST_FILE, &raw mut pf) >= 0);
+            let load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32 =
+                com_slot(pf, 5);
+            assert!(load(pf, lnk_w.as_ptr(), 0) >= 0);
+            let get_icon: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> i32 =
+                com_slot(sl, 16);
+            let mut icon_buf = [0_u16; 260];
+            let mut icon_idx = -1_i32;
+            let len_i32 = i32::try_from(icon_buf.len()).unwrap_or(260);
+            assert!(get_icon(sl, icon_buf.as_mut_ptr(), len_i32, &raw mut icon_idx) >= 0);
+            let end = icon_buf.iter().position(|&c| c == 0).unwrap_or(icon_buf.len());
+            let got = String::from_utf16_lossy(&icon_buf[..end]);
+            assert_eq!(got.to_ascii_lowercase(), ico_path.to_string_lossy().to_ascii_lowercase());
+            assert_eq!(icon_idx, 0);
+            com_release(pf);
+            com_release(sl);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
