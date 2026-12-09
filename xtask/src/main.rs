@@ -20,6 +20,7 @@ fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+#[cfg(test)]
 fn parse_ico_dimensions(raw: &[u8]) -> Result<Vec<(u16, u16)>, String> {
     if raw.len() < 6 {
         return Err("ICO header truncated".to_string());
@@ -294,11 +295,7 @@ fn check_budgets(bin_dir: &str) -> ExitCode {
                     failed = true;
                 }
                 match verify_pe_icon_sizes(&path, &REQUIRED_EXE_ICON_SIZES) {
-                    Ok(dims) => println!(
-                        "{}: icon resources {:?} [PASS]",
-                        path.display(),
-                        dims
-                    ),
+                    Ok(dims) => println!("{}: icon resources {:?} [PASS]", path.display(), dims),
                     Err(err) => {
                         eprintln!("ICON CHECK FAIL: {err}");
                         failed = true;
@@ -464,7 +461,8 @@ mod tests {
     fn icon_assets_contain_all_required_sizes_with_alpha() -> Result<(), String> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let ico_path = root.join("assets/icon/applock.ico");
-        let ico = fs::read(&ico_path).map_err(|e| format!("missing {}: {e}", ico_path.display()))?;
+        let ico =
+            fs::read(&ico_path).map_err(|e| format!("missing {}: {e}", ico_path.display()))?;
         let dims = parse_ico_dimensions(&ico)?;
         for &req in &REQUIRED_EXE_ICON_SIZES {
             if !dims.contains(&(req, req)) {

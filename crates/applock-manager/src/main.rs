@@ -27,10 +27,10 @@ use applock_sys::vault_acl::{
     is_onedrive_or_sync_path, open_ms_settings_uri, register_explorer_context_menu,
 };
 use applock_sys::window::{
-    apply_window_icon_from_exe, blit_rgba_opaque_gdi, clear_gdi_paint_pending, find_own_window_hwnd,
-    force_window_repaint, install_opaque_window_guard_with_mode, prepare_hwnd_for_hello_prompt,
-    read_saved_theme_override, read_windows_apps_use_dark_theme, resolve_effective_dark_theme,
-    save_theme_override, set_opaque_window_theme_dark, RenderMode,
+    apply_window_icon_from_exe, blit_rgba_opaque_gdi, clear_gdi_paint_pending,
+    find_own_window_hwnd, force_window_repaint, install_opaque_window_guard_with_mode,
+    prepare_hwnd_for_hello_prompt, read_saved_theme_override, read_windows_apps_use_dark_theme,
+    resolve_effective_dark_theme, save_theme_override, set_opaque_window_theme_dark, RenderMode,
 };
 use applock_sys::winevent::OwnFocusRepaintHook;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
