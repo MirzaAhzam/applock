@@ -1,8 +1,10 @@
-//! Generates a Win32 `.res` icon resource archive from `assets/icon/applock.ico`
-//! and instructs Cargo to link it into Windows binary targets.
+//! Generates a Win32 `.res` icon resource archive from `assets/icon/applock.ico`,
+//! generates `icon_catalog.rs` from `assets/icon/icons.toml`,
+//! and instructs Cargo to link the `.res` into Windows binary targets.
 
 use std::env;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
@@ -19,8 +21,19 @@ const RES_EMPTY_HEADER: [u8; 32] = [
 ];
 
 struct IcoSlice<'a> {
+    width: u16,
+    height: u16,
     dir_prefix: &'a [u8],
     pixels: &'a [u8],
+}
+
+#[derive(Default)]
+struct ParsedCatalogIcon {
+    id: String,
+    ico: String,
+    label_key: String,
+    label_en: String,
+    label_ur: String,
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
@@ -56,6 +69,10 @@ fn parse_ico(raw: &[u8]) -> Result<Vec<IcoSlice<'_>>, Box<dyn Error>> {
         let dir_prefix = raw
             .get(entry_off..entry_off + 12)
             .ok_or("missing ico directory prefix")?;
+        let raw_w = *dir_prefix.first().ok_or("missing width")?;
+        let raw_h = *dir_prefix.get(1).ok_or("missing height")?;
+        let width = if raw_w == 0 { 256 } else { u16::from(raw_w) };
+        let height = if raw_h == 0 { 256 } else { u16::from(raw_h) };
         let data_len = usize::try_from(read_u32_le(raw, entry_off + 8).ok_or("missing ico size")?)?;
         let data_off =
             usize::try_from(read_u32_le(raw, entry_off + 12).ok_or("missing ico offset")?)?;
@@ -63,7 +80,12 @@ fn parse_ico(raw: &[u8]) -> Result<Vec<IcoSlice<'_>>, Box<dyn Error>> {
         let pixels = raw
             .get(data_off..data_end)
             .ok_or("ico entry out of bounds")?;
-        slices.push(IcoSlice { dir_prefix, pixels });
+        slices.push(IcoSlice {
+            width,
+            height,
+            dir_prefix,
+            pixels,
+        });
     }
     Ok(slices)
 }
@@ -94,8 +116,15 @@ fn append_res_entry(
     Ok(())
 }
 
-fn build_res_from_ico(ico_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let entries = parse_ico(ico_bytes)?;
+fn build_res_from_ico(ico_bytes: &[u8], max_dim: Option<u16>) -> Result<Vec<u8>, Box<dyn Error>> {
+    let all_entries = parse_ico(ico_bytes)?;
+    let entries: Vec<&IcoSlice<'_>> = all_entries
+        .iter()
+        .filter(|e| max_dim.is_none_or(|cap| e.width <= cap && e.height <= cap))
+        .collect();
+    if entries.is_empty() {
+        return Err("no icon entries matched max dimension filter".into());
+    }
     let count = u16::try_from(entries.len())?;
 
     let mut out = Vec::with_capacity(ico_bytes.len() + 512);
@@ -117,13 +146,7 @@ fn build_res_from_ico(ico_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     Ok(out)
 }
 
-/// Generates `applock.res` from `assets/icon/applock.ico` and links it into Windows binaries.
-///
-/// # Errors
-///
-/// Returns an error if `assets/icon/applock.ico` cannot be read, is malformed, or the `.res`
-/// output cannot be written.
-pub(crate) fn embed_app_icon() -> Result<(), Box<dyn Error>> {
+fn embed_app_icon_with_cap(max_dim: Option<u16>) -> Result<(), Box<dyn Error>> {
     let target = env::var("TARGET").unwrap_or_default();
     if !target.contains("windows") {
         return Ok(());
@@ -134,7 +157,7 @@ pub(crate) fn embed_app_icon() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed={}", ico_path.display());
 
     let ico_bytes = fs::read(&ico_path)?;
-    let res_bytes = build_res_from_ico(&ico_bytes)?;
+    let res_bytes = build_res_from_ico(&ico_bytes, max_dim)?;
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let res_path = out_dir.join("applock.res");
@@ -144,5 +167,127 @@ pub(crate) fn embed_app_icon() -> Result<(), Box<dyn Error>> {
     }
 
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    Ok(())
+}
+
+/// Generates `applock.res` with all icon resolutions from `assets/icon/applock.ico`.
+///
+/// # Errors
+///
+/// Returns an error if `assets/icon/applock.ico` cannot be read, is malformed, or the `.res`
+/// output cannot be written.
+#[allow(dead_code)]
+pub(crate) fn embed_app_icon() -> Result<(), Box<dyn Error>> {
+    embed_app_icon_with_cap(None)
+}
+
+/// Generates a compact `applock.res` containing only `<= 48px` DIB frames for fast cold start.
+///
+/// # Errors
+///
+/// Returns an error if `assets/icon/applock.ico` cannot be read, is malformed, or the `.res`
+/// output cannot be written.
+#[allow(dead_code)]
+pub(crate) fn embed_compact_app_icon() -> Result<(), Box<dyn Error>> {
+    embed_app_icon_with_cap(Some(48))
+}
+
+fn parse_icons_toml(raw: &str) -> Result<Vec<ParsedCatalogIcon>, Box<dyn Error>> {
+    let mut list = Vec::new();
+    let mut current: Option<ParsedCatalogIcon> = None;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[icon]]" {
+            if let Some(item) = current.take() {
+                if !item.id.is_empty() && !item.ico.is_empty() {
+                    list.push(item);
+                }
+            }
+            current = Some(ParsedCatalogIcon::default());
+            continue;
+        }
+        let Some((k, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v_raw.trim().trim_matches('"').to_string();
+        if let Some(ref mut item) = current {
+            match key {
+                "id" => item.id = val,
+                "ico" => item.ico = val,
+                "label_key" => item.label_key = val,
+                "label_en" => item.label_en = val,
+                "label_ur" => item.label_ur = val,
+                _ => {}
+            }
+        }
+    }
+    if let Some(item) = current {
+        if !item.id.is_empty() && !item.ico.is_empty() {
+            list.push(item);
+        }
+    }
+    if list.is_empty() {
+        return Err("assets/icon/icons.toml has no [[icon]] entries".into());
+    }
+    Ok(list)
+}
+
+/// Generates `OUT_DIR/icon_catalog.rs` from `assets/icon/icons.toml`.
+///
+/// # Errors
+///
+/// Returns an error if `assets/icon/icons.toml` cannot be parsed or `icon_catalog.rs` cannot
+/// be written.
+#[allow(dead_code)]
+pub(crate) fn generate_icon_catalog(embed_ico_bytes: bool) -> Result<(), Box<dyn Error>> {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let icon_dir = manifest_dir.join("../../assets/icon");
+    let toml_path = icon_dir.join("icons.toml");
+    println!("cargo:rerun-if-changed={}", toml_path.display());
+
+    let raw = fs::read_to_string(&toml_path)?;
+    let entries = parse_icons_toml(&raw)?;
+
+    let mut src = String::from(
+        "#[allow(dead_code)]\npub(crate) struct CatalogIconDef {\n    pub id: &'static str,\n    pub ico_file: &'static str,\n    pub label_key: &'static str,\n    pub label_en: &'static str,\n    pub label_ur: &'static str,\n    pub ico_bytes: &'static [u8],\n}\n\npub(crate) const ICON_CATALOG: &[CatalogIconDef] = &[\n",
+    );
+
+    for entry in &entries {
+        let ico_path = icon_dir.join(&entry.ico);
+        if embed_ico_bytes {
+            println!("cargo:rerun-if-changed={}", ico_path.display());
+            if !ico_path.is_file() {
+                return Err(format!(
+                    "missing icon file referenced in icons.toml: {}",
+                    ico_path.display()
+                )
+                .into());
+            }
+        }
+        let ico_literal = if embed_ico_bytes {
+            let escaped = ico_path.display().to_string().escape_default().to_string();
+            format!("include_bytes!(\"{escaped}\")")
+        } else {
+            "&[]".to_string()
+        };
+        let _ = writeln!(
+            src,
+            "    CatalogIconDef {{ id: {:?}, ico_file: {:?}, label_key: {:?}, label_en: {:?}, label_ur: {:?}, ico_bytes: {ico_literal} }},",
+            entry.id, entry.ico, entry.label_key, entry.label_en, entry.label_ur
+        );
+    }
+    src.push_str("];\n");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    let out_path = out_dir.join("icon_catalog.rs");
+    let unchanged = fs::read_to_string(&out_path).is_ok_and(|existing| existing == src);
+    if !unchanged {
+        fs::write(&out_path, src)?;
+    }
     Ok(())
 }

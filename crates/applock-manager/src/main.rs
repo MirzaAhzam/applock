@@ -5,16 +5,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 mod hello;
+mod icon_catalog {
+    include!(concat!(env!("OUT_DIR"), "/icon_catalog.rs"));
+}
+
+const DEFAULT_APP_ICON_ID: &str = "hooded";
 
 use applock_core::rules::is_critical_system_app;
-use applock_i18n::{Language, LockStrings, ManagerStrings};
+use applock_i18n::{resolve_locale_string, Language, LockStrings, ManagerStrings};
 use applock_ipc::{Request, Response, HELLO_OUTCOME_CANCELLED_OR_ERROR, HELLO_OUTCOME_SIGNED};
 use applock_sys::apps::{
     browse_exe_dialog, enumerate_installed_apps, extract_icon_rgba, DiscoveredApp,
@@ -27,10 +32,12 @@ use applock_sys::vault_acl::{
     is_onedrive_or_sync_path, open_ms_settings_uri, register_explorer_context_menu,
 };
 use applock_sys::window::{
-    apply_window_icon_from_exe, blit_rgba_opaque_gdi, clear_gdi_paint_pending,
-    find_own_window_hwnd, force_window_repaint, install_opaque_window_guard_with_mode,
-    prepare_hwnd_for_hello_prompt, read_saved_theme_override, read_windows_apps_use_dark_theme,
-    resolve_effective_dark_theme, save_theme_override, set_opaque_window_theme_dark, RenderMode,
+    apply_window_icon_from_exe, apply_window_icon_from_ico_path, blit_rgba_opaque_gdi,
+    clear_gdi_paint_pending, extract_ico_preview_rgba, find_own_window_hwnd, force_window_repaint,
+    install_opaque_window_guard_with_mode, prepare_hwnd_for_hello_prompt, read_saved_app_icon_id,
+    read_saved_theme_override, read_windows_apps_use_dark_theme, resolve_app_icon_id,
+    resolve_effective_dark_theme, save_app_icon_id, save_theme_override,
+    set_opaque_window_theme_dark, update_applock_shortcut_icons, RenderMode,
 };
 use applock_sys::winevent::OwnFocusRepaintHook;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
@@ -89,7 +96,7 @@ mod slint_generated {
     slint::include_modules!();
 }
 
-use slint_generated::{ActivityRow, AppEntry, FolderEntry, ManagerWindow, Tokens};
+use slint_generated::{ActivityRow, AppEntry, AppIconOption, FolderEntry, ManagerWindow, Tokens};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
@@ -310,11 +317,136 @@ fn build_app_entries(
     entries
 }
 
+fn selected_catalog_icon(saved: Option<&str>) -> Option<&'static icon_catalog::CatalogIconDef> {
+    let valid_ids: Vec<&'static str> = icon_catalog::ICON_CATALOG.iter().map(|e| e.id).collect();
+    let default_id = icon_catalog::ICON_CATALOG
+        .first()
+        .map_or(DEFAULT_APP_ICON_ID, |e| e.id);
+    let chosen_id = resolve_app_icon_id(saved, &valid_ids, default_id);
+    icon_catalog::ICON_CATALOG
+        .iter()
+        .find(|e| e.id == chosen_id)
+        .or_else(|| icon_catalog::ICON_CATALOG.first())
+}
+
+fn ensure_runtime_icon_path(entry: &icon_catalog::CatalogIconDef) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("icons").join(entry.ico_file);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+            let dev_rel = dir.join("../../assets/icon").join(entry.ico_file);
+            if dev_rel.is_file() {
+                return Some(dev_rel);
+            }
+        }
+    }
+    let cwd_rel = PathBuf::from("assets/icon").join(entry.ico_file);
+    if cwd_rel.is_file() {
+        return Some(cwd_rel);
+    }
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let target_dir = PathBuf::from(local_app_data).join("AppLock").join("icons");
+    let _ = std::fs::create_dir_all(&target_dir);
+    let target_path = target_dir.join(entry.ico_file);
+    let needs_write = std::fs::metadata(&target_path)
+        .map(|m| m.len() != u64::try_from(entry.ico_bytes.len()).unwrap_or(0))
+        .unwrap_or(true);
+    if needs_write && std::fs::write(&target_path, entry.ico_bytes).is_err() {
+        return None;
+    }
+    Some(target_path)
+}
+
+fn apply_selected_icon_to_hwnd(hwnd: isize, entry: &icon_catalog::CatalogIconDef) {
+    if let Some(path) = ensure_runtime_icon_path(entry) {
+        if apply_window_icon_from_ico_path(hwnd, &path) {
+            return;
+        }
+    }
+    apply_window_icon_from_exe(hwnd);
+}
+
+fn localized_icon_label(entry: &icon_catalog::CatalogIconDef, lang: Language) -> String {
+    resolve_locale_string(lang, entry.label_key, entry.label_en, entry.label_ur)
+}
+
+fn populate_icon_options(window: &ManagerWindow, lang: Language) {
+    let saved = read_saved_app_icon_id();
+    let current_id = selected_catalog_icon(saved.as_deref()).map_or(DEFAULT_APP_ICON_ID, |e| e.id);
+    window.set_selected_app_icon(current_id.into());
+
+    let items: Vec<AppIconOption> = icon_catalog::ICON_CATALOG
+        .iter()
+        .map(|entry| {
+            let label = localized_icon_label(entry, lang);
+            let preview_img = ensure_runtime_icon_path(entry)
+                .and_then(|p| rgba_to_slint_image(extract_ico_preview_rgba(&p, 96)));
+            AppIconOption {
+                id: entry.id.into(),
+                label: label.into(),
+                has_preview: preview_img.is_some(),
+                preview: preview_img.unwrap_or_default(),
+                is_default: entry.id == DEFAULT_APP_ICON_ID,
+            }
+        })
+        .collect();
+    window.set_app_icons(ModelRc::new(VecModel::from(items)));
+}
+
+fn apply_icon_strings(window: &ManagerWindow, mgr_s: &ManagerStrings, lang: Language) {
+    window.set_tab_icon_label(mgr_s.tab_icon.clone().into());
+    window.set_icon_title(mgr_s.icon_title.clone().into());
+    window.set_icon_subtitle(mgr_s.icon_subtitle.clone().into());
+    window.set_icon_note(mgr_s.icon_note.clone().into());
+    window.set_icon_default_badge(mgr_s.icon_default_badge.clone().into());
+    populate_icon_options(window, lang);
+}
+
+fn wire_icon_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Language>>) {
+    let weak = window.as_weak();
+    let lang_cell = Rc::clone(current_lang);
+    window.on_app_icon_selected(move |icon_id| {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        let Some(entry) = selected_catalog_icon(Some(icon_id.as_str())) else {
+            return;
+        };
+        let _ = save_app_icon_id(entry.id);
+        w.set_selected_app_icon(entry.id.into());
+
+        if let Some(hwnd) = find_own_window_hwnd() {
+            apply_selected_icon_to_hwnd(hwnd, entry);
+        }
+
+        let mgr_s = ManagerStrings::load(lang_cell.get());
+        let label = localized_icon_label(entry, lang_cell.get());
+        let status = if let Some(ico_path) = ensure_runtime_icon_path(entry) {
+            let report = update_applock_shortcut_icons(&ico_path);
+            let mut msg = format!(
+                "{} {label}  |  {} {}",
+                mgr_s.icon_applied, mgr_s.icon_shortcuts_updated, report.updated
+            );
+            if report.permission_denied > 0 {
+                msg.push_str("  -  ");
+                msg.push_str(&mgr_s.icon_shortcuts_admin_note);
+            }
+            msg
+        } else {
+            format!("{} {label}", mgr_s.icon_applied)
+        };
+        w.set_icon_status(status.into());
+    });
+}
+
 fn apply_strings(window: &ManagerWindow, lang: Language) {
     let lock_s = LockStrings::load(lang);
     let mgr_s = ManagerStrings::load(lang);
     window.global::<Tokens>().set_rtl(lang.is_rtl());
     apply_hello_strings(window, &mgr_s);
+    apply_icon_strings(window, &mgr_s, lang);
     window.set_window_title(mgr_s.title.into());
     window.set_setup_title(mgr_s.setup_title.into());
     window.set_setup_prompt(mgr_s.setup_prompt.into());
@@ -2310,6 +2442,16 @@ fn run_hello_diag_cli(out_path: Option<&str>) -> ExitCode {
     }
 }
 
+/// Applies the user's saved icon (falling back to the embedded exe icon) to a Manager HWND.
+fn apply_saved_manager_icon(hwnd: isize) {
+    let saved_icon = read_saved_app_icon_id();
+    if let Some(entry) = selected_catalog_icon(saved_icon.as_deref()) {
+        apply_selected_icon_to_hwnd(hwnd, entry);
+    } else {
+        apply_window_icon_from_exe(hwnd);
+    }
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--version" || a == "-V") {
@@ -2357,6 +2499,7 @@ fn main() -> ExitCode {
     wire_folders_callbacks(&window, &current_lang);
     wire_security_callbacks(&window, &current_lang, &dark_mode, &follow_system_theme);
     wire_activity_callbacks(&window);
+    wire_icon_callbacks(&window, &current_lang);
 
     let weak_tab = window.as_weak();
     let lang_tab = Rc::clone(&current_lang);
@@ -2375,7 +2518,7 @@ fn main() -> ExitCode {
     let dark_guard = Arc::clone(&dark_mode);
     let follow_guard = Arc::clone(&follow_system_theme);
     if let Some(hwnd) = find_own_window_hwnd() {
-        apply_window_icon_from_exe(hwnd);
+        apply_saved_manager_icon(hwnd);
         let _ = install_opaque_window_guard_with_mode(hwnd, render_mode, move || {
             schedule_async_full_repaint(&weak_guard, &dark_guard, &follow_guard);
         });
@@ -2388,7 +2531,7 @@ fn main() -> ExitCode {
     let dark_focus = Arc::clone(&dark_mode);
     let follow_focus = Arc::clone(&follow_system_theme);
     let _focus_repaint_hook = OwnFocusRepaintHook::install(move |hwnd| {
-        apply_window_icon_from_exe(hwnd);
+        apply_saved_manager_icon(hwnd);
         let weak_cb = weak_focus.clone();
         let dark_cb = Arc::clone(&dark_focus);
         let follow_cb = Arc::clone(&follow_focus);
@@ -2604,5 +2747,29 @@ mod tests {
             assert_eq!(never.relock_code, i32::from(u16::MAX));
             assert_eq!(never.relock_label.as_str(), mgr_s.relock_never);
         }
+    }
+
+    #[test]
+    fn icon_catalog_exposes_five_entries_and_falls_back_to_hooded() {
+        let ids: Vec<&str> = icon_catalog::ICON_CATALOG.iter().map(|e| e.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "hooded",
+                "shield_lock",
+                "round_lock",
+                "folder_lock",
+                "fingerprint_lock"
+            ]
+        );
+        assert_eq!(selected_catalog_icon(None).map(|e| e.id), Some("hooded"));
+        assert_eq!(
+            selected_catalog_icon(Some("does_not_exist")).map(|e| e.id),
+            Some("hooded")
+        );
+        assert_eq!(
+            selected_catalog_icon(Some("SHIELD_LOCK")).map(|e| e.id),
+            Some("shield_lock")
+        );
     }
 }

@@ -423,6 +423,22 @@ pub struct ManagerStrings {
     pub bulk_partial_fail: String,
     /// Hint when protected list is empty.
     pub bulk_empty_hint: String,
+    /// App Icon navigation tab.
+    pub tab_icon: String,
+    /// App Icon page heading.
+    pub icon_title: String,
+    /// App Icon page subtitle.
+    pub icon_subtitle: String,
+    /// Honest note explaining that Explorer `.exe` icons stay fixed.
+    pub icon_note: String,
+    /// Badge shown on the default icon tile.
+    pub icon_default_badge: String,
+    /// Status prefix shown after selecting an icon.
+    pub icon_applied: String,
+    /// Status suffix showing how many `.lnk` shortcuts updated.
+    pub icon_shortcuts_updated: String,
+    /// Note shown if system shortcuts could not be modified without elevation.
+    pub icon_shortcuts_admin_note: String,
 }
 
 impl ManagerStrings {
@@ -503,6 +519,7 @@ impl ManagerStrings {
         s.load_hidden_strings(&map);
         s.load_hello_strings(&map);
         s.load_bulk_strings(&map);
+        s.load_icon_strings(&map);
         s
     }
 
@@ -621,6 +638,28 @@ impl ManagerStrings {
         self.bulk_empty_hint = get("mgr_bulk_empty_hint", "No apps in your protected list yet.");
     }
 
+    fn load_icon_strings(&mut self, map: &HashMap<String, String>) {
+        let get =
+            |k: &str, fallback: &str| map.get(k).cloned().unwrap_or_else(|| fallback.to_string());
+        self.tab_icon = get("mgr_tab_icon", "App Icon");
+        self.icon_title = get("mgr_icon_title", "App Icon");
+        self.icon_subtitle = get(
+            "mgr_icon_subtitle",
+            "Choose the icon shown for AppLock windows, taskbar, and shortcuts.",
+        );
+        self.icon_note = get(
+            "mgr_icon_note",
+            "Window, taskbar, Start Menu, and Desktop shortcut icons update when selected. File Explorer icons embedded inside the .exe files stay fixed to the default icon.",
+        );
+        self.icon_default_badge = get("mgr_icon_default_badge", "Default");
+        self.icon_applied = get("mgr_icon_applied", "Icon applied:");
+        self.icon_shortcuts_updated = get("mgr_icon_shortcuts_updated", "Shortcuts updated:");
+        self.icon_shortcuts_admin_note = get(
+            "mgr_icon_shortcuts_admin_note",
+            "Run Manager as Administrator if a system Start Menu or Public Desktop shortcut did not update.",
+        );
+    }
+
     fn load_hidden_strings(&mut self, map: &HashMap<String, String>) {
         let get =
             |k: &str, fallback: &str| map.get(k).cloned().unwrap_or_else(|| fallback.to_string());
@@ -737,6 +776,30 @@ fn parse_simple_toml(input: &str) -> HashMap<String, String> {
         }
     }
     map
+}
+
+/// Resolves an arbitrary locale key (`key`) for `lang`, falling back to `fallback_en`/`fallback_ur`.
+#[must_use]
+pub fn resolve_locale_string(
+    lang: Language,
+    key: &str,
+    fallback_en: &str,
+    fallback_ur: &str,
+) -> String {
+    let raw = match lang {
+        Language::En => EN_TOML,
+        Language::Ur => UR_TOML,
+    };
+    let map = parse_simple_toml(raw);
+    if !key.trim().is_empty() {
+        if let Some(found) = map.get(key.trim()) {
+            return found.clone();
+        }
+    }
+    match lang {
+        Language::En => fallback_en.to_string(),
+        Language::Ur => fallback_ur.to_string(),
+    }
 }
 
 #[cfg(test)]

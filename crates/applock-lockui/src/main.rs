@@ -22,10 +22,15 @@ use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
 use applock_sys::process::try_acquire_singleton;
 use applock_sys::vault_acl::{normalize_target_path, open_path_in_shell};
 use applock_sys::window::{
-    activate_centered_dialog, apply_window_icon_from_exe, configure_lock_overlay_hwnd,
-    find_own_window_hwnd, hide_hwnd_for_hello_prompt, prepare_hwnd_for_hello_prompt,
+    activate_centered_dialog, apply_window_icon_from_exe, apply_window_icon_from_ico_path,
+    configure_lock_overlay_hwnd, find_own_window_hwnd, hide_hwnd_for_hello_prompt,
+    prepare_hwnd_for_hello_prompt, read_saved_app_icon_id, resolve_app_icon_id,
     resolve_effective_dark_theme, WindowBounds,
 };
+
+mod icon_catalog {
+    include!(concat!(env!("OUT_DIR"), "/icon_catalog.rs"));
+}
 use hello::{
     evaluate_initial_hello_state, message_for_hello_state,
     perform_hello_unlock_roundtrip_cancellable, HelloAuthenticator, HelloPromptGate,
@@ -565,6 +570,58 @@ fn main() -> ExitCode {
     run_lockui(&args)
 }
 
+fn resolve_lockui_icon_entry(saved: Option<&str>) -> Option<&'static icon_catalog::CatalogIconDef> {
+    let valid_ids: Vec<&'static str> = icon_catalog::ICON_CATALOG.iter().map(|e| e.id).collect();
+    let default_id = icon_catalog::ICON_CATALOG
+        .first()
+        .map_or("hooded", |e| e.id);
+    let chosen = resolve_app_icon_id(saved, &valid_ids, default_id);
+    icon_catalog::ICON_CATALOG
+        .iter()
+        .find(|e| e.id == chosen)
+        .or_else(|| icon_catalog::ICON_CATALOG.first())
+}
+
+fn find_lockui_runtime_icon_path(ico_file: &str) -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("icons").join(ico_file);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+            let dev_rel = dir.join("../../assets/icon").join(ico_file);
+            if dev_rel.is_file() {
+                return Some(dev_rel);
+            }
+        }
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let local_path = std::path::PathBuf::from(local_app_data)
+            .join("AppLock")
+            .join("icons")
+            .join(ico_file);
+        if local_path.is_file() {
+            return Some(local_path);
+        }
+    }
+    let cwd_rel = std::path::PathBuf::from("assets/icon").join(ico_file);
+    cwd_rel.is_file().then_some(cwd_rel)
+}
+
+fn apply_saved_lockui_icon_lazy(hwnd: isize) {
+    let saved = read_saved_app_icon_id();
+    if let Some(entry) = resolve_lockui_icon_entry(saved.as_deref()) {
+        if entry.id != "hooded" {
+            if let Some(path) = find_lockui_runtime_icon_path(entry.ico_file) {
+                if apply_window_icon_from_ico_path(hwnd, &path) {
+                    return;
+                }
+            }
+        }
+    }
+    apply_window_icon_from_exe(hwnd);
+}
+
 fn configure_initial_window(
     window: &LockWindow,
     args: &CliArgs,
@@ -615,8 +672,8 @@ fn configure_initial_window(
             if let Some(shared) = hello_shared.as_ref() {
                 shared.cached_hwnd.store(hwnd, Ordering::Release);
             }
-            apply_window_icon_from_exe(hwnd);
             activate_centered_dialog(hwnd, target_pt, LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT, dpi);
+            apply_saved_lockui_icon_lazy(hwnd);
         }
     });
 
@@ -1570,5 +1627,21 @@ mod tests {
         assert!(!should_apply_overlay_update(false, true));
         assert!(!should_apply_overlay_update(true, true));
         assert!(should_apply_overlay_update(false, false));
+    }
+
+    #[test]
+    fn lockui_icon_choice_falls_back_to_default_on_invalid_or_missing() {
+        assert_eq!(
+            resolve_lockui_icon_entry(None).map(|e| e.id),
+            Some("hooded")
+        );
+        assert_eq!(
+            resolve_lockui_icon_entry(Some("nonexistent_icon")).map(|e| e.id),
+            Some("hooded")
+        );
+        assert_eq!(
+            resolve_lockui_icon_entry(Some("folder_lock")).map(|e| e.ico_file),
+            Some("folder-lock.ico")
+        );
     }
 }
