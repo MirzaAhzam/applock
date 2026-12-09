@@ -47,7 +47,7 @@ applock/
 │   └── manager/
 │
 ├── assets/
-│   ├── icons/                    # App icon (.ico), tray icons
+│   ├── icon/                     # App icon PNG sources (`applock-icon-1024.png`, `applock-icon-small.png`), `applock.ico`, `embed_icon.rs`
 │   └── fonts/                    # Only if licensed and justified (default: system fonts)
 │
 ├── locales/

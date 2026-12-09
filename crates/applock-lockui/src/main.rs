@@ -22,9 +22,9 @@ use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
 use applock_sys::process::try_acquire_singleton;
 use applock_sys::vault_acl::{normalize_target_path, open_path_in_shell};
 use applock_sys::window::{
-    activate_centered_dialog, configure_lock_overlay_hwnd, find_own_window_hwnd,
-    hide_hwnd_for_hello_prompt, prepare_hwnd_for_hello_prompt, resolve_effective_dark_theme,
-    WindowBounds,
+    activate_centered_dialog, apply_window_icon_from_exe, configure_lock_overlay_hwnd,
+    find_own_window_hwnd, hide_hwnd_for_hello_prompt, prepare_hwnd_for_hello_prompt,
+    resolve_effective_dark_theme, WindowBounds,
 };
 use hello::{
     evaluate_initial_hello_state, message_for_hello_state,
@@ -615,6 +615,7 @@ fn configure_initial_window(
             if let Some(shared) = hello_shared.as_ref() {
                 shared.cached_hwnd.store(hwnd, Ordering::Release);
             }
+            apply_window_icon_from_exe(hwnd);
             activate_centered_dialog(hwnd, target_pt, LOCK_DIALOG_WIDTH, LOCK_DIALOG_HEIGHT, dpi);
         }
     });

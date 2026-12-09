@@ -32,6 +32,8 @@ SolidCompression=yes
 WizardStyle=modern
 OutputDir={#OutDir}
 OutputBaseFilename=applock-{#AppVersion}-{#AppArch}-setup
+SetupIconFile=..\assets\icon\applock.ico
+UninstallDisplayIcon={app}\applock-manager.exe
 UninstallDisplayName=AppLock
 
 [Languages]
@@ -46,8 +48,12 @@ Source: "{#BinDir}\applock-manager.exe"; DestDir: "{app}"; Flags: ignoreversion
 [Dirs]
 Name: "{commonappdata}\AppLock"
 
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
 [Icons]
-Name: "{autoprograms}\AppLock\AppLock Manager"; Filename: "{app}\applock-manager.exe"
+Name: "{autoprograms}\AppLock\AppLock Manager"; Filename: "{app}\applock-manager.exe"; IconFilename: "{app}\applock-manager.exe"
+Name: "{autodesktop}\AppLock"; Filename: "{app}\applock-manager.exe"; IconFilename: "{app}\applock-manager.exe"; Tasks: desktopicon
 
 [Registry]
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AppLockAgent"; ValueData: """{app}\applock-agent.exe"""; Flags: uninsdeletevalue
