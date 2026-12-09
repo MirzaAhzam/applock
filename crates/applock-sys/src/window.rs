@@ -6,7 +6,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -17,6 +17,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGBQUAD,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect, GetMessageW,
@@ -24,14 +28,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
     TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_GETTEXT, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETTEXT, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
+    WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const WM_PAINT_MSG: u32 = 0x000F;
 const WM_SHOWWINDOW_MSG: u32 = 0x0018;
+const WM_SETTINGCHANGE_MSG: u32 = 0x001A;
 const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
 const WM_SYSCOLORCHANGE_MSG: u32 = 0x0015;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
@@ -593,11 +599,11 @@ unsafe fn paint_solid_erase_background(hwnd: HWND, wparam: WPARAM) {
     if GetClientRect(hwnd, &raw mut rc) == 0 {
         return;
     }
-    // Win32 COLORREF is `0x00BBGGRR`: `#121413` (dark) vs `#F6F5F2` (light).
+    // Win32 COLORREF is `0x00BBGGRR`: `#0E0F0C` (dark) vs `#ECE8DF` (light).
     let color = if OPAQUE_DARK_THEME.load(Ordering::Acquire) {
-        0x0013_1412_u32
+        0x000C_0F0E_u32
     } else {
-        0x00F2_F5F6_u32
+        0x00DF_E8EC_u32
     };
     let brush = CreateSolidBrush(color);
     if !brush.is_null() {
@@ -610,7 +616,11 @@ fn should_notify_for_message(mode: u8, msg: u32, wparam: WPARAM) -> bool {
     match msg {
         WM_ACTIVATE => (wparam & 0xFFFF) != 0,
         WM_SIZE => wparam != SIZE_MINIMIZED_STATE,
-        WM_SETFOCUS | WM_DISPLAYCHANGE_MSG | WM_SYSCOLORCHANGE_MSG | WM_THEMECHANGED_MSG => true,
+        WM_SETFOCUS
+        | WM_DISPLAYCHANGE_MSG
+        | WM_SYSCOLORCHANGE_MSG
+        | WM_THEMECHANGED_MSG
+        | WM_SETTINGCHANGE_MSG => true,
         WM_DPICHANGED_MSG | WM_DWMCOMPOSITIONCHANGED_MSG | WM_WTSSESSION_CHANGE_MSG => mode >= 1,
         WM_SHOWWINDOW_MSG => mode >= 1 && wparam != 0,
         WM_POWERBROADCAST_MSG => {
@@ -882,6 +892,171 @@ pub fn prepare_hwnd_for_hello_prompt(hwnd: isize) {
             }
         }
     }
+}
+
+/// Drops `HWND_TOPMOST`, hides `hwnd` (`SW_HIDE`) so it never covers or competes with
+/// Windows Hello, and allows Windows Security / `CredentialUIBroker` to take foreground focus.
+pub fn hide_hwnd_for_hello_prompt(hwnd: isize) {
+    const ASFW_ANY: u32 = u32::MAX;
+    // SAFETY: `AllowSetForegroundWindow(ASFW_ANY)` is valid for any process; if `hwnd` is a live
+    // window, dropping `HWND_TOPMOST` and hiding it guarantees Hello appears in the foreground alone.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if hwnd != 0 {
+            let raw_hwnd = hwnd as HWND;
+            if IsWindow(raw_hwnd) != 0 {
+                let _ = SetWindowPos(
+                    raw_hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                );
+                let _ = ShowWindow(raw_hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+const WINDOWS_PERSONALIZE_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+const APPS_USE_LIGHT_THEME_VALUE: &str = "AppsUseLightTheme";
+const APPLOCK_USER_SUBKEY: &str = r"Software\AppLock";
+const APPLOCK_THEME_MODE_VALUE: &str = "ThemeMode";
+
+fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: `subkey_w` is null-terminated; `hkey` receives an open handle only on `ERROR_SUCCESS`.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut hkey,
+        )
+    };
+    if open_status != ERROR_SUCCESS || hkey.is_null() {
+        return None;
+    }
+    let mut data: u32 = 0;
+    let mut data_size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    let mut reg_type: u32 = 0;
+    // SAFETY: `hkey` is open; `value_w` is null-terminated and `data` holds 4 initialized bytes.
+    let q_status = unsafe {
+        let res = RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            ptr::null(),
+            &raw mut reg_type,
+            (&raw mut data).cast::<u8>(),
+            &raw mut data_size,
+        );
+        let _ = RegCloseKey(hkey);
+        res
+    };
+    if q_status == ERROR_SUCCESS && reg_type == REG_DWORD && data_size == 4 {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn write_hkcu_dword(subkey: &str, value_name: &str, value: u32) -> bool {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: `subkey_w` is null-terminated and `HKEY_CURRENT_USER` allows user-owned subkey creation.
+    let create_status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            ptr::null(),
+            &raw mut hkey,
+            ptr::null_mut(),
+        )
+    };
+    if create_status != ERROR_SUCCESS || hkey.is_null() {
+        return false;
+    }
+    let val_size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    // SAFETY: `hkey` is open; `value_w` is null-terminated and `value` is valid stack `u32`.
+    let set_status = unsafe {
+        let res = RegSetValueExW(
+            hkey,
+            value_w.as_ptr(),
+            0,
+            REG_DWORD,
+            (&raw const value).cast::<u8>(),
+            val_size,
+        );
+        let _ = RegCloseKey(hkey);
+        res
+    };
+    set_status == ERROR_SUCCESS
+}
+
+/// Reads the current Windows per-user app theme (`AppsUseLightTheme`: `0` = dark, `1` = light).
+#[must_use]
+pub fn read_windows_apps_use_dark_theme() -> bool {
+    matches!(
+        read_hkcu_dword(WINDOWS_PERSONALIZE_SUBKEY, APPS_USE_LIGHT_THEME_VALUE),
+        Some(0)
+    )
+}
+
+/// Reads the user's explicit `AppLock` theme choice (`ThemeMode`: `1` = dark, `0` = light), if saved.
+#[must_use]
+pub fn read_saved_theme_override() -> Option<bool> {
+    match read_hkcu_dword(APPLOCK_USER_SUBKEY, APPLOCK_THEME_MODE_VALUE) {
+        Some(1) => Some(true),
+        Some(0) => Some(false),
+        _ => None,
+    }
+}
+
+/// Persists the user's explicit theme toggle choice (`HKCU\Software\AppLock\ThemeMode`).
+#[must_use]
+pub fn save_theme_override(dark: bool) -> bool {
+    write_hkcu_dword(
+        APPLOCK_USER_SUBKEY,
+        APPLOCK_THEME_MODE_VALUE,
+        u32::from(dark),
+    )
+}
+
+/// Resolves theme precedence cleanly: CLI override > saved user override > Windows system theme.
+#[must_use]
+pub const fn select_effective_dark_theme(
+    cli_override: Option<bool>,
+    saved_override: Option<bool>,
+    system_dark: bool,
+) -> bool {
+    if let Some(cli) = cli_override {
+        return cli;
+    }
+    if let Some(saved) = saved_override {
+        return saved;
+    }
+    system_dark
+}
+
+/// Resolves the effective dark-mode boolean for Manager and `LockUI` from CLI, HKCU override, or Windows theme.
+#[must_use]
+pub fn resolve_effective_dark_theme(cli_override: Option<bool>) -> bool {
+    select_effective_dark_theme(
+        cli_override,
+        read_saved_theme_override(),
+        read_windows_apps_use_dark_theme(),
+    )
 }
 
 /// Restores `HWND_TOPMOST` and foreground focus on `hwnd` after a Windows Hello prompt completes.
@@ -1161,5 +1336,39 @@ mod tests {
             close_app_window_hwnd(hwnd);
         });
         assert!(ok);
+    }
+
+    #[test]
+    fn theme_precedence_cli_then_saved_then_system() {
+        assert!(select_effective_dark_theme(Some(true), Some(false), false));
+        assert!(!select_effective_dark_theme(Some(false), Some(true), true));
+        assert!(select_effective_dark_theme(None, Some(true), false));
+        assert!(!select_effective_dark_theme(None, Some(false), true));
+        assert!(select_effective_dark_theme(None, None, true));
+        assert!(!select_effective_dark_theme(None, None, false));
+    }
+
+    #[test]
+    fn hkcu_dword_read_and_write_work_on_temp_subkey() {
+        use windows_sys::Win32::System::Registry::RegDeleteTreeW;
+
+        let temp_subkey = r"Software\AppLock\UnitTestThemeTmp";
+        assert_eq!(read_hkcu_dword(temp_subkey, "Missing"), None);
+        assert!(write_hkcu_dword(temp_subkey, APPLOCK_THEME_MODE_VALUE, 1));
+        assert_eq!(
+            read_hkcu_dword(temp_subkey, APPLOCK_THEME_MODE_VALUE),
+            Some(1)
+        );
+        assert!(write_hkcu_dword(temp_subkey, APPLOCK_THEME_MODE_VALUE, 0));
+        assert_eq!(
+            read_hkcu_dword(temp_subkey, APPLOCK_THEME_MODE_VALUE),
+            Some(0)
+        );
+        let sub_w = to_wide_null(temp_subkey);
+        // SAFETY: Deletes only the dedicated unit-test temporary HKCU subkey created above.
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr());
+        }
+        assert_eq!(read_hkcu_dword(temp_subkey, APPLOCK_THEME_MODE_VALUE), None);
     }
 }

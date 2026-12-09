@@ -28,10 +28,12 @@ use applock_sys::vault_acl::{
 use applock_sys::window::{
     blit_rgba_opaque_gdi, clear_gdi_paint_pending, find_own_window_hwnd, force_window_repaint,
     install_opaque_window_guard_with_mode, prepare_hwnd_for_hello_prompt,
-    set_opaque_window_theme_dark, RenderMode,
+    read_saved_theme_override, read_windows_apps_use_dark_theme, resolve_effective_dark_theme,
+    save_theme_override, set_opaque_window_theme_dark, RenderMode,
 };
 use applock_sys::winevent::OwnFocusRepaintHook;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Default)]
 struct AppLockCache {
@@ -57,7 +59,7 @@ use slint_generated::{ActivityRow, AppEntry, FolderEntry, ManagerWindow, Tokens}
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
     lang: Language,
-    dark: bool,
+    dark: Option<bool>,
     render_mode: RenderMode,
 }
 
@@ -76,7 +78,7 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut lang = Language::En;
-    let mut dark = false;
+    let mut dark = None;
     let mut render_mode = RenderMode::Default;
     let mut it = iter.into_iter();
     while let Some(flag) = it.next() {
@@ -94,7 +96,8 @@ where
                     }
                 }
             }
-            "--dark" => dark = true,
+            "--dark" => dark = Some(true),
+            "--light" => dark = Some(false),
             "--render-mode" => {
                 if let Some(val) = it.next() {
                     render_mode = parse_render_mode_value(val.as_str());
@@ -417,10 +420,33 @@ fn schedule_gdi_snapshot_blit(w: &ManagerWindow) {
     });
 }
 
-fn schedule_async_full_repaint(weak: &slint::Weak<ManagerWindow>) {
+fn apply_runtime_system_theme_if_following(
+    w: &ManagerWindow,
+    dark_mode: &AtomicBool,
+    follow_system_theme: &AtomicBool,
+) {
+    if !follow_system_theme.load(Ordering::Acquire) || read_saved_theme_override().is_some() {
+        return;
+    }
+    let sys_dark = read_windows_apps_use_dark_theme();
+    if sys_dark != dark_mode.load(Ordering::Acquire) {
+        dark_mode.store(sys_dark, Ordering::Release);
+        set_opaque_window_theme_dark(sys_dark);
+        w.global::<Tokens>().set_dark_mode(sys_dark);
+    }
+}
+
+fn schedule_async_full_repaint(
+    weak: &slint::Weak<ManagerWindow>,
+    dark_mode: &Arc<AtomicBool>,
+    follow_system_theme: &Arc<AtomicBool>,
+) {
     let weak_cb = weak.clone();
+    let dark_cb = Arc::clone(dark_mode);
+    let follow_cb = Arc::clone(follow_system_theme);
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = weak_cb.upgrade() {
+            apply_runtime_system_theme_if_following(&w, &dark_cb, &follow_cb);
             trigger_full_repaint(&w);
         }
     });
@@ -999,7 +1025,8 @@ fn wire_hello_callbacks(window: &ManagerWindow, current_lang: &Rc<Cell<Language>
 fn wire_security_callbacks(
     window: &ManagerWindow,
     current_lang: &Rc<Cell<Language>>,
-    dark_mode: &Rc<Cell<bool>>,
+    dark_mode: &Arc<AtomicBool>,
+    follow_system_theme: &Arc<AtomicBool>,
 ) {
     let weak = window.as_weak();
     let lang_cell = Rc::clone(current_lang);
@@ -1076,13 +1103,16 @@ fn wire_security_callbacks(
     });
 
     let weak = window.as_weak();
-    let theme_cell = Rc::clone(dark_mode);
+    let theme_flag = Arc::clone(dark_mode);
+    let follow_flag = Arc::clone(follow_system_theme);
     window.on_toggle_theme(move || {
         let Some(w) = weak.upgrade() else {
             return;
         };
-        let next = !theme_cell.get();
-        theme_cell.set(next);
+        let next = !theme_flag.load(Ordering::Acquire);
+        theme_flag.store(next, Ordering::Release);
+        follow_flag.store(false, Ordering::Release);
+        let _ = save_theme_override(next);
         set_opaque_window_theme_dark(next);
         w.global::<Tokens>().set_dark_mode(next);
         trigger_full_repaint(&w);
@@ -1876,16 +1906,20 @@ fn main() -> ExitCode {
     ensure_agent_running();
     let args = parse_args(raw_args);
     ACTIVE_RENDER_MODE.with(|cell| cell.set(args.render_mode));
-    set_opaque_window_theme_dark(args.dark);
+    let initial_dark = resolve_effective_dark_theme(args.dark);
+    set_opaque_window_theme_dark(initial_dark);
     let Ok(window) = ManagerWindow::new() else {
         return ExitCode::FAILURE;
     };
 
     let current_lang = Rc::new(Cell::new(args.lang));
-    let dark_mode = Rc::new(Cell::new(args.dark));
+    let dark_mode = Arc::new(AtomicBool::new(initial_dark));
+    let follow_system_theme = Arc::new(AtomicBool::new(
+        args.dark.is_none() && read_saved_theme_override().is_none(),
+    ));
     let locked_cache = Arc::new(Mutex::new(AppLockCache::default()));
 
-    window.global::<Tokens>().set_dark_mode(args.dark);
+    window.global::<Tokens>().set_dark_mode(initial_dark);
     apply_strings(&window, args.lang);
 
     let mut init_nonce = [0_u8; 16];
@@ -1904,7 +1938,7 @@ fn main() -> ExitCode {
     wire_gate_callbacks(&window, &current_lang, &locked_cache);
     wire_apps_callbacks(&window, &locked_cache);
     wire_folders_callbacks(&window, &current_lang);
-    wire_security_callbacks(&window, &current_lang, &dark_mode);
+    wire_security_callbacks(&window, &current_lang, &dark_mode, &follow_system_theme);
     wire_activity_callbacks(&window);
 
     let weak_tab = window.as_weak();
@@ -1921,9 +1955,11 @@ fn main() -> ExitCode {
     let _ = window.show();
     let render_mode = args.render_mode;
     let weak_guard = window.as_weak();
+    let dark_guard = Arc::clone(&dark_mode);
+    let follow_guard = Arc::clone(&follow_system_theme);
     if let Some(hwnd) = find_own_window_hwnd() {
         let _ = install_opaque_window_guard_with_mode(hwnd, render_mode, move || {
-            schedule_async_full_repaint(&weak_guard);
+            schedule_async_full_repaint(&weak_guard, &dark_guard, &follow_guard);
         });
     }
     if matches!(render_mode, RenderMode::GdiFallback) {
@@ -1931,12 +1967,18 @@ fn main() -> ExitCode {
     }
 
     let weak_focus = window.as_weak();
+    let dark_focus = Arc::clone(&dark_mode);
+    let follow_focus = Arc::clone(&follow_system_theme);
     let _focus_repaint_hook = OwnFocusRepaintHook::install(move |hwnd| {
         let weak_cb = weak_focus.clone();
+        let dark_cb = Arc::clone(&dark_focus);
+        let follow_cb = Arc::clone(&follow_focus);
         let _ = slint::invoke_from_event_loop(move || {
-            let _ = install_opaque_window_guard_with_mode(hwnd, render_mode, {
-                let w2 = weak_cb.clone();
-                move || schedule_async_full_repaint(&w2)
+            let w_repaint = weak_cb.clone();
+            let d_repaint = Arc::clone(&dark_cb);
+            let f_repaint = Arc::clone(&follow_cb);
+            let _ = install_opaque_window_guard_with_mode(hwnd, render_mode, move || {
+                schedule_async_full_repaint(&w_repaint, &d_repaint, &f_repaint);
             });
             if let Some(w) = weak_cb.upgrade() {
                 trigger_full_repaint(&w);
@@ -2022,10 +2064,17 @@ mod tests {
 
     #[test]
     fn parse_args_handles_lang_and_dark() {
+        let default_args = parse_args(Vec::<String>::new());
+        assert_eq!(default_args.lang, Language::En);
+        assert_eq!(default_args.dark, None);
+
         let parsed = parse_args(["--lang".to_string(), "ur".to_string(), "--dark".to_string()]);
         assert_eq!(parsed.lang, Language::Ur);
-        assert!(parsed.dark);
+        assert_eq!(parsed.dark, Some(true));
         assert_eq!(parsed.render_mode, RenderMode::Default);
+
+        let light = parse_args(["--light".to_string()]);
+        assert_eq!(light.dark, Some(false));
     }
 
     #[test]
