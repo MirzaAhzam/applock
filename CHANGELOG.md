@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.0](https://github.com/MirzaAhzam/applock/compare/v0.7.0...v0.8.0) (2026-12-09)
+
+
+### Features
+
+* **installer:** add AppLock icon across binaries, windows, and setup ([#78](https://github.com/MirzaAhzam/applock/issues/78)) ([1d25755](https://github.com/MirzaAhzam/applock/commit/1d25755c76d86c798e852b2c503c990170a7f07c))
+* **manager:** add App Icon selector and optimize LockUI cold start ([#79](https://github.com/MirzaAhzam/applock/issues/79)) ([c26de9d](https://github.com/MirzaAhzam/applock/commit/c26de9ddb082e15276b639740131ce664d647126))
+* **ui:** restyle Manager and LockUI with cyberpunk claymorphism ([#72](https://github.com/MirzaAhzam/applock/issues/72)) ([dc65786](https://github.com/MirzaAhzam/applock/commit/dc65786de8b974041baaf75f392dccc478da8642))
+
+
+### Bug Fixes
+
+* **lockui:** eliminate multi-session popup flicker and post-unlock reprompt ([#77](https://github.com/MirzaAhzam/applock/issues/77)) ([3faa6e4](https://github.com/MirzaAhzam/applock/commit/3faa6e464646597b60d6765cd2fbeaa9d265bae3))
+* **lockui:** make Hello sequential and follow Windows system theme ([#75](https://github.com/MirzaAhzam/applock/issues/75)) ([2eb4a95](https://github.com/MirzaAhzam/applock/commit/2eb4a95053d5409f7645b2345bae1edd4bd4e07d))
+* **service:** harden app unlock resume and add Manager Lock all ([#76](https://github.com/MirzaAhzam/applock/issues/76)) ([d67a0a7](https://github.com/MirzaAhzam/applock/commit/d67a0a763ff4edcb8e79ec04f62fad1c7448869a))
+
 ## [0.7.0](https://github.com/MirzaAhzam/applock/compare/v0.6.0...v0.7.0) (2026-12-06)
 
 
