@@ -1146,9 +1146,10 @@ fn launch_prewindow_lock_prompt(
     }
     let start_key = query_process_start_key(pid).unwrap_or(0);
     let parent_pid = query_parent_pid(pid).unwrap_or(0);
-    if unlocked_tracker.lock().is_ok_and(|mut u| {
-        u.is_unlocked_or_parent_with_key(pid, parent_pid, start_key, 0, false)
-    }) {
+    if unlocked_tracker
+        .lock()
+        .is_ok_and(|mut u| u.is_unlocked_or_parent_with_key(pid, parent_pid, start_key, 0, false))
+    {
         let _ = resume_process(pid);
         emit_agent_diag(
             "etw_lock_event",
@@ -1650,9 +1651,9 @@ fn handle_foreground_event(
     }
     if !is_explorer {
         let svc_unlocked = query_service_pid_unlocked(ev.pid, exe_name) == LockDecision::Allowed
-            || uwp_pkg
-                .as_deref()
-                .is_some_and(|pkg| query_service_pid_unlocked(ev.pid, pkg) == LockDecision::Allowed);
+            || uwp_pkg.as_deref().is_some_and(|pkg| {
+                query_service_pid_unlocked(ev.pid, pkg) == LockDecision::Allowed
+            });
         if svc_unlocked {
             let mut keys = vec![exe_name.to_string()];
             if let Some(ref pkg) = uwp_pkg {
@@ -1662,7 +1663,9 @@ fn handle_foreground_event(
                 tracker.mark_unlocked_with_key(ev.pid, start_key, false, &[ev.hwnd], keys);
             }
             if let Ok(mut guard) = active_overlays.lock() {
-                guard.retain(|_, o| o.is_explorer || (o.pid != ev.pid && !o.extra_pids.contains(&ev.pid)));
+                guard.retain(|_, o| {
+                    o.is_explorer || (o.pid != ev.pid && !o.extra_pids.contains(&ev.pid))
+                });
             }
             return;
         }
@@ -1833,11 +1836,8 @@ fn wake_result_pipe(pipe_name: &str) {
     }
 }
 
-fn spawn_result_pipe_listener<F>(
-    pipe_name: &str,
-    stop_flag: &Arc<AtomicBool>,
-    on_unlocked: F,
-) where
+fn spawn_result_pipe_listener<F>(pipe_name: &str, stop_flag: &Arc<AtomicBool>, on_unlocked: F)
+where
     F: FnOnce() + Send + 'static,
 {
     let Ok(server) = PipeServer::create(pipe_name) else {
@@ -2700,7 +2700,10 @@ mod tests {
 
     #[test]
     fn duplicate_session_guard_and_parent_unlock_prevent_reprompt() {
-        assert_eq!(classify_lockui_exit(Some(3)), LockUiOutcome::DuplicateSession);
+        assert_eq!(
+            classify_lockui_exit(Some(3)),
+            LockUiOutcome::DuplicateSession
+        );
 
         // Single-session deduplication blocks duplicate PID, child PID, and same non-explorer app_id.
         let mut overlays = HashMap::new();
@@ -2787,9 +2790,7 @@ mod tests {
             &notifs,
         );
         assert!(committed.load(Ordering::Acquire));
-        assert!(active_overlays
-            .lock()
-            .is_ok_and(|g| !g.contains_key(&-100)));
+        assert!(active_overlays.lock().is_ok_and(|g| !g.contains_key(&-100)));
         assert!(tracker_arc
             .lock()
             .is_ok_and(|mut g| g.is_unlocked(100, 11, false)));

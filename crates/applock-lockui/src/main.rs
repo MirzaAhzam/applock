@@ -1176,7 +1176,8 @@ fn apply_overlay_update(
     let was_visible_ui = Arc::clone(was_visible);
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = weak_ui.upgrade() {
-            let terminal = unlocked_ui.load(Ordering::Acquire) || cancelled_ui.load(Ordering::Acquire);
+            let terminal =
+                unlocked_ui.load(Ordering::Acquire) || cancelled_ui.load(Ordering::Acquire);
             if !should_apply_overlay_update(
                 gate_ui.is_in_flight(),
                 terminal,

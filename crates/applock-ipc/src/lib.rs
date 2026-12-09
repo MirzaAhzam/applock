@@ -136,13 +136,7 @@ impl OverlayUpdate {
             1 => WindowVisibility::Minimized,
             2 => WindowVisibility::Hidden,
             3 => WindowVisibility::Unfocused,
-            Request::QueryPidUnlocked { nonce, pid, app_id } => {
-            out.push(46);
-            out.extend_from_slice(nonce);
-            out.extend_from_slice(&pid.to_le_bytes());
-            write_bytes(out, app_id.as_bytes())?;
-        }
-        _ => return Err(IpcError::MalformedPayload),
+            _ => return Err(IpcError::MalformedPayload),
         };
         Ok(Self {
             nonce,
@@ -1561,20 +1555,6 @@ fn decode_diag_and_instance_request(
                 .to_string();
             Ok(Request::RelockPathNow { nonce, path })
         }
-        46 => {
-            if rest.len() < 4 {
-                return Err(IpcError::MalformedPayload);
-            }
-            let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-            let (raw, tail) = read_bytes(&rest[4..])?;
-            if !tail.is_empty() {
-                return Err(IpcError::TrailingBytes);
-            }
-            let app_id = std::str::from_utf8(raw)
-                .map_err(|_| IpcError::MalformedPayload)?
-                .to_string();
-            Ok(Request::QueryPidUnlocked { nonce, pid, app_id })
-        }
         _ => Err(IpcError::UnknownKind(kind)),
     }
 }
@@ -1641,20 +1621,6 @@ fn decode_hello_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Reques
                 secret: secret_slice.to_vec(),
                 enabled: tail[0] == 1,
             })
-        }
-        46 => {
-            if rest.len() < 4 {
-                return Err(IpcError::MalformedPayload);
-            }
-            let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-            let (raw, tail) = read_bytes(&rest[4..])?;
-            if !tail.is_empty() {
-                return Err(IpcError::TrailingBytes);
-            }
-            let app_id = std::str::from_utf8(raw)
-                .map_err(|_| IpcError::MalformedPayload)?
-                .to_string();
-            Ok(Request::QueryPidUnlocked { nonce, pid, app_id })
         }
         _ => Err(IpcError::UnknownKind(kind)),
     }
@@ -1727,12 +1693,6 @@ fn encode_hello_policy_body(req: &Request, out: &mut Vec<u8>) -> Result<(), IpcE
         | Request::BulkSetProtectedApps { .. }
         | Request::HelloBulkUnlockApps { .. }
         | Request::QueryPidUnlocked { .. } => encode_bulk_apps_request(req, out)?,
-        Request::QueryPidUnlocked { nonce, pid, app_id } => {
-            out.push(46);
-            out.extend_from_slice(nonce);
-            out.extend_from_slice(&pid.to_le_bytes());
-            write_bytes(out, app_id.as_bytes())?;
-        }
         _ => return Err(IpcError::MalformedPayload),
     }
     Ok(())
@@ -1808,20 +1768,6 @@ fn decode_hello_policy_request(
                 return Err(IpcError::TrailingBytes);
             }
             Ok(Request::ListHelloDiagnostics { nonce })
-        }
-        46 => {
-            if rest.len() < 4 {
-                return Err(IpcError::MalformedPayload);
-            }
-            let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-            let (raw, tail) = read_bytes(&rest[4..])?;
-            if !tail.is_empty() {
-                return Err(IpcError::TrailingBytes);
-            }
-            let app_id = std::str::from_utf8(raw)
-                .map_err(|_| IpcError::MalformedPayload)?
-                .to_string();
-            Ok(Request::QueryPidUnlocked { nonce, pid, app_id })
         }
         _ => Err(IpcError::UnknownKind(kind)),
     }
@@ -2169,13 +2115,7 @@ impl Response {
                 out.extend_from_slice(nonce);
                 out.extend_from_slice(&code.to_le_bytes());
             }
-            Request::QueryPidUnlocked { nonce, pid, app_id } => {
-            out.push(46);
-            out.extend_from_slice(nonce);
-            out.extend_from_slice(&pid.to_le_bytes());
-            write_bytes(out, app_id.as_bytes())?;
-        }
-        _ => return Err(IpcError::MalformedPayload),
+            _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
     }
