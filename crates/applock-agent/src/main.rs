@@ -147,6 +147,7 @@ impl UnlockedTracker {
         self.is_unlocked_with_key(pid, 0, hwnd, is_explorer)
     }
 
+    #[cfg(test)]
     fn is_unlocked_with_key(
         &mut self,
         pid: u32,

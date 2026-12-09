@@ -77,18 +77,8 @@ fn notify_result_pipe_unlocked(pipe_name: Option<&str>) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct OverlayGuardState {
-    in_flight: bool,
-    is_terminal: bool,
-    hello_busy: bool,
-    unlocking_fade: bool,
-}
-
-impl OverlayGuardState {
-    const fn allows_update(self) -> bool {
-        !(self.in_flight || self.is_terminal || self.hello_busy || self.unlocking_fade)
-    }
+const fn should_apply_overlay_update(hello_active: bool, session_ending: bool) -> bool {
+    !(hello_active || session_ending)
 }
 
 struct SessionFlags {
@@ -1197,14 +1187,11 @@ fn apply_overlay_update(
     let was_visible_ui = Arc::clone(was_visible);
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = weak_ui.upgrade() {
-            let guard_state = OverlayGuardState {
-                in_flight: gate_ui.is_in_flight(),
-                is_terminal: unlocked_ui.load(Ordering::Acquire)
-                    || cancelled_ui.load(Ordering::Acquire),
-                hello_busy: w.get_hello_busy(),
-                unlocking_fade: w.get_unlocking_fade(),
-            };
-            if !guard_state.allows_update() {
+            let hello_active = gate_ui.is_in_flight() || w.get_hello_busy();
+            let session_ending = unlocked_ui.load(Ordering::Acquire)
+                || cancelled_ui.load(Ordering::Acquire)
+                || w.get_unlocking_fade();
+            if !should_apply_overlay_update(hello_active, session_ending) {
                 return;
             }
             let dpi = dpi_from_scale_factor(w.window().scale_factor());
@@ -1578,40 +1565,9 @@ mod tests {
         assert_ne!(m1, m2);
 
         // Overlay updates must never reactivate a LockWindow during Hello or terminal states.
-        assert!(!OverlayGuardState {
-            in_flight: true,
-            is_terminal: false,
-            hello_busy: false,
-            unlocking_fade: false,
-        }
-        .allows_update());
-        assert!(!OverlayGuardState {
-            in_flight: false,
-            is_terminal: true,
-            hello_busy: false,
-            unlocking_fade: false,
-        }
-        .allows_update());
-        assert!(!OverlayGuardState {
-            in_flight: false,
-            is_terminal: false,
-            hello_busy: true,
-            unlocking_fade: false,
-        }
-        .allows_update());
-        assert!(!OverlayGuardState {
-            in_flight: false,
-            is_terminal: false,
-            hello_busy: false,
-            unlocking_fade: true,
-        }
-        .allows_update());
-        assert!(OverlayGuardState {
-            in_flight: false,
-            is_terminal: false,
-            hello_busy: false,
-            unlocking_fade: false,
-        }
-        .allows_update());
+        assert!(!should_apply_overlay_update(true, false));
+        assert!(!should_apply_overlay_update(false, true));
+        assert!(!should_apply_overlay_update(true, true));
+        assert!(should_apply_overlay_update(false, false));
     }
 }
