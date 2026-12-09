@@ -2894,7 +2894,7 @@ export component ManagerWindow inherits Window {
                                         background: Tokens.bg;
                                         border-width: 1px;
                                         border-color: Tokens.border;
-                                        border-radius: Tokens.radius-pill;
+                                        border-radius: Tokens.radius-nav;
 
                                         HorizontalLayout {
                                             padding-left: Tokens.space-sm;
@@ -2963,7 +2963,7 @@ export component ManagerWindow inherits Window {
                                         background: Tokens.bg;
                                         border-width: 1px;
                                         border-color: Tokens.border;
-                                        border-radius: Tokens.radius-pill;
+                                        border-radius: Tokens.radius-nav;
 
                                         HorizontalLayout {
                                             padding-left: Tokens.space-sm;
@@ -3003,7 +3003,7 @@ export component ManagerWindow inherits Window {
                             }
                         }
 
-                        if !root.icon-status.is-empty: Rectangle {
+                        if root.icon-status != "": Rectangle {
                             background: Tokens.surface;
                             border-color: Tokens.accent;
                             border-width: 1px;

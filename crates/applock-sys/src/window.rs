@@ -8,7 +8,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 
 use windows_sys::core::{BOOL, GUID};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    FreeLibrary, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -18,9 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     MonitorFromPoint, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGBQUAD,
 };
-use windows_sys::Win32::System::LibraryLoader::{
-    FreeLibrary, GetModuleHandleW, GetProcAddress, LoadLibraryW,
-};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -34,11 +34,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
     SendMessageTimeoutW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ShowWindowAsync, TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE,
-    HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE,
-    LR_SHARED, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON,
-    SM_CYSCREEN, SM_CYSMICON, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+    ShowWindow, ShowWindowAsync, TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HICON,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, LR_SHARED,
+    MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
+    SM_CYSMICON, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
     WM_ERASEBKGND, WM_GETTEXT, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
@@ -938,19 +938,19 @@ const APPLOCK_APP_ICON_VALUE: &str = "AppIcon";
 static DYNAMIC_SMALL_ICON: AtomicIsize = AtomicIsize::new(0);
 static DYNAMIC_BIG_ICON: AtomicIsize = AtomicIsize::new(0);
 
-const CLSID_SHELL_LINK: GUID = GUID {
+static CLSID_SHELL_LINK: GUID = GUID {
     data1: 0x0002_1401,
     data2: 0x0000,
     data3: 0x0000,
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
-const IID_ISHELL_LINK_W: GUID = GUID {
+static IID_ISHELL_LINK_W: GUID = GUID {
     data1: 0x0002_14F9,
     data2: 0x0000,
     data3: 0x0000,
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
-const IID_IPERSIST_FILE: GUID = GUID {
+static IID_IPERSIST_FILE: GUID = GUID {
     data1: 0x0000_010B,
     data2: 0x0000,
     data3: 0x0000,
@@ -1470,9 +1470,9 @@ fn open_ole_com_scope() -> Result<OleComScope, String> {
             let _ = FreeLibrary(dll);
             return Err("missing COM entrypoints in ole32.dll".to_string());
         };
-        let co_init: CoInitExFn = std::mem::transmute(f_init);
-        let co_create: CoCreateInstFn = std::mem::transmute(f_create);
-        let co_uninit: Option<CoUninitFn> = p_uninit.map(|f| std::mem::transmute(f));
+        let co_init = std::mem::transmute::<_, CoInitExFn>(f_init);
+        let co_create = std::mem::transmute::<_, CoCreateInstFn>(f_create);
+        let co_uninit = p_uninit.map(|f| std::mem::transmute::<_, CoUninitFn>(f));
         let hr = co_init(ptr::null(), COINIT_APARTMENTTHREADED_VAL);
         let rpc_changed = -2_147_417_850_i32; // RPC_E_CHANGED_MODE
         if hr < 0 && hr != rpc_changed {
@@ -1535,16 +1535,24 @@ pub fn update_shortcut_icon(lnk_path: &Path, ico_path: &Path) -> Result<(), Stri
             &raw mut shell_link,
         );
         if hr_create < 0 || shell_link.is_null() {
-            return Err(format!("CoCreateInstance(ShellLink) failed: 0x{hr_create:08X}"));
+            return Err(format!(
+                "CoCreateInstance(ShellLink) failed: 0x{hr_create:08X}"
+            ));
         }
 
         let mut persist_file: *mut c_void = ptr::null_mut();
         let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
             com_slot(shell_link, 0);
-        let hr_qi = qi(shell_link, &raw const IID_IPERSIST_FILE, &raw mut persist_file);
+        let hr_qi = qi(
+            shell_link,
+            &raw const IID_IPERSIST_FILE,
+            &raw mut persist_file,
+        );
         if hr_qi < 0 || persist_file.is_null() {
             com_release(shell_link);
-            return Err(format!("QueryInterface(IPersistFile) failed: 0x{hr_qi:08X}"));
+            return Err(format!(
+                "QueryInterface(IPersistFile) failed: 0x{hr_qi:08X}"
+            ));
         }
 
         let pf_load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32 =
@@ -1562,7 +1570,9 @@ pub fn update_shortcut_icon(lnk_path: &Path, ico_path: &Path) -> Result<(), Stri
         if hr_icon < 0 {
             com_release(persist_file);
             com_release(shell_link);
-            return Err(format!("IShellLinkW::SetIconLocation failed: 0x{hr_icon:08X}"));
+            return Err(format!(
+                "IShellLinkW::SetIconLocation failed: 0x{hr_icon:08X}"
+            ));
         }
 
         let pf_save: unsafe extern "system" fn(*mut c_void, *const u16, BOOL) -> i32 =
@@ -1593,12 +1603,14 @@ pub fn update_applock_shortcut_icons(ico_path: &Path) -> ShortcutIconReport {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(app_data) = std::env::var("APPDATA") {
         candidates.push(
-            PathBuf::from(app_data).join(r"Microsoft\Windows\Start Menu\Programs\AppLock\AppLock Manager.lnk"),
+            PathBuf::from(app_data)
+                .join(r"Microsoft\Windows\Start Menu\Programs\AppLock\AppLock Manager.lnk"),
         );
     }
     if let Ok(prog_data) = std::env::var("ProgramData") {
         candidates.push(
-            PathBuf::from(prog_data).join(r"Microsoft\Windows\Start Menu\Programs\AppLock\AppLock Manager.lnk"),
+            PathBuf::from(prog_data)
+                .join(r"Microsoft\Windows\Start Menu\Programs\AppLock\AppLock Manager.lnk"),
         );
     }
     if let Ok(user_prof) = std::env::var("USERPROFILE") {
@@ -1983,9 +1995,15 @@ mod tests {
             let mut icon_idx = -1_i32;
             let len_i32 = i32::try_from(icon_buf.len()).unwrap_or(260);
             assert!(get_icon(sl, icon_buf.as_mut_ptr(), len_i32, &raw mut icon_idx) >= 0);
-            let end = icon_buf.iter().position(|&c| c == 0).unwrap_or(icon_buf.len());
+            let end = icon_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(icon_buf.len());
             let got = String::from_utf16_lossy(&icon_buf[..end]);
-            assert_eq!(got.to_ascii_lowercase(), ico_path.to_string_lossy().to_ascii_lowercase());
+            assert_eq!(
+                got.to_ascii_lowercase(),
+                ico_path.to_string_lossy().to_ascii_lowercase()
+            );
             assert_eq!(icon_idx, 0);
             com_release(pf);
             com_release(sl);

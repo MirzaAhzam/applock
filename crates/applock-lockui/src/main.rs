@@ -570,11 +570,11 @@ fn main() -> ExitCode {
     run_lockui(&args)
 }
 
-fn resolve_lockui_icon_entry(
-    saved: Option<&str>,
-) -> Option<&'static icon_catalog::CatalogIconDef> {
+fn resolve_lockui_icon_entry(saved: Option<&str>) -> Option<&'static icon_catalog::CatalogIconDef> {
     let valid_ids: Vec<&'static str> = icon_catalog::ICON_CATALOG.iter().map(|e| e.id).collect();
-    let default_id = icon_catalog::ICON_CATALOG.first().map_or("hooded", |e| e.id);
+    let default_id = icon_catalog::ICON_CATALOG
+        .first()
+        .map_or("hooded", |e| e.id);
     let chosen = resolve_app_icon_id(saved, &valid_ids, default_id);
     icon_catalog::ICON_CATALOG
         .iter()

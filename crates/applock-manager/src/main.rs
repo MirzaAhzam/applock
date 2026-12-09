@@ -374,8 +374,7 @@ fn localized_icon_label(entry: &icon_catalog::CatalogIconDef, lang: Language) ->
 
 fn populate_icon_options(window: &ManagerWindow, lang: Language) {
     let saved = read_saved_app_icon_id();
-    let current_id = selected_catalog_icon(saved.as_deref())
-        .map_or(DEFAULT_APP_ICON_ID, |e| e.id);
+    let current_id = selected_catalog_icon(saved.as_deref()).map_or(DEFAULT_APP_ICON_ID, |e| e.id);
     window.set_selected_app_icon(current_id.into());
 
     let items: Vec<AppIconOption> = icon_catalog::ICON_CATALOG
@@ -2763,10 +2762,7 @@ mod tests {
                 "fingerprint_lock"
             ]
         );
-        assert_eq!(
-            selected_catalog_icon(None).map(|e| e.id),
-            Some("hooded")
-        );
+        assert_eq!(selected_catalog_icon(None).map(|e| e.id), Some("hooded"));
         assert_eq!(
             selected_catalog_icon(Some("does_not_exist")).map(|e| e.id),
             Some("hooded")

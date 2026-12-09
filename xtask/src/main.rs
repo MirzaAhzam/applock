@@ -336,6 +336,22 @@ fn find_iscc() -> PathBuf {
     PathBuf::from("iscc.exe")
 }
 
+fn create_portable_zip(bin_dir: &str, zip_path: &Path) -> bool {
+    let ps_zip = format!(
+        "$stage = Join-Path $env:TEMP ('applock_zip_' + [guid]::NewGuid().ToString('N')); \
+         New-Item -ItemType Directory -Force -Path (Join-Path $stage 'icons') | Out-Null; \
+         Copy-Item '{bin_dir}\\applock-service.exe','{bin_dir}\\applock-agent.exe','{bin_dir}\\applock-lockui.exe','{bin_dir}\\applock-manager.exe' $stage; \
+         Copy-Item 'assets\\icon\\*.ico' (Join-Path $stage 'icons'); \
+         Compress-Archive -Path (Join-Path $stage '*') -DestinationPath '{}' -Force; \
+         Remove-Item -Recurse -Force $stage",
+        zip_path.display()
+    );
+    Command::new("pwsh")
+        .args(["-NoProfile", "-Command", &ps_zip])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn package_release(args: &PackageArgs) -> ExitCode {
     let mut build_cmd = Command::new("cargo");
     build_cmd.args(["build", "--release", "--workspace", "--locked"]);
@@ -367,20 +383,7 @@ fn package_release(args: &PackageArgs) -> ExitCode {
     let arch = arch_from_target(args.target.as_deref());
     let zip_name = format!("applock-{}-{arch}-portable.zip", args.version);
     let zip_path = dist_dir.join(&zip_name);
-    let ps_zip = format!(
-        "$stage = Join-Path $env:TEMP ('applock_zip_' + [guid]::NewGuid().ToString('N')); \
-         New-Item -ItemType Directory -Force -Path (Join-Path $stage 'icons') | Out-Null; \
-         Copy-Item '{bin_dir}\\applock-service.exe','{bin_dir}\\applock-agent.exe','{bin_dir}\\applock-lockui.exe','{bin_dir}\\applock-manager.exe' $stage; \
-         Copy-Item 'assets\\icon\\*.ico' (Join-Path $stage 'icons'); \
-         Compress-Archive -Path (Join-Path $stage '*') -DestinationPath '{}' -Force; \
-         Remove-Item -Recurse -Force $stage",
-        zip_path.display()
-    );
-    let zip_ok = Command::new("pwsh")
-        .args(["-NoProfile", "-Command", &ps_zip])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !zip_ok {
+    if !create_portable_zip(&bin_dir, &zip_path) {
         eprintln!("failed to create portable zip");
         return ExitCode::FAILURE;
     }
@@ -492,12 +495,14 @@ mod tests {
             "assets/icon/folder-lock.ico",
             "assets/icon/fingerprint-lock.ico",
         ] {
-            let extra = fs::read(root.join(extra_ico))
-                .map_err(|e| format!("missing {extra_ico}: {e}"))?;
+            let extra =
+                fs::read(root.join(extra_ico)).map_err(|e| format!("missing {extra_ico}: {e}"))?;
             let extra_dims = parse_ico_dimensions(&extra)?;
             for &req in &REQUIRED_EXE_ICON_SIZES {
                 if !extra_dims.contains(&(req, req)) {
-                    return Err(format!("{extra_ico} missing {req}x{req} frame ({extra_dims:?})"));
+                    return Err(format!(
+                        "{extra_ico} missing {req}x{req} frame ({extra_dims:?})"
+                    ));
                 }
             }
             let off0 = usize::try_from(read_u32_le(&extra, 6 + 12).ok_or("missing extra off0")?)

@@ -262,7 +262,11 @@ pub(crate) fn generate_icon_catalog(embed_ico_bytes: bool) -> Result<(), Box<dyn
         if embed_ico_bytes {
             println!("cargo:rerun-if-changed={}", ico_path.display());
             if !ico_path.is_file() {
-                return Err(format!("missing icon file referenced in icons.toml: {}", ico_path.display()).into());
+                return Err(format!(
+                    "missing icon file referenced in icons.toml: {}",
+                    ico_path.display()
+                )
+                .into());
             }
         }
         let ico_literal = if embed_ico_bytes {
