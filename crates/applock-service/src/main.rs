@@ -2240,6 +2240,9 @@ fn dispatch_extra_request(
             locked,
             secret,
         } => handle_bulk_set_protected_apps_at(state, nonce, locked, &secret, now_unix_secs()),
+        Request::QueryPidUnlocked { nonce, pid, app_id } => {
+            handle_query_pid_unlocked(state, nonce, pid, &app_id)
+        }
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -2947,6 +2950,56 @@ fn list_protected_apps_status_response(
         .unwrap_or_default();
     apps.sort_by(|a, b| a.0.cmp(&b.0));
     Response::ProtectedAppsStatus { nonce, apps }
+}
+
+fn handle_query_pid_unlocked(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    pid: u32,
+    app_id: &str,
+) -> Response {
+    let key = app_id.trim().to_ascii_lowercase();
+    let now = now_unix_secs();
+    let Ok(mut guard) = state.lock() else {
+        return Response::AppLockStatus {
+            nonce,
+            locked: true,
+        };
+    };
+    if key.is_empty() || !guard.should_lock_app(&key, now) {
+        return Response::AppLockStatus {
+            nonce,
+            locked: false,
+        };
+    }
+    if pid != 0 && guard.has_unlocked_ancestor(&key, pid) {
+        return Response::AppLockStatus {
+            nonce,
+            locked: false,
+        };
+    }
+    let full_path = (pid != 0)
+        .then(|| query_image_path(pid))
+        .and_then(Result::ok);
+    let cat = full_path.as_deref().map_or_else(
+        || classify_app(&key, None),
+        |p| classify_with_runtime_markers(&mut guard, &key, p),
+    );
+    if matches!(cat, AppCategory::UwpStore | AppCategory::MultiProcess)
+        && guard
+            .unlocked_instances
+            .get(&key)
+            .is_some_and(|list| list.iter().any(|i| is_process_alive(i.root_pid)))
+    {
+        return Response::AppLockStatus {
+            nonce,
+            locked: false,
+        };
+    }
+    Response::AppLockStatus {
+        nonce,
+        locked: true,
+    }
 }
 
 fn apply_bulk_app_state(
@@ -6273,6 +6326,71 @@ mod tests {
             }
             let _ = child.kill();
             let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_pid_unlocked_tracks_live_unlocked_pid_and_relocks_after_exit() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let nonce = [88_u8; 16];
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetAppLocked {
+                    nonce,
+                    app_id: "notepad.exe".to_string(),
+                    locked: true,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+
+        if let Ok(mut child) = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "4", "127.0.0.1", ">nul"])
+            .spawn()
+        {
+            let pid = child.id();
+            assert!(matches!(
+                send_test_req(
+                    &state,
+                    &Request::QueryPidUnlocked {
+                        nonce,
+                        pid,
+                        app_id: "notepad.exe".to_string(),
+                    }
+                ),
+                Some(Response::AppLockStatus { locked: true, .. })
+            ));
+            if let Ok(mut guard) = state.lock() {
+                guard.record_unlocked_instance("notepad.exe", pid);
+            }
+            assert!(matches!(
+                send_test_req(
+                    &state,
+                    &Request::QueryPidUnlocked {
+                        nonce,
+                        pid,
+                        app_id: "notepad.exe".to_string(),
+                    }
+                ),
+                Some(Response::AppLockStatus { locked: false, .. })
+            ));
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(matches!(
+                send_test_req(
+                    &state,
+                    &Request::QueryPidUnlocked {
+                        nonce,
+                        pid,
+                        app_id: "notepad.exe".to_string(),
+                    }
+                ),
+                Some(Response::AppLockStatus { locked: true, .. })
+            ));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
