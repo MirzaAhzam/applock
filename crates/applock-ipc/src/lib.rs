@@ -136,7 +136,13 @@ impl OverlayUpdate {
             1 => WindowVisibility::Minimized,
             2 => WindowVisibility::Hidden,
             3 => WindowVisibility::Unfocused,
-            _ => return Err(IpcError::MalformedPayload),
+            Request::QueryPidUnlocked { nonce, pid, app_id } => {
+            out.push(46);
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(&pid.to_le_bytes());
+            write_bytes(out, app_id.as_bytes())?;
+        }
+        _ => return Err(IpcError::MalformedPayload),
         };
         Ok(Self {
             nonce,
@@ -503,6 +509,15 @@ pub enum Request {
         /// Signature bytes (empty when cancelled/errored; redacted in `Debug`).
         signature: Vec<u8>,
     },
+    /// Query whether a specific running process ID (or its unlocked tree/sibling) still requires locking (`kind = 46`).
+    QueryPidUnlocked {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Process ID observed by agent/ETW.
+        pid: u32,
+        /// Lowercase app executable name or UWP package prefix.
+        app_id: String,
+    },
 }
 
 /// Outcome tag on `HelloComplete`: cryptographic signature submitted.
@@ -835,6 +850,12 @@ fn fmt_hello_diag_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Res
             .field("algorithm", algorithm)
             .field("outcome_tag", outcome_tag)
             .field("signature_len", &signature.len())
+            .finish(),
+        Request::QueryPidUnlocked { nonce, pid, app_id } => f
+            .debug_struct("QueryPidUnlocked")
+            .field("nonce", nonce)
+            .field("pid", pid)
+            .field("app_id", app_id)
             .finish(),
         _ => Ok(()),
     }
@@ -1454,7 +1475,7 @@ impl Request {
             25..=30 => decode_diag_and_instance_request(kind, nonce, rest),
             31..=36 => decode_hello_request(kind, nonce, rest),
             37..=42 => decode_hello_policy_request(kind, nonce, rest),
-            43..=45 => decode_bulk_apps_request(kind, nonce, rest),
+            43..=46 => decode_bulk_apps_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -1540,6 +1561,20 @@ fn decode_diag_and_instance_request(
                 .to_string();
             Ok(Request::RelockPathNow { nonce, path })
         }
+        46 => {
+            if rest.len() < 4 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let (raw, tail) = read_bytes(&rest[4..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let app_id = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::QueryPidUnlocked { nonce, pid, app_id })
+        }
         _ => Err(IpcError::UnknownKind(kind)),
     }
 }
@@ -1606,6 +1641,20 @@ fn decode_hello_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Reques
                 secret: secret_slice.to_vec(),
                 enabled: tail[0] == 1,
             })
+        }
+        46 => {
+            if rest.len() < 4 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let (raw, tail) = read_bytes(&rest[4..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let app_id = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::QueryPidUnlocked { nonce, pid, app_id })
         }
         _ => Err(IpcError::UnknownKind(kind)),
     }
@@ -1676,7 +1725,14 @@ fn encode_hello_policy_body(req: &Request, out: &mut Vec<u8>) -> Result<(), IpcE
         }
         Request::ListProtectedAppsStatus { .. }
         | Request::BulkSetProtectedApps { .. }
-        | Request::HelloBulkUnlockApps { .. } => encode_bulk_apps_request(req, out)?,
+        | Request::HelloBulkUnlockApps { .. }
+        | Request::QueryPidUnlocked { .. } => encode_bulk_apps_request(req, out)?,
+        Request::QueryPidUnlocked { nonce, pid, app_id } => {
+            out.push(46);
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(&pid.to_le_bytes());
+            write_bytes(out, app_id.as_bytes())?;
+        }
         _ => return Err(IpcError::MalformedPayload),
     }
     Ok(())
@@ -1752,6 +1808,20 @@ fn decode_hello_policy_request(
                 return Err(IpcError::TrailingBytes);
             }
             Ok(Request::ListHelloDiagnostics { nonce })
+        }
+        46 => {
+            if rest.len() < 4 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let (raw, tail) = read_bytes(&rest[4..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let app_id = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::QueryPidUnlocked { nonce, pid, app_id })
         }
         _ => Err(IpcError::UnknownKind(kind)),
     }
@@ -2099,7 +2169,13 @@ impl Response {
                 out.extend_from_slice(nonce);
                 out.extend_from_slice(&code.to_le_bytes());
             }
-            _ => return Err(IpcError::MalformedPayload),
+            Request::QueryPidUnlocked { nonce, pid, app_id } => {
+            out.push(46);
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(&pid.to_le_bytes());
+            write_bytes(out, app_id.as_bytes())?;
+        }
+        _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
     }
@@ -2384,6 +2460,12 @@ fn encode_bulk_apps_request(req: &Request, out: &mut Vec<u8>) -> Result<(), IpcE
             out.push(*outcome_tag);
             write_bytes(out, signature)?;
         }
+        Request::QueryPidUnlocked { nonce, pid, app_id } => {
+            out.push(46);
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(&pid.to_le_bytes());
+            write_bytes(out, app_id.as_bytes())?;
+        }
         _ => return Err(IpcError::MalformedPayload),
     }
     Ok(())
@@ -2439,6 +2521,20 @@ fn decode_bulk_apps_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Re
                 outcome_tag,
                 signature: sig_slice.to_vec(),
             })
+        }
+        46 => {
+            if rest.len() < 4 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let pid = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let (raw, tail) = read_bytes(&rest[4..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            let app_id = std::str::from_utf8(raw)
+                .map_err(|_| IpcError::MalformedPayload)?
+                .to_string();
+            Ok(Request::QueryPidUnlocked { nonce, pid, app_id })
         }
         _ => Err(IpcError::UnknownKind(kind)),
     }
@@ -3413,6 +3509,16 @@ mod tests {
             apps: vec![("app.exe".to_string(), true); MAX_PROTECTED_APPS_IPC + 1],
         };
         assert_eq!(oversized_status.encode(), Err(IpcError::MalformedPayload));
+
+        let q = Request::QueryPidUnlocked {
+            nonce,
+            pid: 9876,
+            app_id: "msedge.exe".to_string(),
+        };
+        let mut q_bytes = q.encode()?;
+        assert_eq!(Request::decode(&q_bytes)?, q);
+        q_bytes.push(1);
+        assert_eq!(Request::decode(&q_bytes), Err(IpcError::TrailingBytes));
         Ok(())
     }
 }

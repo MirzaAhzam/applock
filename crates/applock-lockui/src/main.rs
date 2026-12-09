@@ -19,6 +19,7 @@ use applock_i18n::{Language, LockStrings};
 use applock_ipc::{OverlayUpdate, Request, Response, WindowVisibility};
 use applock_sys::crypto::fill_random;
 use applock_sys::pipe::{PipeClient, PipeServer, PIPE_NAME};
+use applock_sys::process::try_acquire_singleton;
 use applock_sys::vault_acl::{normalize_target_path, open_path_in_shell};
 use applock_sys::window::{
     activate_centered_dialog, configure_lock_overlay_hwnd, find_own_window_hwnd,
@@ -34,6 +35,56 @@ use hello::{
 const LOCK_DIALOG_WIDTH: i32 = 420;
 const LOCK_DIALOG_HEIGHT: i32 = 372;
 const MAX_ATTEMPTS_BEFORE_CLOSE: u8 = 3;
+const DUPLICATE_SESSION_EXIT_CODE: u8 = 3;
+
+fn fnv1a_64_lower(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        let lower = b.to_ascii_lowercase();
+        hash ^= u64::from(lower);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn session_mutex_name_for_args(args: &CliArgs) -> Option<String> {
+    if args.pid != 0 {
+        return Some(format!("Local\\AppLockLockUiPid_{}", args.pid));
+    }
+    if let Some(path) = args.toggle_path.as_deref().or(args.remove_path.as_deref()) {
+        let norm = normalize_target_path(path);
+        if !norm.is_empty() {
+            return Some(format!(
+                "Local\\AppLockLockUiPath_{:016x}",
+                fnv1a_64_lower(&norm)
+            ));
+        }
+    }
+    None
+}
+
+fn notify_result_pipe_unlocked(pipe_name: Option<&str>) {
+    let Some(name) = pipe_name.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    let mut nonce = [0_u8; 16];
+    let _ = fill_random(&mut nonce);
+    let Ok(frame) = (Response::Ack { nonce, ok: true }).encode() else {
+        return;
+    };
+    if let Ok(client) = PipeClient::connect(name, 250) {
+        let _ = client.write_frame(&frame);
+    }
+}
+
+const fn should_apply_overlay_update(
+    in_flight: bool,
+    is_terminal: bool,
+    hello_busy: bool,
+    unlocking_fade: bool,
+) -> bool {
+    !(in_flight || is_terminal || hello_busy || unlocking_fade)
+}
 
 fn format_subtitle(prefix: &str, app_name: &str) -> String {
     format!("{prefix} {app_name}")
@@ -110,6 +161,7 @@ struct CliArgs {
     dark: Option<bool>,
     bounds: Option<WindowBounds>,
     overlay_pipe: Option<String>,
+    result_pipe: Option<String>,
     toggle_path: Option<String>,
     remove_path: Option<String>,
     unlock_all_paths: bool,
@@ -126,6 +178,7 @@ impl Default for CliArgs {
             dark: None,
             bounds: None,
             overlay_pipe: None,
+            result_pipe: None,
             toggle_path: None,
             remove_path: None,
             unlock_all_paths: false,
@@ -179,6 +232,7 @@ where
             "--width" => width = it.next().and_then(|v| v.parse::<i32>().ok()),
             "--height" => height = it.next().and_then(|v| v.parse::<i32>().ok()),
             "--overlay-pipe" => assign_non_empty(&mut args.overlay_pipe, it.next()),
+            "--result-pipe" => assign_non_empty(&mut args.result_pipe, it.next()),
             "--toggle-path" => assign_non_empty(&mut args.toggle_path, it.next()),
             "--remove-path" => assign_non_empty(&mut args.remove_path, it.next()),
             "--open-after-unlock" => args.open_after_unlock = true,
@@ -547,6 +601,11 @@ fn configure_initial_window(
     let target_pt = target_center_point(args.bounds);
     let weak = window.as_weak();
     slint::Timer::single_shot(Duration::from_millis(15), move || {
+        if let Some(shared) = hello_shared.as_ref() {
+            if shared.is_terminal() || shared.gate.is_in_flight() {
+                return;
+            }
+        }
         let dpi = weak
             .upgrade()
             .map_or(96, |w| dpi_from_scale_factor(w.window().scale_factor()));
@@ -672,6 +731,7 @@ struct HelloUiShared {
     auth: Arc<dyn HelloAuthenticator>,
     strings: LockStrings,
     target_pid: u32,
+    result_pipe: Option<String>,
     current_bounds: Arc<Mutex<Option<WindowBounds>>>,
     cached_hwnd: AtomicIsize,
 }
@@ -750,18 +810,24 @@ fn launch_hello_prompt(
             shared.target_pid,
             &shared.hello_cancel,
         );
+        if matches!(result, HelloRoundtripResult::Unlocked) {
+            shared.unlocked.store(true, Ordering::Release);
+            notify_result_pipe_unlocked(shared.result_pipe.as_deref());
+        }
         let _ = slint::invoke_from_event_loop(move || {
             shared.gate.finish_prompt();
+            if matches!(result, HelloRoundtripResult::Unlocked) {
+                if let Some(w) = weak_ui.upgrade() {
+                    w.set_hello_busy(false);
+                }
+                let _ = slint::quit_event_loop();
+                return;
+            }
             let Some(w) = weak_ui.upgrade() else {
                 return;
             };
             w.set_hello_busy(false);
             if shared.is_terminal() {
-                return;
-            }
-            if matches!(result, HelloRoundtripResult::Unlocked) {
-                shared.unlocked.store(true, Ordering::Release);
-                let _ = slint::quit_event_loop();
                 return;
             }
             let restore_hwnd = if hwnd != 0 {
@@ -846,6 +912,7 @@ fn wire_unlock_callbacks<F>(
     unlocked: &Arc<AtomicBool>,
     cancelled: &Arc<AtomicBool>,
     hello_cancel: &Arc<AtomicBool>,
+    result_pipe: Option<String>,
     hello_shared: Option<Arc<HelloUiShared>>,
     verifier: F,
 ) where
@@ -879,6 +946,7 @@ fn wire_unlock_callbacks<F>(
         let unlocked_bg = Arc::clone(&unlocked_cb);
         let cancelled_bg = Arc::clone(&cancelled_unlock);
         let hello_cancel_bg = Arc::clone(&hello_cancel_unlock);
+        let result_pipe_bg = result_pipe.clone();
         let attempts_bg = Arc::clone(&failed_attempts);
         let strings_bg = strings.clone();
         let verifier_bg = Arc::clone(&verifier);
@@ -887,6 +955,8 @@ fn wire_unlock_callbacks<F>(
             let outcome = verifier_bg(&secret_owned);
             if matches!(outcome, VerifyOutcome::Allowed) {
                 hello_cancel_bg.store(true, Ordering::Release);
+                unlocked_bg.store(true, Ordering::Release);
+                notify_result_pipe_unlocked(result_pipe_bg.as_deref());
             }
             let _ = slint::invoke_from_event_loop(move || {
                 handle_verify_outcome(
@@ -923,6 +993,15 @@ fn run_lockui_with_verifier<F>(
 where
     F: Fn(&str) -> VerifyOutcome + Send + Sync + 'static,
 {
+    let _session_guard = if let Some(mutex_name) = session_mutex_name_for_args(args) {
+        match try_acquire_singleton(&mutex_name) {
+            Some(guard) => Some(guard),
+            None => return ExitCode::from(DUPLICATE_SESSION_EXIT_CODE),
+        }
+    } else {
+        None
+    };
+
     let strings = LockStrings::load(args.lang);
     let current_bounds = Arc::new(Mutex::new(args.bounds));
     let unlocked = Arc::new(AtomicBool::new(false));
@@ -943,6 +1022,7 @@ where
             auth,
             strings: strings.clone(),
             target_pid: args.pid,
+            result_pipe: args.result_pipe.clone(),
             current_bounds: Arc::clone(&current_bounds),
             cached_hwnd: AtomicIsize::new(0),
         })
@@ -957,6 +1037,8 @@ where
             || prepare_hwnd_for_hello_prompt(0),
         );
         if matches!(decision.roundtrip, Some(HelloRoundtripResult::Unlocked)) {
+            unlocked.store(true, Ordering::Release);
+            notify_result_pipe_unlocked(args.result_pipe.as_deref());
             return ExitCode::SUCCESS;
         }
         Some(decision)
@@ -974,6 +1056,8 @@ where
             pipe_name,
             Arc::clone(&current_bounds),
             Arc::clone(&hello_gate),
+            Arc::clone(&unlocked),
+            Arc::clone(&cancelled),
         );
     }
 
@@ -990,6 +1074,7 @@ where
         &unlocked,
         &cancelled,
         &hello_cancel,
+        args.result_pipe.clone(),
         hello_shared,
         verifier,
     );
@@ -1026,19 +1111,33 @@ fn spawn_overlay_listener(
     pipe_name: String,
     bounds_state: Arc<Mutex<Option<WindowBounds>>>,
     hello_gate: Arc<HelloPromptGate>,
+    unlocked: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
 ) {
     let weak_win = window.as_weak();
+    let was_visible = Arc::new(AtomicBool::new(true));
     thread::spawn(move || {
         let Ok(server) = PipeServer::create(&pipe_name) else {
             return;
         };
         loop {
+            if unlocked.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+                break;
+            }
             if server.accept().is_err() {
                 continue;
             }
             if let Ok(frame) = server.read_frame() {
                 if let Ok(update) = OverlayUpdate::decode(&frame) {
-                    apply_overlay_update(&weak_win, &bounds_state, &hello_gate, update);
+                    apply_overlay_update(
+                        &weak_win,
+                        &bounds_state,
+                        &hello_gate,
+                        &unlocked,
+                        &cancelled,
+                        &was_visible,
+                        update,
+                    );
                 }
             }
             server.disconnect();
@@ -1050,6 +1149,9 @@ fn apply_overlay_update(
     weak_win: &slint::Weak<LockWindow>,
     bounds_state: &Arc<Mutex<Option<WindowBounds>>>,
     hello_gate: &Arc<HelloPromptGate>,
+    unlocked: &Arc<AtomicBool>,
+    cancelled: &Arc<AtomicBool>,
+    was_visible: &Arc<AtomicBool>,
     update: OverlayUpdate,
 ) {
     let visible = update.visibility == WindowVisibility::Visible;
@@ -1069,22 +1171,34 @@ fn apply_overlay_update(
     };
     let weak_ui = weak_win.clone();
     let gate_ui = Arc::clone(hello_gate);
+    let unlocked_ui = Arc::clone(unlocked);
+    let cancelled_ui = Arc::clone(cancelled);
+    let was_visible_ui = Arc::clone(was_visible);
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = weak_ui.upgrade() {
-            if gate_ui.is_in_flight() {
+            let terminal = unlocked_ui.load(Ordering::Acquire) || cancelled_ui.load(Ordering::Acquire);
+            if !should_apply_overlay_update(
+                gate_ui.is_in_flight(),
+                terminal,
+                w.get_hello_busy(),
+                w.get_unlocking_fade(),
+            ) {
                 return;
             }
             let dpi = dpi_from_scale_factor(w.window().scale_factor());
             if let Some(hwnd) = find_own_window_hwnd() {
                 if visible {
-                    activate_centered_dialog(
-                        hwnd,
-                        target_pt,
-                        LOCK_DIALOG_WIDTH,
-                        LOCK_DIALOG_HEIGHT,
-                        dpi,
-                    );
+                    if !was_visible_ui.swap(true, Ordering::AcqRel) {
+                        activate_centered_dialog(
+                            hwnd,
+                            target_pt,
+                            LOCK_DIALOG_WIDTH,
+                            LOCK_DIALOG_HEIGHT,
+                            dpi,
+                        );
+                    }
                 } else {
+                    was_visible_ui.store(false, Ordering::Release);
                     configure_lock_overlay_hwnd(
                         hwnd,
                         WindowBounds {
@@ -1404,5 +1518,48 @@ mod tests {
         let dec_off = run_startup_hello_sequence(&auth_off, &gate_off, &cancel_off, 42, count_fg);
         assert!(!dec_off.plan.button_visible);
         assert_eq!(dec_off.roundtrip, None);
+    }
+
+    #[test]
+    fn single_session_guard_and_overlay_suppression_prevent_duplicate_popups() {
+        let parsed = parse_args([
+            "--pid".to_string(),
+            "7777".to_string(),
+            "--result-pipe".to_string(),
+            r"\\.\pipe\AppLockResult_7777".to_string(),
+        ]);
+        assert_eq!(
+            parsed.result_pipe.as_deref(),
+            Some(r"\\.\pipe\AppLockResult_7777")
+        );
+        let m1_opt = session_mutex_name_for_args(&parsed);
+        assert!(m1_opt.is_some());
+        let Some(m1) = m1_opt else {
+            return;
+        };
+        let guard_opt = try_acquire_singleton(&m1);
+        assert!(guard_opt.is_some());
+        let Some(_guard) = guard_opt else {
+            return;
+        };
+        assert!(
+            try_acquire_singleton(&m1).is_none(),
+            "second LockUI for same PID session must be rejected"
+        );
+
+        let path_args = parse_args(["--toggle-path".to_string(), r"C:\Vault\Docs".to_string()]);
+        let m2_opt = session_mutex_name_for_args(&path_args);
+        assert!(m2_opt.is_some());
+        let Some(m2) = m2_opt else {
+            return;
+        };
+        assert_ne!(m1, m2);
+
+        // Overlay updates must never reactivate a LockWindow during Hello or terminal states.
+        assert!(!should_apply_overlay_update(true, false, false, false));
+        assert!(!should_apply_overlay_update(false, true, false, false));
+        assert!(!should_apply_overlay_update(false, false, true, false));
+        assert!(!should_apply_overlay_update(false, false, false, true));
+        assert!(should_apply_overlay_update(false, false, false, false));
     }
 }
