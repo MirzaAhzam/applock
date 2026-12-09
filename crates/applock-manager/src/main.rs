@@ -96,7 +96,7 @@ mod slint_generated {
     slint::include_modules!();
 }
 
-use slint_generated::{ActivityRow, AppEntry, FolderEntry, ManagerWindow, Tokens};
+use slint_generated::{ActivityRow, AppEntry, AppIconOption, FolderEntry, ManagerWindow, Tokens};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {

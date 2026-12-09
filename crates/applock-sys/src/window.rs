@@ -1470,9 +1470,12 @@ fn open_ole_com_scope() -> Result<OleComScope, String> {
             let _ = FreeLibrary(dll);
             return Err("missing COM entrypoints in ole32.dll".to_string());
         };
-        let co_init = std::mem::transmute::<_, CoInitExFn>(f_init);
-        let co_create = std::mem::transmute::<_, CoCreateInstFn>(f_create);
-        let co_uninit = p_uninit.map(|f| std::mem::transmute::<_, CoUninitFn>(f));
+        let co_init =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, CoInitExFn>(f_init);
+        let co_create =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, CoCreateInstFn>(f_create);
+        let co_uninit = p_uninit
+            .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, CoUninitFn>(f));
         let hr = co_init(ptr::null(), COINIT_APARTMENTTHREADED_VAL);
         let rpc_changed = -2_147_417_850_i32; // RPC_E_CHANGED_MODE
         if hr < 0 && hr != rpc_changed {
