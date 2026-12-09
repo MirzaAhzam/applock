@@ -25,14 +25,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETTEXT, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
-    WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    IsWindow, IsWindowVisible, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageTimeoutW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, GWL_EXSTYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, MSG,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
+    SM_CYSMICON, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETTEXT, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const WM_PAINT_MSG: u32 = 0x000F;
@@ -1144,6 +1145,47 @@ where
             DispatchMessageW(&raw const msg);
         }
         true
+    }
+}
+
+/// Applies the current executable's embedded Win32 icon resource (group ID `1`) as both
+/// the title-bar (`ICON_SMALL`) and taskbar/Alt-Tab (`ICON_BIG`) window icons.
+pub fn apply_window_icon_from_exe(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let raw_hwnd = hwnd as HWND;
+    // SAFETY: `raw_hwnd` is non-zero. `GetModuleHandleW(null)` returns the current module handle,
+    // `without_provenance(1)` encodes Win32 integer resource ID `1`, and `LR_SHARED` returns
+    // shared OS-managed icon handles that require no caller destruction.
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        if hinst.is_null() {
+            return;
+        }
+        let res_id = ptr::without_provenance::<u16>(1);
+        let sm_w = GetSystemMetrics(SM_CXSMICON);
+        let sm_h = GetSystemMetrics(SM_CYSMICON);
+        let h_small = LoadImageW(hinst, res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+        if !h_small.is_null() {
+            let _ = SendMessageW(
+                raw_hwnd,
+                WM_SETICON,
+                usize::try_from(ICON_SMALL).unwrap_or(0),
+                h_small as isize,
+            );
+        }
+        let lg_w = GetSystemMetrics(SM_CXICON);
+        let lg_h = GetSystemMetrics(SM_CYICON);
+        let h_big = LoadImageW(hinst, res_id, IMAGE_ICON, lg_w, lg_h, LR_SHARED);
+        if !h_big.is_null() {
+            let _ = SendMessageW(
+                raw_hwnd,
+                WM_SETICON,
+                usize::try_from(ICON_BIG).unwrap_or(1),
+                h_big as isize,
+            );
+        }
     }
 }
 

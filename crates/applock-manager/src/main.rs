@@ -27,10 +27,10 @@ use applock_sys::vault_acl::{
     is_onedrive_or_sync_path, open_ms_settings_uri, register_explorer_context_menu,
 };
 use applock_sys::window::{
-    blit_rgba_opaque_gdi, clear_gdi_paint_pending, find_own_window_hwnd, force_window_repaint,
-    install_opaque_window_guard_with_mode, prepare_hwnd_for_hello_prompt,
-    read_saved_theme_override, read_windows_apps_use_dark_theme, resolve_effective_dark_theme,
-    save_theme_override, set_opaque_window_theme_dark, RenderMode,
+    apply_window_icon_from_exe, blit_rgba_opaque_gdi, clear_gdi_paint_pending,
+    find_own_window_hwnd, force_window_repaint, install_opaque_window_guard_with_mode,
+    prepare_hwnd_for_hello_prompt, read_saved_theme_override, read_windows_apps_use_dark_theme,
+    resolve_effective_dark_theme, save_theme_override, set_opaque_window_theme_dark, RenderMode,
 };
 use applock_sys::winevent::OwnFocusRepaintHook;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
@@ -2375,6 +2375,7 @@ fn main() -> ExitCode {
     let dark_guard = Arc::clone(&dark_mode);
     let follow_guard = Arc::clone(&follow_system_theme);
     if let Some(hwnd) = find_own_window_hwnd() {
+        apply_window_icon_from_exe(hwnd);
         let _ = install_opaque_window_guard_with_mode(hwnd, render_mode, move || {
             schedule_async_full_repaint(&weak_guard, &dark_guard, &follow_guard);
         });
@@ -2387,6 +2388,7 @@ fn main() -> ExitCode {
     let dark_focus = Arc::clone(&dark_mode);
     let follow_focus = Arc::clone(&follow_system_theme);
     let _focus_repaint_hook = OwnFocusRepaintHook::install(move |hwnd| {
+        apply_window_icon_from_exe(hwnd);
         let weak_cb = weak_focus.clone();
         let dark_cb = Arc::clone(&dark_focus);
         let follow_cb = Arc::clone(&follow_focus);
