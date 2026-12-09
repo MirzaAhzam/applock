@@ -1159,6 +1159,20 @@ export component ManagerWindow inherits Window {
     in property <string> locked-label: "Locked";
     in property <string> unlocked-label: "Unlocked";
     in property <string> unsafe-app-label: "Not safe to lock";
+    in property <int> protected-total-count: 0;
+    in property <int> protected-locked-count: 0;
+    in property <string> lock-all-label: "Lock all";
+    in property <string> unlock-all-label: "Unlock all";
+    in property <bool> bulk-confirm-open: false;
+    in property <string> bulk-confirm-prompt: "";
+    in property <string> bulk-confirm-btn-label: "Confirm unlock all";
+    in property <string> bulk-cancel-btn-label: "Cancel";
+    in property <string> bulk-hello-btn-label: "Use Windows Hello";
+    in-out property <string> bulk-pin-input: "";
+    in property <string> bulk-status: "";
+    in property <bool> bulk-is-error: false;
+    in property <bool> bulk-busy: false;
+    in property <bool> bulk-hello-available: false;
 
     // Security tab
     in property <string> current-pin-label: "Current PIN or password";
@@ -1266,6 +1280,10 @@ export component ManagerWindow inherits Window {
     callback toggle-app(string, bool);
     callback cycle-app-mode(string, int);
     callback toggle-app-password-only(string, bool);
+    callback bulk-toggle-apps-clicked();
+    callback bulk-unlock-confirm-submitted(string);
+    callback bulk-unlock-hello-clicked();
+    callback bulk-unlock-cancelled();
     callback toggle-folder-password-only(string, bool);
     callback toggle-hidden-password-only(string, bool);
     callback change-pin-submitted(string, string, string);
@@ -1699,6 +1717,121 @@ export component ManagerWindow inherits Window {
                                 root.browse-exe-clicked();
                             }
                         }
+
+                        CyberButton {
+                            width: 120px;
+                            enabled: root.protected-total-count > 0 && !root.bulk-busy;
+                            primary: root.protected-total-count > 0 && root.protected-locked-count < root.protected-total-count;
+                            label: (root.protected-total-count > 0 && root.protected-locked-count == root.protected-total-count)
+                                ? root.unlock-all-label
+                                : root.lock-all-label;
+                            activated => {
+                                root.bulk-toggle-apps-clicked();
+                            }
+                        }
+                    }
+
+                    if root.bulk-confirm-open: Rectangle {
+                        background: Tokens.surface;
+                        border-color: Tokens.accent;
+                        border-width: 1px;
+                        border-top-left-radius: Tokens.radius-card;
+                        border-top-right-radius: Tokens.radius-card;
+                        border-bottom-right-radius: Tokens.rtl ? Tokens.radius-cut : Tokens.radius-card;
+                        border-bottom-left-radius: Tokens.rtl ? Tokens.radius-card : Tokens.radius-cut;
+                        drop-shadow-offset-x: 4px;
+                        drop-shadow-offset-y: 4px;
+                        drop-shadow-blur: 12px;
+                        drop-shadow-color: Tokens.clay-shadow;
+
+                        VerticalLayout {
+                            padding: Tokens.space-md;
+                            spacing: Tokens.space-sm;
+
+                            Text {
+                                text: root.bulk-confirm-prompt;
+                                color: Tokens.text;
+                                font-size: Tokens.font-body;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                                horizontal-alignment: Tokens.rtl ? right : left;
+                            }
+
+                            HorizontalLayout {
+                                spacing: Tokens.space-sm;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 36px;
+                                    background: Tokens.clay-pressed;
+                                    border-radius: Tokens.radius-control;
+                                    border-width: bulk-pin-box.has-focus ? Tokens.focus-ring : 1px;
+                                    border-color: bulk-pin-box.has-focus ? Tokens.accent : Tokens.border;
+
+                                    bulk-pin-box := TextInput {
+                                        x: Tokens.space-sm;
+                                        width: parent.width - Tokens.space-sm * 2;
+                                        height: 100%;
+                                        text <=> root.bulk-pin-input;
+                                        input-type: password;
+                                        color: Tokens.text;
+                                        font-size: Tokens.font-body;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: Tokens.rtl ? right : left;
+                                        accepted => {
+                                            root.bulk-unlock-confirm-submitted(root.bulk-pin-input);
+                                        }
+                                    }
+
+                                    if root.bulk-pin-input == "": Text {
+                                        x: Tokens.space-sm;
+                                        width: parent.width - Tokens.space-sm * 2;
+                                        height: 100%;
+                                        text: root.pin-placeholder;
+                                        color: Tokens.text-muted;
+                                        font-size: Tokens.font-body;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: Tokens.rtl ? right : left;
+                                    }
+                                }
+
+                                CyberButton {
+                                    width: 150px;
+                                    primary: true;
+                                    enabled: !root.bulk-busy;
+                                    label: root.bulk-busy ? root.checking-label : root.bulk-confirm-btn-label;
+                                    activated => {
+                                        root.bulk-unlock-confirm-submitted(root.bulk-pin-input);
+                                    }
+                                }
+
+                                if root.bulk-hello-available: CyberButton {
+                                    width: 150px;
+                                    enabled: !root.bulk-busy;
+                                    label: root.bulk-hello-btn-label;
+                                    activated => {
+                                        root.bulk-unlock-hello-clicked();
+                                    }
+                                }
+
+                                CyberButton {
+                                    width: 96px;
+                                    enabled: !root.bulk-busy;
+                                    label: root.bulk-cancel-btn-label;
+                                    activated => {
+                                        root.bulk-unlock-cancelled();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.bulk-status != "": Text {
+                        text: root.bulk-status;
+                        color: root.bulk-is-error ? Tokens.danger : Tokens.accent;
+                        font-size: Tokens.font-caption;
+                        wrap: word-wrap;
+                        horizontal-alignment: Tokens.rtl ? right : left;
                     }
 
                     if root.loading-apps: Rectangle {

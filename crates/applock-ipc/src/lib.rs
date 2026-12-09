@@ -12,6 +12,7 @@ const MAGIC: &[u8; 4] = b"APLK";
 const HEADER_LEN: usize = 4 + 2 + 1 + 16; // magic + version + kind + nonce
 const MAX_DIAGNOSTIC_LINES: usize = 64;
 const RESP_DIAGNOSTIC_LINES: u8 = 115;
+const MAX_PROTECTED_APPS_IPC: usize = 1024;
 
 /// Error returned when encoding or decoding an IPC frame fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -475,6 +476,33 @@ pub enum Request {
         /// Per-request random nonce.
         nonce: [u8; 16],
     },
+    /// Request all protected apps with their current lock/unlock enabled status (`kind = 43`).
+    ListProtectedAppsStatus {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+    },
+    /// Lock or unlock all currently protected apps in one atomic service operation (`kind = 44`).
+    BulkSetProtectedApps {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// `true` to lock all protected apps (no secret needed), `false` to unlock all protected apps.
+        locked: bool,
+        /// Master credential bytes required when `locked == false` (redacted in `Debug`).
+        secret: Vec<u8>,
+    },
+    /// Unlock all currently protected apps using a signed Windows Hello challenge (`kind = 45`).
+    HelloBulkUnlockApps {
+        /// Per-request random nonce.
+        nonce: [u8; 16],
+        /// Matching 32-byte challenge nonce issued by `HelloBegin`.
+        challenge: [u8; 32],
+        /// Signature algorithm tag (`1 = PKCS1-SHA256`, `2 = PSS-SHA256`).
+        algorithm: u8,
+        /// Outcome tag (`0 = Signed`, `1 = Cancelled/DeviceError`).
+        outcome_tag: u8,
+        /// Signature bytes (empty when cancelled/errored; redacted in `Debug`).
+        signature: Vec<u8>,
+    },
 }
 
 /// Outcome tag on `HelloComplete`: cryptographic signature submitted.
@@ -785,6 +813,29 @@ fn fmt_hello_diag_request(req: &Request, f: &mut fmt::Formatter<'_>) -> fmt::Res
             .debug_struct("ListHelloDiagnostics")
             .field("nonce", nonce)
             .finish(),
+        Request::ListProtectedAppsStatus { nonce } => f
+            .debug_struct("ListProtectedAppsStatus")
+            .field("nonce", nonce)
+            .finish(),
+        Request::BulkSetProtectedApps { nonce, locked, .. } => f
+            .debug_struct("BulkSetProtectedApps")
+            .field("nonce", nonce)
+            .field("locked", locked)
+            .field("secret", &"[REDACTED]")
+            .finish(),
+        Request::HelloBulkUnlockApps {
+            nonce,
+            algorithm,
+            outcome_tag,
+            signature,
+            ..
+        } => f
+            .debug_struct("HelloBulkUnlockApps")
+            .field("nonce", nonce)
+            .field("algorithm", algorithm)
+            .field("outcome_tag", outcome_tag)
+            .field("signature_len", &signature.len())
+            .finish(),
         _ => Ok(()),
     }
 }
@@ -973,6 +1024,26 @@ pub enum Response {
         nonce: [u8; 16],
         /// Sanitized diagnostic records (zero secrets).
         lines: Vec<String>,
+    },
+    /// Reply to `ListProtectedAppsStatus` (`kind = 116`).
+    ProtectedAppsStatus {
+        /// Matching request nonce.
+        nonce: [u8; 16],
+        /// Sorted protected apps as `(app_id, enabled)`.
+        apps: Vec<(String, bool)>,
+    },
+    /// Reply to `BulkSetProtectedApps` and `HelloBulkUnlockApps` (`kind = 117`).
+    BulkAppsResult {
+        /// Matching request nonce.
+        nonce: [u8; 16],
+        /// `true` if authorized and completed (see `failed_apps` for partial failures).
+        ok: bool,
+        /// Remaining lockout wait in seconds (`0` if not locked out).
+        lockout_remaining_secs: u64,
+        /// Number of protected apps that changed state or succeeded.
+        changed_count: u32,
+        /// App IDs that failed during the bulk operation, if any.
+        failed_apps: Vec<String>,
     },
     /// Generic protocol/validation error (never reveals internals).
     Error {
@@ -1383,6 +1454,7 @@ impl Request {
             25..=30 => decode_diag_and_instance_request(kind, nonce, rest),
             31..=36 => decode_hello_request(kind, nonce, rest),
             37..=42 => decode_hello_policy_request(kind, nonce, rest),
+            43..=45 => decode_bulk_apps_request(kind, nonce, rest),
             other => Err(IpcError::UnknownKind(other)),
         }
     }
@@ -1602,6 +1674,9 @@ fn encode_hello_policy_body(req: &Request, out: &mut Vec<u8>) -> Result<(), IpcE
             out.push(42);
             out.extend_from_slice(nonce);
         }
+        Request::ListProtectedAppsStatus { .. }
+        | Request::BulkSetProtectedApps { .. }
+        | Request::HelloBulkUnlockApps { .. } => encode_bulk_apps_request(req, out)?,
         _ => return Err(IpcError::MalformedPayload),
     }
     Ok(())
@@ -2016,6 +2091,9 @@ impl Response {
                 out.push(u8::from(*auto_prompt));
             }
             Self::DiagnosticLines { nonce, lines } => encode_diagnostic_lines(out, *nonce, lines)?,
+            Self::ProtectedAppsStatus { .. } | Self::BulkAppsResult { .. } => {
+                self.encode_bulk_response(out)?;
+            }
             Self::Error { nonce, code } => {
                 out.push(255);
                 out.extend_from_slice(nonce);
@@ -2024,6 +2102,29 @@ impl Response {
             _ => return Err(IpcError::MalformedPayload),
         }
         Ok(())
+    }
+
+    fn encode_bulk_response(&self, out: &mut Vec<u8>) -> Result<(), IpcError> {
+        match self {
+            Self::ProtectedAppsStatus { nonce, apps } => {
+                encode_protected_apps_status(out, *nonce, apps)
+            }
+            Self::BulkAppsResult {
+                nonce,
+                ok,
+                lockout_remaining_secs,
+                changed_count,
+                failed_apps,
+            } => encode_bulk_apps_result(
+                out,
+                *nonce,
+                *ok,
+                *lockout_remaining_secs,
+                *changed_count,
+                failed_apps,
+            ),
+            _ => Err(IpcError::MalformedPayload),
+        }
     }
 
     /// Decodes a `Response` from raw bytes with strict validation.
@@ -2108,6 +2209,8 @@ impl Response {
             113 => decode_hello_challenge(nonce, rest),
             114 => decode_hello_status_info(nonce, rest),
             115 => decode_diagnostic_lines(nonce, rest),
+            116 => decode_protected_apps_status(nonce, rest),
+            117 => decode_bulk_apps_result(nonce, rest),
             255 => {
                 if rest.len() != 2 {
                     return Err(IpcError::MalformedPayload);
@@ -2242,6 +2345,208 @@ fn decode_diagnostic_lines(nonce: [u8; 16], rest: &[u8]) -> Result<Response, Ipc
         return Err(IpcError::TrailingBytes);
     }
     Ok(Response::DiagnosticLines { nonce, lines })
+}
+
+fn encode_bulk_apps_request(req: &Request, out: &mut Vec<u8>) -> Result<(), IpcError> {
+    match req {
+        Request::ListProtectedAppsStatus { nonce } => {
+            out.push(43);
+            out.extend_from_slice(nonce);
+        }
+        Request::BulkSetProtectedApps {
+            nonce,
+            locked,
+            secret,
+        } => {
+            out.push(44);
+            out.extend_from_slice(nonce);
+            out.push(u8::from(*locked));
+            write_bytes(out, secret)?;
+        }
+        Request::HelloBulkUnlockApps {
+            nonce,
+            challenge,
+            algorithm,
+            outcome_tag,
+            signature,
+        } => {
+            if !matches!(*algorithm, 1 | 2)
+                || *outcome_tag > HELLO_OUTCOME_CANCELLED_OR_ERROR
+                || (*outcome_tag == HELLO_OUTCOME_CANCELLED_OR_ERROR && !signature.is_empty())
+                || signature.len() > HELLO_MAX_SIG_BYTES
+            {
+                return Err(IpcError::MalformedPayload);
+            }
+            out.push(45);
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(challenge);
+            out.push(*algorithm);
+            out.push(*outcome_tag);
+            write_bytes(out, signature)?;
+        }
+        _ => return Err(IpcError::MalformedPayload),
+    }
+    Ok(())
+}
+
+fn decode_bulk_apps_request(kind: u8, nonce: [u8; 16], rest: &[u8]) -> Result<Request, IpcError> {
+    match kind {
+        43 => {
+            if !rest.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::ListProtectedAppsStatus { nonce })
+        }
+        44 => {
+            if rest.is_empty() || rest[0] > 1 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let locked = rest[0] == 1;
+            let (secret_slice, tail) = read_bytes(&rest[1..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(Request::BulkSetProtectedApps {
+                nonce,
+                locked,
+                secret: secret_slice.to_vec(),
+            })
+        }
+        45 => {
+            if rest.len() < 34 {
+                return Err(IpcError::MalformedPayload);
+            }
+            let mut challenge = [0_u8; 32];
+            challenge.copy_from_slice(&rest[..32]);
+            let algorithm = rest[32];
+            let outcome_tag = rest[33];
+            if !matches!(algorithm, 1 | 2) || outcome_tag > HELLO_OUTCOME_CANCELLED_OR_ERROR {
+                return Err(IpcError::MalformedPayload);
+            }
+            let (sig_slice, tail) = read_bytes(&rest[34..])?;
+            if !tail.is_empty() {
+                return Err(IpcError::TrailingBytes);
+            }
+            if (outcome_tag == HELLO_OUTCOME_CANCELLED_OR_ERROR && !sig_slice.is_empty())
+                || sig_slice.len() > HELLO_MAX_SIG_BYTES
+            {
+                return Err(IpcError::MalformedPayload);
+            }
+            Ok(Request::HelloBulkUnlockApps {
+                nonce,
+                challenge,
+                algorithm,
+                outcome_tag,
+                signature: sig_slice.to_vec(),
+            })
+        }
+        _ => Err(IpcError::UnknownKind(kind)),
+    }
+}
+
+fn encode_protected_apps_status(
+    out: &mut Vec<u8>,
+    nonce: [u8; 16],
+    apps: &[(String, bool)],
+) -> Result<(), IpcError> {
+    if apps.len() > MAX_PROTECTED_APPS_IPC {
+        return Err(IpcError::MalformedPayload);
+    }
+    out.push(116);
+    out.extend_from_slice(&nonce);
+    let count = u16::try_from(apps.len()).map_err(|_| IpcError::MalformedPayload)?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (app_id, enabled) in apps {
+        write_bytes(out, app_id.as_bytes())?;
+        out.push(u8::from(*enabled));
+    }
+    Ok(())
+}
+
+fn decode_protected_apps_status(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
+    if rest.len() < 2 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let count = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+    if count > MAX_PROTECTED_APPS_IPC {
+        return Err(IpcError::MalformedPayload);
+    }
+    let mut cursor = &rest[2..];
+    let mut apps = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let (raw, next) = read_bytes(cursor)?;
+        if next.is_empty() || next[0] > 1 {
+            return Err(IpcError::MalformedPayload);
+        }
+        let app_id = std::str::from_utf8(raw)
+            .map_err(|_| IpcError::MalformedPayload)?
+            .to_string();
+        apps.push((app_id, next[0] == 1));
+        cursor = &next[1..];
+    }
+    if !cursor.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    Ok(Response::ProtectedAppsStatus { nonce, apps })
+}
+
+fn encode_bulk_apps_result(
+    out: &mut Vec<u8>,
+    nonce: [u8; 16],
+    ok: bool,
+    lockout_remaining_secs: u64,
+    changed_count: u32,
+    failed_apps: &[String],
+) -> Result<(), IpcError> {
+    if failed_apps.len() > MAX_PROTECTED_APPS_IPC {
+        return Err(IpcError::MalformedPayload);
+    }
+    out.push(117);
+    out.extend_from_slice(&nonce);
+    out.push(u8::from(ok));
+    out.extend_from_slice(&lockout_remaining_secs.to_le_bytes());
+    out.extend_from_slice(&changed_count.to_le_bytes());
+    let fail_count = u16::try_from(failed_apps.len()).map_err(|_| IpcError::MalformedPayload)?;
+    out.extend_from_slice(&fail_count.to_le_bytes());
+    for app_id in failed_apps {
+        write_bytes(out, app_id.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn decode_bulk_apps_result(nonce: [u8; 16], rest: &[u8]) -> Result<Response, IpcError> {
+    if rest.len() < 15 || rest[0] > 1 {
+        return Err(IpcError::MalformedPayload);
+    }
+    let ok = rest[0] == 1;
+    let lockout_remaining_secs = u64::from_le_bytes([
+        rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7], rest[8],
+    ]);
+    let changed_count = u32::from_le_bytes([rest[9], rest[10], rest[11], rest[12]]);
+    let fail_count = usize::from(u16::from_le_bytes([rest[13], rest[14]]));
+    if fail_count > MAX_PROTECTED_APPS_IPC {
+        return Err(IpcError::MalformedPayload);
+    }
+    let mut cursor = &rest[15..];
+    let mut failed_apps = Vec::with_capacity(fail_count.min(256));
+    for _ in 0..fail_count {
+        let (raw, next) = read_bytes(cursor)?;
+        let app_id = std::str::from_utf8(raw)
+            .map_err(|_| IpcError::MalformedPayload)?
+            .to_string();
+        failed_apps.push(app_id);
+        cursor = next;
+    }
+    if !cursor.is_empty() {
+        return Err(IpcError::TrailingBytes);
+    }
+    Ok(Response::BulkAppsResult {
+        nonce,
+        ok,
+        lockout_remaining_secs,
+        changed_count,
+        failed_apps,
+    })
 }
 
 fn decode_path_and_secret(
@@ -3036,6 +3341,78 @@ mod tests {
             probe[0] = RESP_DIAGNOSTIC_LINES;
             assert!(Response::decode(&probe).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_apps_ipc_roundtrip_and_malformed_checks() -> Result<(), IpcError> {
+        let nonce = [33_u8; 16];
+        let challenge = [44_u8; 32];
+        for req in [
+            Request::ListProtectedAppsStatus { nonce },
+            Request::BulkSetProtectedApps {
+                nonce,
+                locked: false,
+                secret: b"1234".to_vec(),
+            },
+            Request::BulkSetProtectedApps {
+                nonce,
+                locked: true,
+                secret: Vec::new(),
+            },
+            Request::HelloBulkUnlockApps {
+                nonce,
+                challenge,
+                algorithm: 2,
+                outcome_tag: HELLO_OUTCOME_SIGNED,
+                signature: vec![5; 64],
+            },
+        ] {
+            let encoded = req.encode()?;
+            assert_eq!(Request::decode(&encoded)?, req);
+            let debug_text = format!("{req:?}");
+            assert!(!debug_text.contains("1234"));
+        }
+
+        let status_resp = Response::ProtectedAppsStatus {
+            nonce,
+            apps: vec![
+                ("chrome.exe".to_string(), true),
+                ("notepad.exe".to_string(), false),
+            ],
+        };
+        assert_eq!(Response::decode(&status_resp.encode()?)?, status_resp);
+
+        let result_resp = Response::BulkAppsResult {
+            nonce,
+            ok: true,
+            lockout_remaining_secs: 0,
+            changed_count: 2,
+            failed_apps: vec!["broken.exe".to_string()],
+        };
+        assert_eq!(Response::decode(&result_resp.encode()?)?, result_resp);
+
+        let mut bad_bool = Request::BulkSetProtectedApps {
+            nonce,
+            locked: true,
+            secret: Vec::new(),
+        }
+        .encode()?;
+        bad_bool[HEADER_LEN] = 2;
+        assert_eq!(Request::decode(&bad_bool), Err(IpcError::MalformedPayload));
+
+        let mut trailing_list = Request::ListProtectedAppsStatus { nonce }.encode()?;
+        trailing_list.push(0);
+        assert_eq!(
+            Request::decode(&trailing_list),
+            Err(IpcError::TrailingBytes)
+        );
+
+        let oversized_status = Response::ProtectedAppsStatus {
+            nonce,
+            apps: vec![("app.exe".to_string(), true); MAX_PROTECTED_APPS_IPC + 1],
+        };
+        assert_eq!(oversized_status.encode(), Err(IpcError::MalformedPayload));
         Ok(())
     }
 }

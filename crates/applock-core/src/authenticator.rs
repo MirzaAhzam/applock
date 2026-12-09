@@ -340,11 +340,13 @@ mod tests {
             app_id: "notepad.exe".to_string(),
             mode: LockMode::Grace { seconds: 300 },
             require_password_only: true,
+            enabled: true,
         }]);
         cfg.locked_apps.push(LockedApp {
             app_id: "notepad.exe".to_string(),
             mode: LockMode::Grace { seconds: 300 },
             require_password_only: true,
+            enabled: true,
         });
         assert!(is_hello_blocked_for_app(&cfg, "Notepad.exe"));
         assert!(!is_hello_blocked_for_app(&cfg, "calc.exe"));

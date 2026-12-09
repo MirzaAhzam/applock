@@ -22,7 +22,7 @@ use applock_core::config::{
 use applock_core::diagnostics::{now_unix_ms, DiagnosticLog, DiagnosticRecord};
 use applock_core::rules::{
     classify_app, is_critical_system_app, uwp_package_prefix_from_path, AppCategory, LockMode,
-    LockedApp, RuleEngine,
+    LockedApp, RuleEngine, MULTIPROCESS_RUNTIME_MARKERS,
 };
 use applock_ipc::{
     Request, Response, VaultPathInfo, HELLO_OUTCOME_CANCELLED_OR_ERROR, HELLO_OUTCOME_SIGNED,
@@ -34,8 +34,9 @@ use applock_sys::pipe::{
 };
 use applock_sys::process::{
     collect_process_tree, current_cpu_time_100ns, current_private_memory_bytes, is_process_alive,
-    launch_hidden_command, peak_commit_memory_bytes, query_image_path, query_parent_pid,
-    query_process_start_key, resume_process, suspend_process, terminate_process, wait_process_exit,
+    is_process_suspended, launch_hidden_command, peak_commit_memory_bytes, query_image_path,
+    query_parent_pid, query_process_start_key, resume_process, suspend_process, terminate_process,
+    wait_process_exit,
 };
 use applock_sys::scm::{
     register_power_or_session_lock_handler, run_as_windows_service, ScmOutcome,
@@ -58,6 +59,12 @@ struct PendingProcess {
     pid: u32,
     start_key: u64,
     strategy: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SuspendTrackedEntry {
+    start_key: u64,
+    count: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -184,8 +191,9 @@ struct ServiceState {
     agent_diag: DiagnosticLog,
     tamper_locked: bool,
     pending_pids: HashMap<String, Vec<PendingProcess>>,
-    suspend_counts: HashMap<u32, u32>,
+    suspend_counts: HashMap<u32, SuspendTrackedEntry>,
     unlocked_instances: HashMap<String, Vec<UnlockedInstance>>,
+    multiprocess_dir_cache: HashMap<String, bool>,
     relock_errors: HashMap<String, String>,
     hello_challenges: HashMap<[u8; 32], PendingHelloChallenge>,
     hello_begin_history: HashMap<String, Vec<u64>>,
@@ -204,27 +212,49 @@ impl ServiceState {
         self.rules.should_lock(app_id, now_unix)
     }
 
+    fn suspend_count_for(&self, pid: u32) -> Option<u32> {
+        self.suspend_counts.get(&pid).map(|e| e.count)
+    }
+
     fn suspend_tracked(&mut self, pid: u32) -> Result<u32, u32> {
+        let start_key = query_process_start_key(pid).unwrap_or(0);
+        if let Some(existing) = self.suspend_counts.get(&pid) {
+            if existing.count > 0 && existing.start_key == start_key {
+                // Never stack multiple NtSuspendProcess calls on the same live process instance.
+                return Ok(existing.count);
+            }
+        }
         match suspend_process(pid) {
             Ok(()) => {
-                let entry = self.suspend_counts.entry(pid).or_insert(0);
-                *entry = entry.saturating_add(1);
-                Ok(*entry)
+                let entry = SuspendTrackedEntry {
+                    start_key,
+                    count: 1,
+                };
+                self.suspend_counts.insert(pid, entry);
+                Ok(1)
             }
             Err(e) => Err(e.code),
         }
     }
 
     fn resume_tracked_all(&mut self, pid: u32) -> (u32, u32) {
-        let count = self.suspend_counts.remove(&pid).unwrap_or(0);
+        let Some(entry) = self.suspend_counts.remove(&pid) else {
+            return (0, 0);
+        };
+        let count = entry.count;
         if count == 0 {
             return (0, 0);
+        }
+        if !is_process_alive(pid)
+            || (entry.start_key != 0
+                && query_process_start_key(pid).is_some_and(|k| k != entry.start_key))
+        {
+            return (count, 0);
         }
         let mut last_err = 0_u32;
         for _ in 0..count {
             if let Err(e) = resume_process(pid) {
                 last_err = e.code;
-                break;
             }
         }
         (count, last_err)
@@ -377,6 +407,7 @@ fn override_locked_apps(apps_override: &[String]) -> Vec<LockedApp> {
             app_id: app_id.clone(),
             mode: LockMode::Always,
             require_password_only: false,
+            enabled: true,
         })
         .collect()
 }
@@ -668,23 +699,29 @@ fn handle_set_app_locked(state: &Arc<Mutex<ServiceState>>, app_id: &str, locked:
         return false;
     };
     if locked {
-        if !guard
+        if let Some(existing) = guard
             .config
             .locked_apps
-            .iter()
-            .any(|a| a.app_id.eq_ignore_ascii_case(&normalized))
+            .iter_mut()
+            .find(|a| a.app_id.eq_ignore_ascii_case(&normalized))
         {
+            existing.enabled = true;
+        } else {
             guard.config.locked_apps.push(LockedApp {
-                app_id: normalized,
+                app_id: normalized.clone(),
                 mode: LockMode::Always,
                 require_password_only: false,
+                enabled: true,
             });
         }
-    } else {
-        guard
-            .config
-            .locked_apps
-            .retain(|a| !a.app_id.eq_ignore_ascii_case(&normalized));
+    } else if let Some(existing) = guard
+        .config
+        .locked_apps
+        .iter_mut()
+        .find(|a| a.app_id.eq_ignore_ascii_case(&normalized))
+    {
+        // Keep unlocked apps in the protected list so Lock all / Unlock all restores them.
+        existing.enabled = false;
     }
     guard.rules = RuleEngine::from_apps(&guard.config.locked_apps);
     guard.activity.append(&ActivityEntry {
@@ -695,7 +732,12 @@ fn handle_set_app_locked(state: &Arc<Mutex<ServiceState>>, app_id: &str, locked:
     });
     let cfg_clone = guard.config.clone();
     let path_clone = guard.config_path.clone();
-    save_atomic(&path_clone, &cfg_clone).is_ok()
+    let ok = save_atomic(&path_clone, &cfg_clone).is_ok();
+    drop(guard);
+    if ok && !locked {
+        resume_pending_app_by_id(state, &normalized);
+    }
+    ok
 }
 
 fn handle_set_app_require_password(
@@ -745,7 +787,7 @@ fn list_app_password_policies_response(
             g.config
                 .locked_apps
                 .iter()
-                .filter(|a| a.require_password_only)
+                .filter(|a| a.enabled && a.require_password_only)
                 .map(|a| a.app_id.clone())
                 .collect()
         })
@@ -878,6 +920,230 @@ fn drain_pending_pids(state: &Arc<Mutex<ServiceState>>, app_id: &str) -> Vec<Pen
         .unwrap_or_default()
 }
 
+fn push_unique_pid(out: &mut Vec<u32>, pid: u32) {
+    if pid != 0 && !out.contains(&pid) {
+        out.push(pid);
+    }
+}
+
+/// Orders processes children-first and root `target_pid` last so UI/main threads
+/// never outrun suspended helper/GPU/child processes on resume.
+fn order_children_first_root_last(pids: &[u32], target_pid: u32) -> Vec<u32> {
+    let mut ordered = Vec::with_capacity(pids.len() + 1);
+    for &pid in pids.iter().rev() {
+        if pid != target_pid {
+            push_unique_pid(&mut ordered, pid);
+        }
+    }
+    push_unique_pid(&mut ordered, target_pid);
+    ordered
+}
+
+fn collect_related_pids_children_first(
+    guard: &mut ServiceState,
+    target_pid: u32,
+    resolved_app: Option<&str>,
+) -> (Vec<u32>, &'static str) {
+    let mut tree = collect_process_tree(target_pid);
+    let mut keys_to_drain: Vec<String> = Vec::new();
+    if let Some(app_id) = resolved_app {
+        keys_to_drain.push(app_id.to_ascii_lowercase());
+    }
+    if let Some(exe) = resolve_app_id(target_pid) {
+        if !keys_to_drain.iter().any(|k| k.eq_ignore_ascii_case(&exe)) {
+            keys_to_drain.push(exe);
+        }
+    }
+    for (key, list) in &guard.pending_pids {
+        if list
+            .iter()
+            .any(|p| p.pid == target_pid || tree.contains(&p.pid))
+            && !keys_to_drain.iter().any(|k| k.eq_ignore_ascii_case(key))
+        {
+            keys_to_drain.push(key.clone());
+        }
+    }
+
+    let mut strategy = "window_gate";
+    let mut raw_pids = Vec::new();
+    for key in keys_to_drain {
+        if let Some(list) = guard.pending_pids.remove(&key) {
+            for pending in list {
+                strategy = pending.strategy;
+                push_unique_pid(&mut raw_pids, pending.pid);
+                if !tree.contains(&pending.pid) {
+                    for sub in collect_process_tree(pending.pid) {
+                        push_unique_pid(&mut tree, sub);
+                    }
+                }
+            }
+        }
+    }
+    for pid in tree {
+        push_unique_pid(&mut raw_pids, pid);
+    }
+    let tracked_children: Vec<u32> = guard
+        .suspend_counts
+        .keys()
+        .copied()
+        .filter(|&sp| {
+            sp == target_pid
+                || raw_pids.contains(&sp)
+                || query_parent_pid(sp).is_some_and(|pp| pp == target_pid || raw_pids.contains(&pp))
+        })
+        .collect();
+    for sp in tracked_children {
+        push_unique_pid(&mut raw_pids, sp);
+    }
+    (
+        order_children_first_root_last(&raw_pids, target_pid),
+        strategy,
+    )
+}
+
+fn force_resume_if_kernel_suspended(pid: u32) -> (u32, u32) {
+    const MAX_KERNEL_RESUME_PASSES: u32 = 4;
+    if pid == 0 || pid == std::process::id() || !is_process_alive(pid) {
+        return (0, 0);
+    }
+    let mut resumed = 0_u32;
+    let mut last_err = 0_u32;
+    while resumed < MAX_KERNEL_RESUME_PASSES && matches!(is_process_suspended(pid), Some(true)) {
+        match resume_process(pid) {
+            Ok(()) => resumed = resumed.saturating_add(1),
+            Err(e) => {
+                last_err = e.code;
+                break;
+            }
+        }
+    }
+    (resumed, last_err)
+}
+
+fn spawn_unlock_watchdog(
+    state: Arc<Mutex<ServiceState>>,
+    resolved_app: Option<String>,
+    target_pid: u32,
+    initial_pids: Vec<u32>,
+) {
+    let self_pid = std::process::id();
+    let has_live_target = initial_pids
+        .iter()
+        .copied()
+        .any(|pid| pid != 0 && pid != self_pid && is_process_alive(pid));
+    if !has_live_target {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("applock-unlock-watchdog".to_string())
+        .spawn(move || {
+            for delay_ms in [40_u64, 160_u64] {
+                thread::sleep(Duration::from_millis(delay_ms));
+                let mut candidates = collect_process_tree(target_pid);
+                for &pid in &initial_pids {
+                    push_unique_pid(&mut candidates, pid);
+                }
+                let ordered = order_children_first_root_last(&candidates, target_pid);
+                let live_any = ordered
+                    .iter()
+                    .copied()
+                    .any(|pid| pid != 0 && pid != self_pid && is_process_alive(pid));
+                if !live_any {
+                    break;
+                }
+                let Ok(mut guard) = state.lock() else {
+                    break;
+                };
+                for pid in ordered {
+                    if pid == 0 || pid == self_pid || !is_process_alive(pid) {
+                        continue;
+                    }
+                    // Skip processes that have since entered a new pending lock cycle.
+                    let is_pending = guard
+                        .pending_pids
+                        .values()
+                        .any(|list| list.iter().any(|p| p.pid == pid));
+                    if is_pending {
+                        continue;
+                    }
+                    let (tracked_cnt, tracked_err) = guard.resume_tracked_all(pid);
+                    let (forced_cnt, forced_err) = force_resume_if_kernel_suspended(pid);
+                    if tracked_cnt > 0 || forced_cnt > 0 || tracked_err != 0 || forced_err != 0 {
+                        let code = if forced_err != 0 {
+                            forced_err
+                        } else {
+                            tracked_err
+                        };
+                        guard.log_diag(
+                            "unlock_watchdog",
+                            pid,
+                            resolved_app.as_deref().unwrap_or("<unknown>"),
+                            None,
+                            "watchdog_forced_resume",
+                            Some(tracked_cnt.saturating_add(forced_cnt)),
+                            if code == 0 {
+                                "watchdog_forced_resume"
+                            } else {
+                                "watchdog_resume_error"
+                            },
+                            code,
+                        );
+                    }
+                }
+            }
+        });
+}
+
+fn resume_pending_app_by_id(state: &Arc<Mutex<ServiceState>>, app_id: &str) -> bool {
+    let key = app_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return true;
+    }
+    let pending = drain_pending_pids(state, &key);
+    if pending.is_empty() {
+        return true;
+    }
+    let mut all_pids = Vec::new();
+    for p in &pending {
+        for tree_pid in collect_process_tree(p.pid) {
+            push_unique_pid(&mut all_pids, tree_pid);
+        }
+        push_unique_pid(&mut all_pids, p.pid);
+    }
+    let root_pid = pending.first().map_or(0, |p| p.pid);
+    let ordered = order_children_first_root_last(&all_pids, root_pid);
+    let mut all_ok = true;
+    if let Ok(mut guard) = state.lock() {
+        for &pid in &ordered {
+            guard.record_unlocked_instance(&key, pid);
+            let (cnt, err) = guard.resume_tracked_all(pid);
+            let (forced, f_err) = force_resume_if_kernel_suspended(pid);
+            if err != 0 || f_err != 0 {
+                all_ok = false;
+            }
+            if cnt > 0 || forced > 0 {
+                guard.log_diag(
+                    "unlock_all_release",
+                    pid,
+                    &key,
+                    None,
+                    "bulk_unlock",
+                    Some(cnt.saturating_add(forced)),
+                    if err == 0 && f_err == 0 {
+                        "resumed"
+                    } else {
+                        "resume_error"
+                    },
+                    if f_err != 0 { f_err } else { err },
+                );
+            }
+        }
+    } else {
+        all_ok = false;
+    }
+    all_ok
+}
+
 fn complete_app_unlock_side_effects(
     state: &Arc<Mutex<ServiceState>>,
     target_pid: u32,
@@ -885,28 +1151,17 @@ fn complete_app_unlock_side_effects(
     allowed: bool,
 ) {
     if allowed && target_pid != 0 {
-        let mut to_resume = vec![target_pid];
-        let mut strategy = "window_gate";
-        if let Some(app_id) = resolved_app {
-            for pending in drain_pending_pids(state, app_id) {
-                strategy = pending.strategy;
-                if pending.pid != target_pid {
-                    to_resume.push(pending.pid);
-                }
-            }
-        }
-        for tree_pid in collect_process_tree(target_pid) {
-            if !to_resume.contains(&tree_pid) {
-                to_resume.push(tree_pid);
-            }
-        }
-        if let Ok(mut guard) = state.lock() {
+        let to_resume = if let Ok(mut guard) = state.lock() {
+            let (ordered, strategy) =
+                collect_related_pids_children_first(&mut guard, target_pid, resolved_app);
             if let Some(app_id) = resolved_app {
                 guard.record_unlocked_instance(app_id, target_pid);
             }
-            for &pid in &to_resume {
+            for &pid in &ordered {
                 let (cnt, err) = guard.resume_tracked_all(pid);
-                if cnt > 0 || pid == target_pid {
+                let (forced, forced_err) = force_resume_if_kernel_suspended(pid);
+                if cnt > 0 || forced > 0 || pid == target_pid || err != 0 || forced_err != 0 {
+                    let code = if forced_err != 0 { forced_err } else { err };
                     guard.log_diag(
                         "unlock",
                         pid,
@@ -914,12 +1169,21 @@ fn complete_app_unlock_side_effects(
                         None,
                         strategy,
                         Some(0),
-                        if err == 0 { "resumed" } else { "resume_error" },
-                        err,
+                        if code == 0 { "resumed" } else { "resume_error" },
+                        code,
                     );
                 }
             }
-        }
+            ordered
+        } else {
+            Vec::new()
+        };
+        spawn_unlock_watchdog(
+            Arc::clone(state),
+            resolved_app.map(str::to_string),
+            target_pid,
+            to_resume,
+        );
     } else if !allowed && target_pid != 0 {
         if let Ok(guard) = state.lock() {
             guard.log_diag(
@@ -928,7 +1192,7 @@ fn complete_app_unlock_side_effects(
                 resolved_app.unwrap_or("<unknown>"),
                 None,
                 "verify",
-                guard.suspend_counts.get(&target_pid).copied(),
+                guard.suspend_count_for(target_pid),
                 "denied",
                 0,
             );
@@ -964,26 +1228,14 @@ fn handle_cancel_lock(state: &Arc<Mutex<ServiceState>>, target_pid: u32) -> bool
     if target_pid == 0 {
         return false;
     }
-    let mut pids = vec![target_pid];
-    if let Some(app_id) = resolve_matching_app_id(state, target_pid, now_unix_secs()) {
-        for p in drain_pending_pids(state, &app_id) {
-            if !pids.contains(&p.pid) {
-                pids.push(p.pid);
-            }
-        }
-    }
-    if let Some(app_id) = resolve_app_id(target_pid) {
-        for p in drain_pending_pids(state, &app_id) {
-            if !pids.contains(&p.pid) {
-                pids.push(p.pid);
-            }
-        }
-    }
-    for tree_pid in collect_process_tree(target_pid) {
-        if !pids.contains(&tree_pid) {
-            pids.push(tree_pid);
-        }
-    }
+    let resolved_app = resolve_matching_app_id(state, target_pid, now_unix_secs());
+    let pids = if let Ok(mut guard) = state.lock() {
+        let (ordered, _) =
+            collect_related_pids_children_first(&mut guard, target_pid, resolved_app.as_deref());
+        ordered
+    } else {
+        order_children_first_root_last(&collect_process_tree(target_pid), target_pid)
+    };
     for pid in pids {
         if is_protected_shell_process(pid) {
             continue;
@@ -1013,6 +1265,7 @@ fn list_app_modes_response(state: &Arc<Mutex<ServiceState>>, nonce: [u8; 16]) ->
             g.config
                 .locked_apps
                 .iter()
+                .filter(|a| a.enabled)
                 .map(|a| {
                     let secs = match a.mode {
                         LockMode::Always => 0,
@@ -1862,6 +2115,7 @@ fn handle_ipc_frame_with_sid(
                     g.config
                         .locked_apps
                         .iter()
+                        .filter(|a| a.enabled)
                         .map(|a| a.app_id.clone())
                         .collect()
                 })
@@ -1956,7 +2210,8 @@ fn dispatch_extra_request(
         | Request::HelloStatus { .. }
         | Request::HelloSetAutoPrompt { .. }
         | Request::CanHelloUnlock { .. }
-        | Request::HelloUnlockPath { .. } => handle_hello_request(state, caller_sid, req),
+        | Request::HelloUnlockPath { .. }
+        | Request::HelloBulkUnlockApps { .. } => handle_hello_request(state, caller_sid, req),
         Request::SetAppRequirePassword {
             nonce,
             app_id,
@@ -1977,6 +2232,14 @@ fn dispatch_extra_request(
             list_app_password_policies_response(state, nonce)
         }
         Request::ListHelloDiagnostics { nonce } => list_hello_diagnostics_response(state, nonce),
+        Request::ListProtectedAppsStatus { nonce } => {
+            list_protected_apps_status_response(state, nonce)
+        }
+        Request::BulkSetProtectedApps {
+            nonce,
+            locked,
+            secret,
+        } => handle_bulk_set_protected_apps_at(state, nonce, locked, &secret, now_unix_secs()),
         _ => Response::Error {
             nonce: [0_u8; 16],
             code: 400,
@@ -2053,6 +2316,25 @@ fn handle_hello_request(
             state,
             nonce,
             &path,
+            &HelloAttemptCtx {
+                caller_sid,
+                target_pid: 0,
+                challenge,
+                algorithm,
+                outcome_tag,
+                signature: &signature,
+                now,
+            },
+        ),
+        Request::HelloBulkUnlockApps {
+            nonce,
+            challenge,
+            algorithm,
+            outcome_tag,
+            signature,
+        } => handle_hello_bulk_unlock_apps_at(
+            state,
+            nonce,
             &HelloAttemptCtx {
                 caller_sid,
                 target_pid: 0,
@@ -2646,6 +2928,222 @@ fn handle_hello_unlock_path_at(
         nonce,
         allowed: false,
         lockout_remaining_secs: decision.lockout_remaining_secs,
+    }
+}
+
+fn list_protected_apps_status_response(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+) -> Response {
+    let mut apps: Vec<(String, bool)> = state
+        .lock()
+        .map(|g| {
+            g.config
+                .locked_apps
+                .iter()
+                .map(|a| (a.app_id.clone(), a.enabled))
+                .collect()
+        })
+        .unwrap_or_default();
+    apps.sort_by(|a, b| a.0.cmp(&b.0));
+    Response::ProtectedAppsStatus { nonce, apps }
+}
+
+fn apply_bulk_app_state(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    locked: bool,
+    now: u64,
+    activity_kind: &str,
+) -> Response {
+    let (changed_count, mut failed_apps, affected_unlocked_ids) = {
+        let Ok(mut guard) = state.lock() else {
+            return Response::BulkAppsResult {
+                nonce,
+                ok: false,
+                lockout_remaining_secs: 0,
+                changed_count: 0,
+                failed_apps: Vec::new(),
+            };
+        };
+        let prev_apps = guard.config.locked_apps.clone();
+        let mut changed = 0_u32;
+        let mut failed = Vec::new();
+        let mut unlocked_ids = Vec::new();
+        for app in &mut guard.config.locked_apps {
+            if locked && is_critical_system_app(&app.app_id) {
+                failed.push(app.app_id.clone());
+                continue;
+            }
+            if app.enabled != locked {
+                app.enabled = locked;
+                changed = changed.saturating_add(1);
+            }
+            if !locked {
+                unlocked_ids.push(app.app_id.clone());
+            }
+        }
+        guard.rules = RuleEngine::from_apps(&guard.config.locked_apps);
+        let cfg_clone = guard.config.clone();
+        let path_clone = guard.config_path.clone();
+        if save_atomic(&path_clone, &cfg_clone).is_err() {
+            guard.config.locked_apps = prev_apps;
+            guard.rules = RuleEngine::from_apps(&guard.config.locked_apps);
+            return Response::BulkAppsResult {
+                nonce,
+                ok: false,
+                lockout_remaining_secs: 0,
+                changed_count: 0,
+                failed_apps: guard
+                    .config
+                    .locked_apps
+                    .iter()
+                    .map(|a| a.app_id.clone())
+                    .collect(),
+            };
+        }
+        guard.activity.append(&ActivityEntry {
+            timestamp_unix_secs: now,
+            kind: activity_kind.to_string(),
+            target: "*apps".to_string(),
+            result: if locked { "locked_all" } else { "unlocked_all" }.to_string(),
+        });
+        (changed, failed, unlocked_ids)
+    };
+    if !locked {
+        for app_id in affected_unlocked_ids {
+            if !resume_pending_app_by_id(state, &app_id) {
+                failed_apps.push(app_id);
+            }
+        }
+    }
+    Response::BulkAppsResult {
+        nonce,
+        ok: true,
+        lockout_remaining_secs: 0,
+        changed_count,
+        failed_apps,
+    }
+}
+
+fn handle_bulk_set_protected_apps_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    locked: bool,
+    secret: &[u8],
+    now: u64,
+) -> Response {
+    if locked {
+        return apply_bulk_app_state(state, nonce, true, now, "bulk_lock");
+    }
+    let configured = state.lock().is_ok_and(|g| g.is_configured());
+    if !configured {
+        return Response::BulkAppsResult {
+            nonce,
+            ok: false,
+            lockout_remaining_secs: 0,
+            changed_count: 0,
+            failed_apps: Vec::new(),
+        };
+    }
+    let (allowed, lockout_remaining_secs) = verify_and_update_at(state, secret, None, now);
+    if !allowed {
+        return Response::BulkAppsResult {
+            nonce,
+            ok: false,
+            lockout_remaining_secs,
+            changed_count: 0,
+            failed_apps: Vec::new(),
+        };
+    }
+    apply_bulk_app_state(state, nonce, false, now, "bulk_unlock")
+}
+
+fn handle_hello_bulk_unlock_apps_at(
+    state: &Arc<Mutex<ServiceState>>,
+    nonce: [u8; 16],
+    attempt: &HelloAttemptCtx<'_>,
+) -> Response {
+    let Ok(_verify_guard) = AUTH_VERIFY_LOCK.lock() else {
+        return Response::BulkAppsResult {
+            nonce,
+            ok: false,
+            lockout_remaining_secs: 30,
+            changed_count: 0,
+            failed_apps: Vec::new(),
+        };
+    };
+    let decision = {
+        let Ok(mut guard) = state.lock() else {
+            return Response::BulkAppsResult {
+                nonce,
+                ok: false,
+                lockout_remaining_secs: 30,
+                changed_count: 0,
+                failed_apps: Vec::new(),
+            };
+        };
+        let pending = guard.hello_challenges.remove(&attempt.challenge);
+        let password_only_app_active = guard
+            .config
+            .locked_apps
+            .iter()
+            .any(|a| a.enabled && a.require_password_only);
+        if password_only_app_active {
+            guard.log_diag(
+                "hello_bulk_unlock",
+                0,
+                "*apps",
+                None,
+                "windows_hello",
+                None,
+                "blocked_password_only",
+                403,
+            );
+            return Response::Error { nonce, code: 403 };
+        }
+        let outcome = match attempt.outcome_tag {
+            HELLO_OUTCOME_CANCELLED_OR_ERROR => Err(VerifyReject::CancelledOrDeviceError),
+            HELLO_OUTCOME_SIGNED => {
+                verify_pending_hello_challenge(&guard.config, pending.as_ref(), attempt)
+            }
+            _ => Err(VerifyReject::WrongCredential),
+        };
+        let target = AuthTarget::Manager;
+        let ServiceState {
+            config,
+            rules,
+            config_path,
+            activity,
+            ..
+        } = &mut *guard;
+        let decision = apply_auth_outcome(config, rules, &target, outcome, attempt.now);
+        if decision.allowed || decision.counts_as_failure {
+            let cfg_clone = config.clone();
+            let path_clone = config_path.clone();
+            activity.append(&ActivityEntry {
+                timestamp_unix_secs: attempt.now,
+                kind: "hello_bulk_unlock".to_string(),
+                target: "*apps".to_string(),
+                result: if decision.allowed {
+                    "allowed".to_string()
+                } else {
+                    "denied".to_string()
+                },
+            });
+            let _ = save_atomic(&path_clone, &cfg_clone);
+        }
+        decision
+    };
+    if decision.allowed {
+        return apply_bulk_app_state(state, nonce, false, attempt.now, "hello_bulk_unlock");
+    }
+    Response::BulkAppsResult {
+        nonce,
+        ok: false,
+        lockout_remaining_secs: decision.lockout_remaining_secs,
+        changed_count: 0,
+        failed_apps: Vec::new(),
     }
 }
 
@@ -3358,7 +3856,7 @@ fn handle_etw_process_start(
         return;
     }
 
-    let category = classify_app(&exe_name, Some(path));
+    let category = classify_with_runtime_markers(&mut guard, &exe_name, path);
     if matches!(category, AppCategory::UwpStore | AppCategory::MultiProcess) {
         queue_window_gated_etw(
             &mut guard,
@@ -3373,6 +3871,41 @@ fn handle_etw_process_start(
     }
 
     suspend_classic_or_tree_etw(&mut guard, tx, pid, &exe_name, uwp_prefix, &matched_id);
+}
+
+fn classify_with_runtime_markers(
+    guard: &mut ServiceState,
+    exe_name: &str,
+    full_path: &str,
+) -> AppCategory {
+    let base = classify_app(exe_name, Some(full_path));
+    if !matches!(base, AppCategory::ClassicSingleProcess) {
+        return base;
+    }
+    let Some(dir) = Path::new(full_path).parent() else {
+        return base;
+    };
+    let dir_key = dir.to_string_lossy().to_ascii_lowercase();
+    if dir_key.is_empty() {
+        return base;
+    }
+    let is_multiprocess_dir = if let Some(&cached) = guard.multiprocess_dir_cache.get(&dir_key) {
+        cached
+    } else {
+        let detected = MULTIPROCESS_RUNTIME_MARKERS
+            .iter()
+            .any(|marker| dir.join(marker).exists());
+        if guard.multiprocess_dir_cache.len() >= 256 {
+            guard.multiprocess_dir_cache.clear();
+        }
+        guard.multiprocess_dir_cache.insert(dir_key, detected);
+        detected
+    };
+    if is_multiprocess_dir {
+        AppCategory::MultiProcess
+    } else {
+        AppCategory::ClassicSingleProcess
+    }
 }
 
 fn queue_window_gated_etw(
@@ -3485,7 +4018,7 @@ fn suspend_classic_or_tree_etw(
             exe_name,
             uwp_prefix,
             "pending_skip",
-            guard.suspend_counts.get(&pid).copied(),
+            guard.suspend_count_for(pid),
             "already_pending",
             0,
         );
@@ -3529,7 +4062,7 @@ fn suspend_classic_or_tree_etw(
     }
 
     record_pending_tree(guard, matched_id, pid, &suspended_pids, strategy);
-    let sc = guard.suspend_counts.get(&pid).copied();
+    let sc = guard.suspend_count_for(pid);
     let should_prompt = !had_live_pending && !parent_pending;
     guard.log_diag(
         "etw_start",
@@ -3584,6 +4117,7 @@ fn run_service(args: &[String]) -> ExitCode {
         pending_pids: HashMap::new(),
         suspend_counts: HashMap::new(),
         unlocked_instances: HashMap::new(),
+        multiprocess_dir_cache: HashMap::new(),
         relock_errors: HashMap::new(),
         hello_challenges: HashMap::new(),
         hello_begin_history: HashMap::new(),
@@ -3879,6 +4413,7 @@ mod tests {
             pending_pids: HashMap::new(),
             suspend_counts: HashMap::new(),
             unlocked_instances: HashMap::new(),
+            multiprocess_dir_cache: HashMap::new(),
             activity,
             service_diag,
             agent_diag,
@@ -4221,6 +4756,7 @@ mod tests {
             pending_pids: HashMap::new(),
             suspend_counts: HashMap::new(),
             unlocked_instances: HashMap::new(),
+            multiprocess_dir_cache: HashMap::new(),
             activity: ActivityLog::new(dir.join("activity.log")),
             service_diag: DiagnosticLog::new(dir.join("service-diag.jsonl")),
             agent_diag: DiagnosticLog::new(dir.join("agent-diag.jsonl")),
@@ -5556,5 +6092,188 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn bulk_lock_and_unlock_all_preserve_protected_list_and_enforce_auth() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let nonce = [77_u8; 16];
+
+        for app in ["notepad.exe", "calc.exe"] {
+            assert!(matches!(
+                send_test_req(
+                    &state,
+                    &Request::SetAppLocked {
+                        nonce,
+                        app_id: app.to_string(),
+                        locked: true,
+                    }
+                ),
+                Some(Response::Ack { ok: true, .. })
+            ));
+        }
+
+        // Wrong credential must never unlock protected apps.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::BulkSetProtectedApps {
+                    nonce,
+                    locked: false,
+                    secret: b"0000".to_vec(),
+                }
+            ),
+            Some(Response::BulkAppsResult { ok: false, .. })
+        ));
+        assert!(matches!(
+            send_test_req(&state, &Request::ListLockedApps { nonce }),
+            Some(Response::LockedApps { apps, .. }) if apps == vec!["calc.exe", "notepad.exe"]
+        ));
+
+        // Valid credential unlocks all apps while keeping them in protected status list.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::BulkSetProtectedApps {
+                    nonce,
+                    locked: false,
+                    secret: b"1111".to_vec(),
+                }
+            ),
+            Some(Response::BulkAppsResult {
+                ok: true,
+                changed_count: 2,
+                failed_apps,
+                ..
+            }) if failed_apps.is_empty()
+        ));
+        assert!(matches!(
+            send_test_req(&state, &Request::ListLockedApps { nonce }),
+            Some(Response::LockedApps { apps, .. }) if apps.is_empty()
+        ));
+        assert!(matches!(
+            send_test_req(&state, &Request::ListProtectedAppsStatus { nonce }),
+            Some(Response::ProtectedAppsStatus { apps, .. })
+                if apps == vec![("calc.exe".to_string(), false), ("notepad.exe".to_string(), false)]
+        ));
+
+        // Lock all requires NO secret and re-enables every app in the protected list.
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::BulkSetProtectedApps {
+                    nonce,
+                    locked: true,
+                    secret: Vec::new(),
+                }
+            ),
+            Some(Response::BulkAppsResult {
+                ok: true,
+                changed_count: 2,
+                failed_apps,
+                ..
+            }) if failed_apps.is_empty()
+        ));
+        assert!(matches!(
+            send_test_req(&state, &Request::ListProtectedAppsStatus { nonce }),
+            Some(Response::ProtectedAppsStatus { apps, .. })
+                if apps == vec![("calc.exe".to_string(), true), ("notepad.exe".to_string(), true)]
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hello_bulk_unlock_fails_closed_when_password_only_active() {
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let nonce = [78_u8; 16];
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetAppLocked {
+                    nonce,
+                    app_id: "notepad.exe".to_string(),
+                    locked: true,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::SetAppRequirePassword {
+                    nonce,
+                    app_id: "notepad.exe".to_string(),
+                    require_password_only: true,
+                }
+            ),
+            Some(Response::Ack { ok: true, .. })
+        ));
+        assert!(matches!(
+            send_test_req(
+                &state,
+                &Request::HelloBulkUnlockApps {
+                    nonce,
+                    challenge: [9_u8; 32],
+                    algorithm: 1,
+                    outcome_tag: HELLO_OUTCOME_SIGNED,
+                    signature: vec![1; 32],
+                }
+            ),
+            Some(Response::Error { code: 403, .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_children_first_puts_root_last_and_avoids_double_suspend() {
+        assert_eq!(
+            order_children_first_root_last(&[100, 200, 300], 100),
+            vec![300, 200, 100]
+        );
+        assert_eq!(
+            order_children_first_root_last(&[500, 600, 500], 500),
+            vec![600, 500]
+        );
+
+        let Some((state, dir)) = test_service_state(b"1111") else {
+            return;
+        };
+        let runtime_dir = dir.join("custom-electron-app");
+        assert!(std::fs::create_dir_all(&runtime_dir).is_ok());
+        assert!(std::fs::write(runtime_dir.join("chrome_elf.dll"), b"stub").is_ok());
+        let app_exe = runtime_dir.join("MyCustomApp.exe");
+        if let Ok(mut guard) = state.lock() {
+            assert_eq!(
+                classify_with_runtime_markers(
+                    &mut guard,
+                    "mycustomapp.exe",
+                    &app_exe.to_string_lossy()
+                ),
+                AppCategory::MultiProcess
+            );
+        }
+
+        if let Ok(mut child) = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "3", "127.0.0.1", ">nul"])
+            .spawn()
+        {
+            let pid = child.id();
+            if let Ok(mut guard) = state.lock() {
+                assert_eq!(guard.suspend_tracked(pid), Ok(1));
+                assert_eq!(guard.suspend_tracked(pid), Ok(1));
+                assert_eq!(guard.suspend_count_for(pid), Some(1));
+                let (cnt, err) = guard.resume_tracked_all(pid);
+                assert_eq!((cnt, err), (1, 0));
+                assert_eq!(guard.suspend_count_for(pid), None);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
